@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import {
-  BarChart3,
   Calculator,
-  CheckSquare,
   CloudDownload,
+  CreditCard,
   Eye,
   EyeOff,
   HelpCircle,
   Loader2,
   Menu,
   Moon,
-  PlusCircle,
+  Receipt,
   RefreshCw,
   Settings,
   Shield,
@@ -21,17 +20,17 @@ import {
 } from 'lucide-react';
 import type {
   AuthUserSession,
-  ConferenceFilter,
+  CashflowCheckpoint,
+  CategoryConfig,
   CreditCardConfig,
-  CustomerRecoveryEntry,
   DisplayMode,
-  ExpenseCategory,
+  DuplicateConflictPair,
   FinanceTransaction,
   LocalFinanceDB,
   MainTab,
   MonthlyClosingRecord,
-  MonthlyPaymentOverride,
   MonthlyPaymentTemplateItem,
+  OfficialPaymentFilter,
   RecurringExpenseRule,
   SheetComparisonReport,
   SheetConflictItem,
@@ -40,7 +39,7 @@ import type {
   UserRole,
 } from './types/finance';
 import { useTheme } from './hooks/useTheme';
-import { generateId, getCurrentCompetencia, getTodayISO } from './utils/format';
+import { generateId, getCurrentCompetencia } from './utils/format';
 import {
   clearCachedAccessToken,
   getCachedAccessToken,
@@ -69,41 +68,66 @@ import {
   createInitialDB,
   DB_STORAGE_KEY,
   enqueuePendingSync,
+  findPotentialDuplicates,
   loadLocalDB,
-  normalizeQuickSuggestionsList,
+  migrateCategoryRecords,
   saveLocalDB,
 } from './storage/localDb';
 import { SignedOutScreen } from './components/SignedOutScreen';
-import { ResumoTab } from './components/ResumoTab';
-import { GraficosHistoricoTab } from './components/GraficosHistoricoTab';
-import { LancarTab } from './components/LancarTab';
-import { ConferenciaTab } from './components/ConferenciaTab';
-import {
-  ReceitasFechamentoTab,
-  type ClosingSyncState,
-} from './components/ReceitasFechamentoTab';
+import { FluxoCaixaTab } from './components/FluxoCaixaTab';
+import { FaturasCartoesTab } from './components/FaturasCartoesTab';
+import { BoletosPixTab } from './components/BoletosPixTab';
+import { FechamentoConfigTab } from './components/FechamentoConfigTab';
+import { DuplicateConflictModal } from './components/DuplicateConflictModal';
 import { GuideModal } from './components/GuideModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SyncConfirmModal } from './components/SyncConfirmModal';
 import { MobileMenuSheet } from './components/MobileMenuSheet';
+import { PWAInstallButton } from './components/PWAInstallButton';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
 
+interface PendingDuplicateBatch {
+  allIncoming: FinanceTransaction[];
+  conflicts: DuplicateConflictPair[];
+  recurringRule?: RecurringExpenseRule;
+  successMessage?: string;
+}
+
 const BASE_TABS: Array<{
   id: MainTab;
   label: string;
+  userLabel: string;
   shortLabel: string;
   icon: ComponentType<{ className?: string }>;
   masterOnly?: boolean;
 }> = [
-  { id: 'resumo', label: 'Resumo', shortLabel: 'Resumo', icon: Wallet },
-  { id: 'graficos', label: 'Extrato', shortLabel: 'Extrato', icon: BarChart3 },
-  { id: 'lancar', label: 'Lançar', shortLabel: 'Lançar', icon: PlusCircle },
-  { id: 'conferencia', label: 'Conferência', shortLabel: 'Conferência', icon: CheckSquare },
+  {
+    id: 'fluxo',
+    label: 'Fluxo de Caixa',
+    userLabel: 'Teto de Compras',
+    shortLabel: 'Fluxo',
+    icon: Wallet,
+  },
+  {
+    id: 'cartoes',
+    label: 'Faturas dos Cartões',
+    userLabel: 'Cartões',
+    shortLabel: 'Cartões',
+    icon: CreditCard,
+  },
+  {
+    id: 'boletos_pix',
+    label: 'Boletos e Pix',
+    userLabel: 'Boletos e Pix',
+    shortLabel: 'Boletos',
+    icon: Receipt,
+  },
   {
     id: 'fechamento',
     label: 'Fechamento',
+    userLabel: 'Fechamento',
     shortLabel: 'Fechamento',
     icon: Calculator,
     masterOnly: true,
@@ -176,7 +200,6 @@ export default function App() {
   );
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [closingSyncState, setClosingSyncState] = useState<ClosingSyncState>('idle');
   const [isCheckingLink, setIsCheckingLink] = useState(false);
   const initialSyncDoneRef = useRef<string | null>(null);
   const verifiedOnOpenRef = useRef(false);
@@ -193,10 +216,13 @@ export default function App() {
     };
   }, []);
 
-  // Navigation & UI state (4 base tabs + 1 Master-only Receitas & Fechamento tab)
-  const [activeTab, setActiveTab] = useState<MainTab>('resumo');
+  // Navigation & UI state (4 streamlined tabs: Fluxo de Caixa, Faturas dos Cartões, Boletos e Pix, Fechamento)
+  const [activeTab, setActiveTab] = useState<MainTab>('fluxo');
   const [selectedCompetencia, setSelectedCompetencia] = useState<string>(getCurrentCompetencia);
-  const [conferenceFilter, setConferenceFilter] = useState<ConferenceFilter>('Todos');
+  const [selectedPaymentFilter, setSelectedPaymentFilter] = useState<OfficialPaymentFilter>('Todos');
+  const [pendingDuplicateBatch, setPendingDuplicateBatch] = useState<PendingDuplicateBatch | null>(
+    null
+  );
   const [guideOpen, setGuideOpen] = useState(false);
   const [isFirstGuideVisit, setIsFirstGuideVisit] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -307,10 +333,10 @@ export default function App() {
     [effectiveRole]
   );
 
-  // Immediately bounce away from Master-only tab if Master toggles Secundário preview
+  // Immediately bounce away from Master-only tab if Master toggles Usuário preview
   useEffect(() => {
     if (effectiveRole !== 'master' && activeTab === 'fechamento') {
-      setActiveTab('resumo');
+      setActiveTab('fluxo');
     }
   }, [effectiveRole, activeTab]);
 
@@ -489,7 +515,8 @@ export default function App() {
     setSettingsOpen(false);
     setMobileMenuOpen(false);
     setSyncModalOpen(false);
-    setActiveTab('resumo');
+    setPendingDuplicateBatch(null);
+    setActiveTab('fluxo');
   };
 
   // Helper to obtain a live Google Drive/Sheets token on explicit user click
@@ -1107,48 +1134,6 @@ export default function App() {
     notify(`Duplicidade "${target.description}" movida para a Lixeira.`);
   };
 
-  // --- Deterministic Local DB Handlers ---
-  const handleAddRevenueEntry = (competencia: string, amount: number, label: string) => {
-    const actor = session?.email || 'usuario';
-    setDb((prev) => {
-      const existing = prev.monthlyRevenues[competencia] || [];
-      const next: LocalFinanceDB = {
-        ...prev,
-        monthlyRevenues: {
-          ...prev.monthlyRevenues,
-          [competencia]: [
-            ...existing,
-            {
-              id: generateId('REV'),
-              label,
-              amount: Number(amount.toFixed(2)),
-              date: getTodayISO(),
-            },
-          ],
-        },
-      };
-      return enqueuePendingSync(
-        appendAuditLog(next, actor, 'Entrada somada', `${competencia} · ${label}`),
-        'closing',
-        `Entrada ${competencia}`
-      );
-    });
-    notify('Entrada somada ao mês.');
-  };
-
-  const handleDeleteRevenueEntry = (competencia: string, entryId: string) => {
-    setDb((prev) => {
-      const existing = prev.monthlyRevenues[competencia] || [];
-      return {
-        ...prev,
-        monthlyRevenues: {
-          ...prev.monthlyRevenues,
-          [competencia]: existing.filter((e) => e.id !== entryId),
-        },
-      };
-    });
-  };
-
   const handleSaveClosing = (record: MonthlyClosingRecord) => {
     if (accessStatus.role !== 'master') return;
     const actor = session?.email || 'master';
@@ -1178,28 +1163,23 @@ export default function App() {
       )
     );
 
-    // 2. Non-blocking background sync strictly to `Fechamento_Mensal` (never opens popups or blocks UI)
+    // 2. Non-blocking background sync strictly to `Fechamento_Mensal`
     const spreadsheetId = dbRef.current.sheetsMeta.spreadsheetId?.trim();
     if (!spreadsheetId || !isOnline) {
-      setClosingSyncState('offline');
       notify(
         !isOnline
           ? 'Sem internet: fechamento salvo localmente e colocado na fila de sincronização.'
-          : 'Receitas & fechamento salvos localmente. Vincule ou sincronize a planilha quando quiser.'
+          : 'Fechamento salvo localmente. Vincule ou sincronize a planilha quando quiser.'
       );
       return;
     }
 
-    setClosingSyncState('syncing');
-    notify('Receitas & fechamento salvos. Atualizando Fechamento_Mensal em segundo plano...');
+    notify('Fechamento salvo. Atualizando Fechamento_Mensal em segundo plano...');
 
     void (async () => {
       try {
         const token = accessToken || getCachedAccessToken();
-        if (!token) {
-          setClosingSyncState('offline');
-          return;
-        }
+        if (!token) return;
         if (!accessToken) {
           setAccessToken(token);
         }
@@ -1214,14 +1194,12 @@ export default function App() {
             lastCheckedAt: nowIso,
           },
         }));
-        setClosingSyncState('synced');
-        notify('Fechamento_Mensal atualizado automaticamente na planilha Google Sheets.');
+        notify('Fechamento_Mensal atualizado na planilha Google Sheets.');
       } catch (err) {
         if (err instanceof WorkspaceAuthError) {
           clearCachedAccessToken();
           setAccessToken(null);
         }
-        setClosingSyncState('offline');
       }
     })();
   };
@@ -1230,6 +1208,7 @@ export default function App() {
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule
   ) => {
+    if (txs.length === 0 && !recurringRule) return;
     const actor = session?.email || 'usuario';
     setDb((prev) => {
       const next: LocalFinanceDB = {
@@ -1251,41 +1230,66 @@ export default function App() {
     });
   };
 
-  const handleAddZeuRecovery = (entry: CustomerRecoveryEntry) => {
-    if (accessStatus.role !== 'master') return;
-    setDb((prev) => ({
-      ...prev,
-      zeuRecoveries: [...prev.zeuRecoveries, entry],
-    }));
+  // Global Anti-Duplicity Gate: NEVER silently write suspected duplicates (±1 day, value, channel, description)
+  const handleRequestAddTransactions = (
+    txs: FinanceTransaction[],
+    recurringRule?: RecurringExpenseRule,
+    successMessage?: string
+  ) => {
+    if (txs.length === 0) return;
+    const conflicts = findPotentialDuplicates(dbRef.current.transactions, txs);
+    if (conflicts.length > 0) {
+      setPendingDuplicateBatch({
+        allIncoming: txs,
+        conflicts,
+        recurringRule,
+        successMessage,
+      });
+      return;
+    }
+    handleAddTransactions(txs, recurringRule);
+    notify(
+      successMessage ||
+        (txs.length === 1
+          ? `Lançamento "${txs[0].description}" salvo.`
+          : `${txs.length} lançamentos salvos.`)
+    );
   };
 
-  const handleDeleteZeuRecovery = (id: string) => {
-    if (accessStatus.role !== 'master') return;
-    setDb((prev) => ({
-      ...prev,
-      zeuRecoveries: prev.zeuRecoveries.filter((r) => r.id !== id),
-    }));
-    notify('Registro de recuperação removido.');
-  };
+  const handleResolveDuplicateBatch = (keepIncomingIds: Set<string>) => {
+    const batch = pendingDuplicateBatch;
+    setPendingDuplicateBatch(null);
+    if (!batch) return;
 
-  const handleToggleZeuRecoveryStatus = (id: string, targetCompetencia?: string) => {
-    if (accessStatus.role !== 'master') return;
-    const today = getTodayISO();
-    setDb((prev) => ({
-      ...prev,
-      zeuRecoveries: prev.zeuRecoveries.map((r) => {
-        if (r.id !== id) return r;
-        const nextStatus = r.status === 'pendente' ? 'recuperado' : 'pendente';
-        return {
-          ...r,
-          status: nextStatus,
-          competencia:
-            nextStatus === 'recuperado' && targetCompetencia ? targetCompetencia : r.competencia,
-          recoveredAt: nextStatus === 'recuperado' ? today : undefined,
-        };
-      }),
-    }));
-    notify('Status da carteira do Zeu atualizado.');
+    const conflictedIds = new Set(batch.conflicts.map((c) => c.incomingTx.id));
+    const approvedTxs = batch.allIncoming.filter(
+      (tx) => !conflictedIds.has(tx.id) || keepIncomingIds.has(tx.id)
+    );
+    const ignoredCount = batch.allIncoming.length - approvedTxs.length;
+
+    if (approvedTxs.length === 0) {
+      notify(
+        ignoredCount === 1
+          ? 'Duplicado ignorado. Nenhum lançamento gravado.'
+          : `${ignoredCount} duplicados ignorados. Nenhum lançamento gravado.`,
+        'warning'
+      );
+      return;
+    }
+
+    handleAddTransactions(approvedTxs, batch.recurringRule);
+    if (ignoredCount > 0) {
+      notify(
+        `${approvedTxs.length} lançamento(s) salvo(s) e ${ignoredCount} duplicado(s) ignorado(s).`
+      );
+    } else {
+      notify(
+        batch.successMessage ||
+          (approvedTxs.length === 1
+            ? `Lançamento "${approvedTxs[0].description}" salvo.`
+            : `${approvedTxs.length} lançamentos salvos.`)
+      );
+    }
   };
 
   const pushConfigToSheetsBackground = useCallback(
@@ -1310,40 +1314,156 @@ export default function App() {
         }
       }
     },
-    [accessToken, session?.email]
+    [accessToken]
   );
 
-  const handleUpdateSuggestions = (quickSuggestions: string[]) => {
-    const normalized = normalizeQuickSuggestionsList(quickSuggestions);
-    const nextDb: LocalFinanceDB = { ...dbRef.current, quickSuggestions: normalized };
+  const handleAddCheckpoint = (checkpoint: CashflowCheckpoint) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          checkpoints: [checkpoint, ...(dbRef.current.checkpoints || [])],
+        },
+        actor,
+        'Checkpoint de caixa registrado',
+        `${checkpoint.competencia} · Líquido R$ ${checkpoint.totalNetCycle.toFixed(2)}`
+      ),
+      'checkpoint',
+      `Checkpoint ${checkpoint.competencia}`
+    );
     setDb(nextDb);
-    void pushConfigToSheetsBackground(nextDb);
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
   };
 
-  const handleUpdateMonthlyPayment = (competencia: string, override: MonthlyPaymentOverride) => {
-    const actor = session?.email || 'usuario';
-    setDb((prev) => {
-      const next: LocalFinanceDB = {
-        ...prev,
-        monthlyPaymentStates: {
-          ...prev.monthlyPaymentStates,
-          [competencia]: {
-            ...(prev.monthlyPaymentStates[competencia] || {}),
-            [override.templateId]: override,
-          },
+  const handleDeleteCheckpoint = (checkpointId: string) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          checkpoints: (dbRef.current.checkpoints || []).filter((c) => c.id !== checkpointId),
         },
-      };
-      return enqueuePendingSync(
-        appendAuditLog(
-          next,
-          actor,
-          override.paid ? 'Pagamento mensal marcado Pago' : 'Pagamento mensal atualizado',
-          `${competencia} · ${override.templateId}`
-        ),
-        'payment',
-        `Pagamento ${competencia}`
-      );
-    });
+        actor,
+        'Checkpoint de caixa removido',
+        checkpointId
+      ),
+      'checkpoint',
+      'Checkpoint removido'
+    );
+    setDb(nextDb);
+    notify('Checkpoint removido do histórico.');
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleToggleCycleLock = (competencia: string, lock: boolean) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    const existingClosing = dbRef.current.monthlyClosings[competencia];
+    const nextClosings = existingClosing
+      ? {
+          ...dbRef.current.monthlyClosings,
+          [competencia]: {
+            ...existingClosing,
+            cycleLocked: lock,
+            lockedAt: lock ? nowIso : undefined,
+            lockedBy: lock ? actor : undefined,
+          },
+        }
+      : dbRef.current.monthlyClosings;
+
+    const nextLockedCycles = { ...(dbRef.current.lockedCycles || {}) };
+    if (lock) {
+      nextLockedCycles[competencia] = { lockedAt: nowIso, lockedBy: actor };
+    } else {
+      delete nextLockedCycles[competencia];
+    }
+
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          monthlyClosings: nextClosings,
+          lockedCycles: nextLockedCycles,
+        },
+        actor,
+        lock ? 'Ciclo travado (fechado)' : 'Ciclo destravado (reaberto)',
+        competencia
+      ),
+      'closing',
+      `${lock ? 'Trava' : 'Reabertura'} ${competencia}`
+    );
+    setDb(nextDb);
+    notify(
+      lock
+        ? `Ciclo ${competencia} travado. Edições e novos lançamentos neste mês foram bloqueados.`
+        : `Ciclo ${competencia} reaberto para edições.`
+    );
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleSaveCategories = (categories: CategoryConfig[]) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          categories,
+        },
+        actor,
+        'Categorias atualizadas',
+        `${categories.length} categoria(s)`
+      ),
+      'categories',
+      'Categorias atualizadas'
+    );
+    setDb(nextDb);
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleMigrateAndSaveCategories = (params: {
+    sourceCategory: string;
+    sourceSubcategory?: string;
+    targetCategory: string;
+    targetSubcategory: string;
+    nextCategories: CategoryConfig[];
+  }) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const { nextDb: migratedDb, migratedTxCount, migratedRuleCount } = migrateCategoryRecords(
+      dbRef.current,
+      params
+    );
+    const totalMigrated = migratedTxCount + migratedRuleCount;
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        migratedDb,
+        actor,
+        'Migração segura de categoria',
+        `${params.sourceCategory}${params.sourceSubcategory ? ` > ${params.sourceSubcategory}` : ''} -> ${params.targetCategory} > ${params.targetSubcategory} (${totalMigrated} registro(s))`
+      ),
+      'categories',
+      `Migração (${totalMigrated} reg.)`
+    );
+    setDb(nextDb);
+    notify(
+      `Migração concluída: ${migratedTxCount} lançamento(s) e ${migratedRuleCount} recorrência(s) atualizados. Sincronize com a planilha para gravar as linhas migradas.`
+    );
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
   };
 
   const handleToggleChecked = (tx: FinanceTransaction) => {
@@ -1363,7 +1483,7 @@ export default function App() {
           transactions: [...prev.transactions, materialized],
         };
         return enqueuePendingSync(
-          appendAuditLog(next, actor, 'Fixo marcado Pago', tx.description),
+          appendAuditLog(next, actor, 'Boleto/Pix marcado Pago', tx.description),
           'tx',
           tx.description
         );
@@ -1387,68 +1507,13 @@ export default function App() {
         appendAuditLog(
           next,
           actor,
-          nextChecked ? 'Lançamento conferido/pago' : 'Lançamento reaberto',
+          nextChecked ? 'Lançamento marcado Pago' : 'Lançamento reaberto',
           tx.description
         ),
         'tx',
         tx.description
       );
     });
-  };
-
-  const handleEditTransaction = (
-    tx: FinanceTransaction,
-    updates: {
-      description: string;
-      amount: number;
-      purchaseDate: string;
-      competencia: string;
-      category: ExpenseCategory;
-    }
-  ) => {
-    const actor = session?.email || 'usuario';
-    setDb((prev) => {
-      let next: LocalFinanceDB;
-      if (tx.id.startsWith('VIRTUAL-')) {
-        const materialized: FinanceTransaction = {
-          ...tx,
-          id: generateId('FIX'),
-          description: updates.description,
-          amount: Number(updates.amount.toFixed(2)),
-          totalPurchaseAmount: Number(updates.amount.toFixed(2)),
-          purchaseDate: updates.purchaseDate,
-          competencia: updates.competencia,
-          category: updates.category,
-          createdBy: session?.email,
-        };
-        next = {
-          ...prev,
-          transactions: [...prev.transactions, materialized],
-        };
-      } else {
-        next = {
-          ...prev,
-          transactions: prev.transactions.map((item) =>
-            item.id === tx.id
-              ? {
-                  ...item,
-                  description: updates.description,
-                  amount: Number(updates.amount.toFixed(2)),
-                  purchaseDate: updates.purchaseDate,
-                  competencia: updates.competencia,
-                  category: updates.category,
-                }
-              : item
-          ),
-        };
-      }
-      return enqueuePendingSync(
-        appendAuditLog(next, actor, 'Lançamento editado', updates.description),
-        'tx',
-        updates.description
-      );
-    });
-    notify('Lançamento atualizado.');
   };
 
   const handleDeleteTransaction = (tx: FinanceTransaction, scope: 'single' | 'future') => {
@@ -1704,6 +1769,12 @@ export default function App() {
           ? parsed.zeuRecoveries
           : prev.zeuRecoveries,
         monthlyClosings: parsed.monthlyClosings || prev.monthlyClosings,
+        categories:
+          Array.isArray(parsed.categories) && parsed.categories.length > 0
+            ? parsed.categories
+            : prev.categories,
+        checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : prev.checkpoints,
+        lockedCycles: parsed.lockedCycles || prev.lockedCycles,
         quickSuggestions:
           Array.isArray(parsed.quickSuggestions) && parsed.quickSuggestions.length > 0
             ? parsed.quickSuggestions
@@ -1821,6 +1892,10 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
+            <PWAInstallButton
+              variant="header-mobile"
+              onInstalled={() => notify('App InHouse instalado com sucesso!')}
+            />
             <button
               type="button"
               onClick={() => {
@@ -1868,6 +1943,7 @@ export default function App() {
           >
             {visibleTabs.map((tab) => {
               const active = activeTab === tab.id;
+              const label = effectiveRole === 'master' ? tab.label : tab.userLabel;
               return (
                 <button
                   key={tab.id}
@@ -1879,7 +1955,7 @@ export default function App() {
                       : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
                   }`}
                 >
-                  {tab.label}
+                  {label}
                 </button>
               );
             })}
@@ -1887,6 +1963,10 @@ export default function App() {
 
           {/* Desktop Right Controls: shrink-0 so buttons never wrap or overlap */}
           <div className="flex items-center gap-1 shrink-0">
+            <PWAInstallButton
+              variant="header-desktop"
+              onInstalled={() => notify('App InHouse instalado com sucesso!')}
+            />
             {accessStatus.role === 'master' && (
               <button
                 type="button"
@@ -1896,14 +1976,14 @@ export default function App() {
                     ? 'bg-[#0284C7]/12 dark:bg-[#38BDF8]/15 border-[#0284C7]/40 dark:border-[#38BDF8]/40 text-[#0284C7] dark:text-[#38BDF8]'
                     : 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/35 dark:border-[#3B82F6]/35 text-[#0057B8] dark:text-[#3B82F6]'
                 }`}
-                title="Alternar entre visão Master e visão Secundário"
+                title="Alternar entre visão Master e visão Usuário (Evandro)"
               >
                 {previewAsSecundario ? (
                   <UserCheck className="w-3.5 h-3.5 shrink-0" />
                 ) : (
                   <Shield className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span>{previewAsSecundario ? 'Secundário' : 'Master'}</span>
+                <span>{previewAsSecundario ? 'Usuário' : 'Master'}</span>
               </button>
             )}
 
@@ -1995,11 +2075,11 @@ export default function App() {
           isCompactMode ? 'pt-16 pb-24' : 'pt-16 md:pt-20 pb-24 md:pb-10'
         }`}
       >
-        {/* Subtle Banner when Master is actively previewing Secundário mode */}
+        {/* Subtle Banner when Master is actively previewing Usuário (Evandro) mode */}
         {accessStatus.role === 'master' && previewAsSecundario && (
           <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-[#0284C7]/10 dark:bg-[#38BDF8]/12 border border-[#0284C7]/25 dark:border-[#38BDF8]/25 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-[#0284C7] dark:text-[#38BDF8]">
-              Visualizando como Secundário (visão operacional limitada)
+              Visualizando como Usuário / Evandro (apenas Teto de Reposição e lançamentos operacionais)
             </span>
             <button
               type="button"
@@ -2067,90 +2147,83 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'resumo' && (
-          <ResumoTab
-            db={db}
-            effectiveRole={effectiveRole}
-            selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
-            hideValues={hideValues}
-            onAddRevenueEntry={handleAddRevenueEntry}
-            onDeleteRevenueEntry={handleDeleteRevenueEntry}
-            onSaveClosing={handleSaveClosing}
-            onOpenConferenceWithFilter={(f) => {
-              setConferenceFilter(f);
-              setActiveTab('conferencia');
-            }}
-            onNavigateTab={setActiveTab}
-          />
-        )}
-
-        {activeTab === 'graficos' && (
-          <GraficosHistoricoTab
-            db={db}
-            effectiveRole={effectiveRole}
-            displayMode={displayMode}
-            selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
-            theme={theme}
-            hideValues={hideValues}
-            onNavigateTab={setActiveTab}
-          />
-        )}
-
-        {activeTab === 'lancar' && (
-          <LancarTab
+        {/* Aba 1 — Fluxo de Caixa (Entradas e Teto) */}
+        {activeTab === 'fluxo' && (
+          <FluxoCaixaTab
             db={db}
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={setSelectedCompetencia}
+            theme={theme}
             hideValues={hideValues}
-            onAddTransactions={handleAddTransactions}
-            onAddZeuRecovery={handleAddZeuRecovery}
-            onDeleteZeuRecovery={handleDeleteZeuRecovery}
-            onToggleZeuRecoveryStatus={handleToggleZeuRecoveryStatus}
-            onUpdateSuggestions={handleUpdateSuggestions}
+            onAddCheckpoint={handleAddCheckpoint}
+            onDeleteCheckpoint={handleDeleteCheckpoint}
+            onUpdateShoppbud={handleUpdateShoppbud}
+            onNavigateTab={setActiveTab}
             onNotify={notify}
           />
         )}
 
-        {activeTab === 'conferencia' && (
-          <ConferenciaTab
+        {/* Aba 2 — Faturas dos Cartões */}
+        {activeTab === 'cartoes' && (
+          <FaturasCartoesTab
             db={db}
             effectiveRole={effectiveRole}
-            displayMode={displayMode}
+            currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={setSelectedCompetencia}
-            filter={conferenceFilter}
-            onChangeFilter={setConferenceFilter}
-            theme={theme}
+            selectedPaymentFilter={selectedPaymentFilter}
+            onChangePaymentFilter={setSelectedPaymentFilter}
             hideValues={hideValues}
-            onUpdateMonthlyPayment={handleUpdateMonthlyPayment}
+            onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
-            onEditTransaction={handleEditTransaction}
             onDeleteTransaction={handleDeleteTransaction}
             onNavigateTab={setActiveTab}
+            onNotify={notify}
           />
         )}
 
-        {activeTab === 'fechamento' && effectiveRole === 'master' && (
-          <ReceitasFechamentoTab
+        {/* Aba 3 — Boletos e Pix */}
+        {activeTab === 'boletos_pix' && (
+          <BoletosPixTab
             db={db}
-            displayMode={displayMode}
+            currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={setSelectedCompetencia}
-            theme={theme}
+            selectedPaymentFilter={selectedPaymentFilter}
+            onChangePaymentFilter={setSelectedPaymentFilter}
             hideValues={hideValues}
-            closingSyncState={closingSyncState}
+            onRequestAddTransactions={handleRequestAddTransactions}
+            onToggleChecked={handleToggleChecked}
+            onDeleteTransaction={handleDeleteTransaction}
+            onNavigateTab={setActiveTab}
+            onNotify={notify}
+          />
+        )}
+
+        {/* Aba 4 — Fechamento & Configurações (Exclusivo Master) */}
+        {activeTab === 'fechamento' && effectiveRole === 'master' && (
+          <FechamentoConfigTab
+            db={db}
+            currentUserEmail={session.email}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={setSelectedCompetencia}
+            hideValues={hideValues}
+            isSyncing={isSyncing}
             onSaveClosing={handleSaveClosing}
-            onUpdateShoppbud={handleUpdateShoppbud}
-            onAddRevenueEntry={handleAddRevenueEntry}
+            onToggleCycleLock={handleToggleCycleLock}
+            onTrashDuplicate={handleTrashDuplicate}
+            onSaveCategories={handleSaveCategories}
+            onMigrateAndSaveCategories={handleMigrateAndSaveCategories}
             onOpenSyncModal={() => setSyncModalOpen(true)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onNotify={notify}
           />
         )}
       </main>
 
-      {/* FIXED Mobile Bottom Bar — 5 Large Thumb Buttons: Resumo, Extrato, Lançar (destaque), Conferência, Menu */}
+      {/* FIXED Mobile Bottom Bar — Thumb-zone navigation (Master: 5 slots; Usuário: 4 slots) */}
       <nav
         aria-label="Navegação inferior"
         className={`${
@@ -2158,87 +2231,77 @@ export default function App() {
         } fixed bottom-0 inset-x-0 z-50 bg-white dark:bg-[#141B29] border-t border-[#E2E8F0] dark:border-[#243044] pb-[env(safe-area-inset-bottom)]`}
       >
         <div
-          className={`grid grid-cols-5 h-[64px] ${
+          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-4'} h-[64px] ${
             isCompactMode ? 'max-w-md' : 'max-w-xl'
           } mx-auto px-1`}
         >
           <button
             type="button"
-            onClick={() => setActiveTab('resumo')}
+            onClick={() => setActiveTab('fluxo')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'resumo'
+              activeTab === 'fluxo'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
             <Wallet className="w-5 h-5" />
             <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              Resumo
+              {effectiveRole === 'master' ? 'Fluxo' : 'Teto'}
             </span>
           </button>
 
           <button
             type="button"
-            onClick={() => setActiveTab('graficos')}
+            onClick={() => setActiveTab('cartoes')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'graficos'
+              activeTab === 'cartoes'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
-            <BarChart3 className="w-5 h-5" />
+            <CreditCard className="w-5 h-5" />
             <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              Extrato
+              Cartões
             </span>
           </button>
 
-          {/* Center CTA: Lançar (destaque azul) */}
           <button
             type="button"
-            onClick={() => setActiveTab('lancar')}
-            className="min-h-[44px] flex flex-col items-center justify-center gap-0.5"
-            aria-label="Lançar compra ou gasto"
+            onClick={() => setActiveTab('boletos_pix')}
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              activeTab === 'boletos_pix'
+                ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                : 'text-[#475569] dark:text-[#94A3B8]'
+            }`}
           >
-            <span
-              className={`w-10 h-8 rounded-xl flex items-center justify-center shadow-xs transition-colors ${
-                activeTab === 'lancar'
-                  ? 'bg-[#004694] dark:bg-[#2563EB] text-white'
-                  : 'bg-[#0057B8] dark:bg-[#3B82F6] text-white'
-              }`}
-            >
-              <PlusCircle className="w-5 h-5" />
+            <Receipt className="w-5 h-5" />
+            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+              Boletos
             </span>
-            <span
-              className={`text-[11px] font-bold tracking-tight whitespace-nowrap ${
-                activeTab === 'lancar'
+          </button>
+
+          {effectiveRole === 'master' && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('fechamento')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeTab === 'fechamento'
                   ? 'text-[#0057B8] dark:text-[#3B82F6]'
-                  : 'text-[#0057B8] dark:text-[#3B82F6]'
+                  : 'text-[#475569] dark:text-[#94A3B8]'
               }`}
             >
-              Lançar
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('conferencia')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'conferencia'
-                ? 'text-[#0057B8] dark:text-[#3B82F6]'
-                : 'text-[#475569] dark:text-[#94A3B8]'
-            }`}
-          >
-            <CheckSquare className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              Conferência
-            </span>
-          </button>
+              <Calculator className="w-5 h-5" />
+              <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+                Fechar
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              mobileMenuOpen || activeTab === 'fechamento'
+              mobileMenuOpen
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
@@ -2250,7 +2313,7 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Mobile Menu Sheet (5th bottom bar button) */}
+      {/* Mobile Menu Sheet */}
       <MobileMenuSheet
         open={mobileMenuOpen}
         session={session}
@@ -2274,6 +2337,15 @@ export default function App() {
         }}
         onNavigateTab={setActiveTab}
         onLogout={handleLogout}
+      />
+
+      {/* Global Anti-Duplicity Comparison Modal */}
+      <DuplicateConflictModal
+        open={Boolean(pendingDuplicateBatch && pendingDuplicateBatch.conflicts.length > 0)}
+        conflicts={pendingDuplicateBatch?.conflicts || []}
+        hideValues={hideValues}
+        onClose={() => setPendingDuplicateBatch(null)}
+        onResolve={handleResolveDuplicateBatch}
       />
 
       {/* Quick Guide Modal */}
@@ -2326,6 +2398,8 @@ export default function App() {
           onRemoveAuthorizedUser={handleRemoveAuthorizedUser}
           onRestoreTrashItem={handleRestoreTrashItem}
           onSaveCards={handleSaveCards}
+          onSaveCategories={handleSaveCategories}
+          onMigrateAndSaveCategories={handleMigrateAndSaveCategories}
           onSaveMonthlyTemplates={handleSaveMonthlyTemplates}
           onImportBackupJSON={handleImportBackupJSON}
           onLogout={handleLogout}

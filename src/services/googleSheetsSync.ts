@@ -5,6 +5,8 @@ import {
   type CardBrand,
   type CardCycleSettings,
   type CardName,
+  type CashflowCheckpoint,
+  type CategoryConfig,
   type ClosingStatus,
   type CreditCardConfig,
   type CustomerRecoveryEntry,
@@ -28,13 +30,16 @@ import {
   clampDay,
   DEFAULT_CARDS,
   findMonthDuplicateMap,
+  formatCategoryCell,
   getAllCards,
+  getCategories,
   getTransactionCanonicalKey,
   getTransactionCategory,
+  getTransactionSubcategory,
   inferExpenseCategory,
   inferSheetExpenseType,
+  mapLegacyCategoryToTaxonomy,
   normalizeDescriptionForKey,
-  normalizeExpenseCategory,
   normalizeQuickSuggestionsList,
   normalizeZeuShortcutLabel,
 } from '../storage/localDb';
@@ -1110,9 +1115,13 @@ export async function pullFromGoogleSheets(
     const paidAmount = parseBRL(row[7 + colOff]);
     const statusStr = (row[8 + colOff] || '').trim().toLowerCase();
     const checked = statusStr === 'pago' || statusStr === 'conferido';
-    const resolvedCategory = rawCategory
-      ? normalizeExpenseCategory(rawCategory, inferExpenseCategory(description, parsed.kind))
-      : inferExpenseCategory(description, parsed.kind);
+    const mappedTaxonomy = mapLegacyCategoryToTaxonomy(
+      rawCategory,
+      undefined,
+      description,
+      parsed.kind,
+      localDb.categories
+    );
 
     const canonicalKey = buildCanonicalKey({
       cardName: parsed.kind === 'cartao' ? parsed.cardName || 'cartao' : parsed.paymentMethod,
@@ -1126,17 +1135,26 @@ export async function pullFromGoogleSheets(
     const existingIdForKey = txIdByCanonical.get(canonicalKey);
     const resolvedId = txById.has(id) ? id : existingIdForKey || id;
     const rawCheckedAt = (row[10 + colOff] || '').trim();
+    const resolvedDate = dateISO || `${comp}-01`;
 
     const tx: FinanceTransaction = {
       id: resolvedId,
       groupId,
       kind: parsed.kind,
       sheetType: parsed.sheetType,
-      category: resolvedCategory,
+      category: mappedTaxonomy.category,
+      subcategory: mappedTaxonomy.subcategory,
       cardName: parsed.cardName,
       paymentMethod: parsed.paymentMethod,
+      boletoPixType:
+        parsed.kind === 'fixo'
+          ? parsed.paymentMethod === 'Boleto'
+            ? 'Boleto'
+            : 'Pix'
+          : undefined,
+      dueDate: parsed.kind === 'fixo' ? resolvedDate : undefined,
       description,
-      purchaseDate: dateISO || `${comp}-01`,
+      purchaseDate: resolvedDate,
       competencia: comp,
       amount: Number(expectedAmount.toFixed(2)),
       paidAmount: Number((paidAmount > 0 ? paidAmount : checked ? expectedAmount : 0).toFixed(2)),
@@ -1167,6 +1185,11 @@ export async function pullFromGoogleSheets(
   const remoteTemplates: MonthlyPaymentTemplateItem[] = [];
   const remoteZeuRecoveries: CustomerRecoveryEntry[] = [];
   const remoteQuickSuggestions: string[] = [];
+  const remoteCategories: CategoryConfig[] = [];
+  const remoteCheckpoints: CashflowCheckpoint[] = [];
+  const remoteLockedCycles: Record<string, { lockedAt: string; lockedBy: string }> = overwriteLocal
+    ? {}
+    : { ...(localDb.lockedCycles || {}) };
 
   for (const row of configRows) {
     const section = (row[0] || '').trim().toUpperCase();
@@ -1297,6 +1320,56 @@ export async function pullFromGoogleSheets(
           };
         }
       }
+    } else if (section === 'CATEGORIA') {
+      const id = (row[1] || '').trim() || generateId('CAT');
+      const name = (row[2] || '').trim();
+      if (!name) continue;
+      const subcategories = (row[3] || '')
+        .split('|')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const consumesRestockCeiling = (row[4] || '').trim().toLowerCase() === 'sim';
+      const note = (row[5] || '').trim() || undefined;
+      remoteCategories.push({
+        id,
+        name,
+        subcategories,
+        consumesRestockCeiling,
+        isSystem: false,
+        note,
+      });
+    } else if (section === 'CHECKPOINT') {
+      const id = (row[1] || '').trim() || generateId('CHK');
+      const [compPart, recAtPart] = (row[2] || '').replace(/^'/, '').split('|');
+      const comp = (compPart || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(comp)) continue;
+      const gross = parseBRL(row[3]);
+      const avail = parseBRL(row[4]);
+      const [pagbankRaw, recordedByRaw] = (row[5] || '').split('|');
+      const pagbank = parseBRL(pagbankRaw);
+      const totalNetCycle = Number((avail + pagbank).toFixed(2));
+      const retentionAmount = Number(Math.max(0, gross - totalNetCycle).toFixed(2));
+      const retentionPct =
+        gross > 0 ? Number(((1 - totalNetCycle / gross) * 100).toFixed(2)) : 0;
+      remoteCheckpoints.push({
+        id,
+        competencia: comp,
+        recordedAt: (recAtPart || new Date().toISOString()).trim(),
+        grossSalesShoppbud: Number(gross.toFixed(2)),
+        availableShoppbud: Number(avail.toFixed(2)),
+        pagbankBalance: Number(pagbank.toFixed(2)),
+        totalNetCycle,
+        retentionAmount,
+        retentionPct,
+        recordedBy: (recordedByRaw || '').trim() || undefined,
+      });
+    } else if (section === 'CICLO_TRAVADO') {
+      const comp = (row[1] || '').trim().replace(/^'/, '');
+      if (!/^\d{4}-\d{2}$/.test(comp)) continue;
+      remoteLockedCycles[comp] = {
+        lockedAt: (row[2] || new Date().toISOString()).trim(),
+        lockedBy: (row[3] || '').trim() || localDb.masterEmail,
+      };
     }
   }
 
@@ -1373,11 +1446,22 @@ export async function pullFromGoogleSheets(
     ...buildCardCyclesFromCards(mergedCards),
   };
 
+  const cpById = new Map<string, CashflowCheckpoint>();
+  if (!overwriteLocal) {
+    for (const cp of localDb.checkpoints || []) cpById.set(cp.id, cp);
+  }
+  for (const cp of remoteCheckpoints) cpById.set(cp.id, cp);
+
   const mergedDb: LocalFinanceDB = {
     ...localDb,
     authorizedUsers: mergedUsers,
     cards: mergedCards,
     cardCycles: finalCardCycles,
+    categories: remoteCategories.length > 0 ? remoteCategories : getCategories(localDb),
+    checkpoints: Array.from(cpById.values()).sort((a, b) =>
+      b.recordedAt.localeCompare(a.recordedAt)
+    ),
+    lockedCycles: remoteLockedCycles,
     shoppbudByMonth: remoteShoppbud,
     monthlyPaymentTemplates:
       remoteTemplates.length > 0 ? remoteTemplates : localDb.monthlyPaymentTemplates,
@@ -1552,6 +1636,30 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
       `${(r.customerName || '').replace(/\|/g, ' ')}|${(r.note || '').replace(/\|/g, ' ')}|${r.recoveredAt || ''}`,
     ]),
     ...otherReceiptConfigRows,
+    ...getCategories(db).map((cat) => [
+      'CATEGORIA',
+      cat.id,
+      cat.name,
+      cat.subcategories.map((s) => s.replace(/\|/g, '/')).join('|'),
+      cat.consumesRestockCeiling ? 'sim' : 'nao',
+      cat.note || '',
+    ]),
+    ...(db.checkpoints || []).map((cp) => [
+      'CHECKPOINT',
+      cp.id,
+      `'${cp.competencia}|${cp.recordedAt}`,
+      cp.grossSalesShoppbud,
+      cp.availableShoppbud,
+      `${cp.pagbankBalance}|${cp.recordedBy || ''}`,
+    ]),
+    ...Object.entries(db.lockedCycles || {}).map(([comp, lock]) => [
+      'CICLO_TRAVADO',
+      `'${comp}`,
+      lock.lockedAt,
+      lock.lockedBy,
+      '',
+      '',
+    ]),
   ];
 }
 
@@ -1670,7 +1778,7 @@ export async function pushToGoogleSheets(
       t.purchaseDate,
       `'${t.competencia}`,
       inferSheetExpenseType(t),
-      getTransactionCategory(t),
+      formatCategoryCell(getTransactionCategory(t), getTransactionSubcategory(t)),
       t.description,
       t.kind === 'cartao'
         ? t.cardName || 'Cartão Atacadão'

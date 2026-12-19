@@ -43,6 +43,7 @@ import {
   type AuthUserSession,
   type CardBillingMode,
   type CardBrand,
+  type CategoryConfig,
   type CreditCardConfig,
   type DisplayMode,
   type FinanceTransaction,
@@ -53,6 +54,7 @@ import {
   type SpreadsheetLinkStatus,
   type UserRole,
 } from '../types/finance';
+import { CategoryManagerSection } from './CategoryManagerSection';
 import {
   clampDay,
   exportDBToJSON,
@@ -110,10 +112,18 @@ interface SettingsModalProps {
   onRemoveAuthorizedUser: (userId: string) => void;
   onRestoreTrashItem: (trashId: string) => void;
   onSaveCards: (cards: CreditCardConfig[]) => void;
+  onSaveCategories: (categories: CategoryConfig[]) => void;
+  onMigrateAndSaveCategories: (params: {
+    sourceCategory: string;
+    sourceSubcategory?: string;
+    targetCategory: string;
+    targetSubcategory: string;
+    nextCategories: CategoryConfig[];
+  }) => void;
   onSaveMonthlyTemplates: (templates: MonthlyPaymentTemplateItem[]) => void;
   onImportBackupJSON: (jsonText: string) => void;
   onLogout: () => void;
-  onNotify: (msg: string) => void;
+  onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
 function triggerFileDownload(filename: string, content: string, mime: string) {
@@ -130,7 +140,7 @@ function triggerFileDownload(filename: string, content: string, mime: string) {
 
 const ROLE_LABEL: Record<UserRole, string> = {
   master: 'Master (Administrador)',
-  secundario: 'Secundário (Operacional)',
+  secundario: 'Usuário (Operacional / Evandro)',
 };
 
 export function SettingsModal({
@@ -162,6 +172,8 @@ export function SettingsModal({
   onRemoveAuthorizedUser,
   onRestoreTrashItem,
   onSaveCards,
+  onSaveCategories,
+  onMigrateAndSaveCategories,
   onSaveMonthlyTemplates,
   onImportBackupJSON,
   onLogout,
@@ -1389,7 +1401,21 @@ export function SettingsModal({
             </section>
           )}
 
-          {/* 4. Edição de itens padrão da lista mensal */}
+          {/* 3b. Categorias e Subcategorias com Migração Segura (EXCLUSIVO MASTER) */}
+          {isMasterView && (
+            <section className="space-y-3 pt-4 border-t border-[#E2E8F0] dark:border-[#243044]">
+              <CategoryManagerSection
+                db={db}
+                hideValues={hideValues}
+                onSaveCategories={onSaveCategories}
+                onMigrateAndSaveCategories={onMigrateAndSaveCategories}
+                onNotify={onNotify}
+              />
+            </section>
+          )}
+
+          {/* 4. Edição de itens padrão da lista mensal (EXCLUSIVO MASTER) */}
+          {isMasterView && (
           <section className="space-y-3 pt-4 border-t border-[#E2E8F0] dark:border-[#243044]">
             <div className="flex items-center gap-2">
               <ListChecks className="w-4 h-4 text-[#6D28D9] dark:text-[#A78BFA]" />
@@ -1493,8 +1519,10 @@ export function SettingsModal({
               </button>
             </form>
           </section>
+          )}
 
-          {/* 5. Lixeira (Auditoria e Restauração) */}
+          {/* 5. Lixeira (Auditoria e Restauração — EXCLUSIVO MASTER) */}
+          {isMasterView && (
           <section className="space-y-3 pt-4 border-t border-[#E2E8F0] dark:border-[#243044]">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -1541,8 +1569,10 @@ export function SettingsModal({
               </ul>
             )}
           </section>
+          )}
 
-          {/* 6. Exportar / Importar Backup Local */}
+          {/* 6. Exportar / Importar Backup Local (EXCLUSIVO MASTER) */}
+          {isMasterView && (
           <section className="space-y-3 pt-4 border-t border-[#E2E8F0] dark:border-[#243044]">
             <h3 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
               Backup local (JSON / CSV)
@@ -1600,6 +1630,7 @@ export function SettingsModal({
               <span>Importar / restaurar backup (.json)</span>
             </button>
           </section>
+          )}
 
           {/* 7. Manutenção e Dados Locais (Somente Master) */}
           {isMasterView && (

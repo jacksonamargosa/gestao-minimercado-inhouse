@@ -6,8 +6,12 @@ import {
   type BillPaymentMethod,
   type CardCycleSettings,
   type CardName,
+  type CashflowCheckpoint,
+  type CategoryConfig,
   type CreditCardConfig,
   type CustomerRecoveryEntry,
+  type DueDateAlertStatus,
+  type DuplicateConflictPair,
   type DuplicateReason,
   type EvandroCardSubType,
   type ExpenseCategory,
@@ -29,6 +33,7 @@ import {
   clampDateInCompetencia,
   generateId,
   getCurrentCompetencia,
+  getTodayISO,
   normalizeToISODate,
 } from '../utils/format';
 
@@ -114,6 +119,50 @@ export const DEFAULT_CARD_CYCLES: Record<string, CardCycleSettings> = {
   'Banco Inter': { closingDay: 10, dueDay: 17 },
   'Cartão Evandro': { closingDay: 10, dueDay: 20 },
 };
+
+export const DEFAULT_CATEGORIES: CategoryConfig[] = [
+  {
+    id: 'cat-reposicao',
+    name: 'Compras de Reposição',
+    subcategories: ['Supermercado / Atacado', 'Sorvetes e Picolés', 'Outros'],
+    consumesRestockCeiling: true,
+    isSystem: true,
+    note: 'Única categoria que consome o Teto de Compras de Reposição.',
+  },
+  {
+    id: 'cat-combustivel',
+    name: 'Combustível e Deslocamento',
+    subcategories: ['Combustível', 'Estacionamento / Pedágio', 'Manutenção / Transporte'],
+    consumesRestockCeiling: false,
+    isSystem: true,
+  },
+  {
+    id: 'cat-servicos',
+    name: 'Serviços e Infraestrutura',
+    subcategories: ['Internet', 'Energia / Água', 'Sistema / Mensalidade', 'Manutenção / Reparos'],
+    consumesRestockCeiling: false,
+    isSystem: true,
+  },
+  {
+    id: 'cat-impostos',
+    name: 'Impostos, Taxas e Bancos',
+    subcategories: [
+      'DAS / MEI / Impostos',
+      'Anuidade / Tarifa de cartão',
+      'Taxas de maquininha',
+    ],
+    consumesRestockCeiling: false,
+    isSystem: true,
+    note: 'Taxas de maquininha apenas avulsas; taxas de franquia e cartão descontadas na venda não entram como despesa.',
+  },
+  {
+    id: 'cat-retiradas',
+    name: 'Retiradas e Acertos',
+    subcategories: ['Pró-labore / Lucro (70/30)', 'Acerto Evandro', 'Recuperação Zeu'],
+    consumesRestockCeiling: false,
+    isSystem: true,
+  },
+];
 
 export function buildCardCyclesFromCards(cards: CreditCardConfig[]): Record<string, CardCycleSettings> {
   const map: Record<string, CardCycleSettings> = {
@@ -251,7 +300,7 @@ export function createInitialDB(): LocalFinanceDB {
   const now = new Date().toISOString();
   const initialCards = DEFAULT_CARDS.map((c) => ({ ...c }));
   return {
-    version: 5,
+    version: 6,
     masterEmail: DEFAULT_MASTER_EMAIL,
     authorizedUsers: [
       {
@@ -265,6 +314,12 @@ export function createInitialDB(): LocalFinanceDB {
     ],
     cards: initialCards,
     cardCycles: buildCardCyclesFromCards(initialCards),
+    categories: DEFAULT_CATEGORIES.map((c) => ({
+      ...c,
+      subcategories: [...c.subcategories],
+    })),
+    checkpoints: [],
+    lockedCycles: {},
     transactions: [],
     trash: [],
     recurringRules: [],
@@ -421,13 +476,93 @@ export function loadLocalDB(): LocalFinanceDB {
       }
     }
 
+    const normalizedCategories: CategoryConfig[] =
+      Array.isArray(parsed.categories) && parsed.categories.length > 0
+        ? parsed.categories.map((cat) => ({
+            id: cat.id || generateId('CAT'),
+            name: (cat.name || '').trim() || 'Outros',
+            subcategories: Array.isArray(cat.subcategories)
+              ? cat.subcategories.map((s) => String(s).trim()).filter(Boolean)
+              : [],
+            consumesRestockCeiling: Boolean(cat.consumesRestockCeiling),
+            isSystem: Boolean(cat.isSystem),
+            note: cat.note,
+          }))
+        : DEFAULT_CATEGORIES.map((c) => ({ ...c, subcategories: [...c.subcategories] }));
+
+    const normalizedCheckpoints: CashflowCheckpoint[] = Array.isArray(parsed.checkpoints)
+      ? parsed.checkpoints
+          .filter((cp) => cp && typeof cp.competencia === 'string')
+          .map((cp) => {
+            const gross = Math.max(0, Number(cp.grossSalesShoppbud) || 0);
+            const avail = Math.max(0, Number(cp.availableShoppbud) || 0);
+            const pagbank = Math.max(0, Number(cp.pagbankBalance) || 0);
+            const totalNetCycle = Number((avail + pagbank).toFixed(2));
+            const retentionAmount = Number(Math.max(0, gross - totalNetCycle).toFixed(2));
+            const retentionPct =
+              gross > 0 ? Number(((1 - totalNetCycle / gross) * 100).toFixed(2)) : 0;
+            return {
+              id: cp.id || generateId('CHK'),
+              competencia: cp.competencia,
+              recordedAt: cp.recordedAt || new Date().toISOString(),
+              grossSalesShoppbud: Number(gross.toFixed(2)),
+              availableShoppbud: Number(avail.toFixed(2)),
+              pagbankBalance: Number(pagbank.toFixed(2)),
+              totalNetCycle,
+              retentionAmount,
+              retentionPct,
+              recordedBy: cp.recordedBy,
+            };
+          })
+      : [];
+
+    const normalizedLockedCycles: Record<string, { lockedAt: string; lockedBy: string }> =
+      parsed.lockedCycles && typeof parsed.lockedCycles === 'object' ? { ...parsed.lockedCycles } : {};
+    for (const [comp, rec] of Object.entries(normalizedClosings)) {
+      if (rec.cycleLocked && !normalizedLockedCycles[comp]) {
+        normalizedLockedCycles[comp] = {
+          lockedAt: rec.lockedAt || rec.closedAt || new Date().toISOString(),
+          lockedBy: rec.lockedBy || masterEmail,
+        };
+      }
+    }
+
+    const rawTransactions = Array.isArray(parsed.transactions) ? parsed.transactions : [];
+    const normalizedTransactions: FinanceTransaction[] = rawTransactions.map((tx) => {
+      const mapped = mapLegacyCategoryToTaxonomy(
+        tx.category,
+        tx.subcategory,
+        tx.description,
+        tx.kind,
+        normalizedCategories
+      );
+      return {
+        ...tx,
+        category: mapped.category,
+        subcategory: mapped.subcategory,
+        dueDate:
+          tx.dueDate ||
+          (tx.kind === 'fixo' && tx.paymentMethod === 'Boleto' ? tx.purchaseDate : undefined),
+        boletoPixType:
+          tx.boletoPixType ||
+          (tx.kind === 'fixo'
+            ? tx.paymentMethod === 'Boleto'
+              ? 'Boleto'
+              : 'Pix'
+            : undefined),
+      };
+    });
+
     return {
-      version: 5,
+      version: 6,
       masterEmail,
       authorizedUsers: normalizedUsers,
       cards: normalizedCards,
       cardCycles: syncedCycles,
-      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+      categories: normalizedCategories,
+      checkpoints: normalizedCheckpoints,
+      lockedCycles: normalizedLockedCycles,
+      transactions: normalizedTransactions,
       trash: Array.isArray(parsed.trash) ? parsed.trash : [],
       recurringRules: Array.isArray(parsed.recurringRules) ? parsed.recurringRules : [],
       monthlyRevenues:
@@ -736,31 +871,198 @@ export function findMonthDuplicateMap(
   return duplicates;
 }
 
-export function normalizeExpenseCategory(
-  raw: unknown,
-  fallback: ExpenseCategory = 'Outros'
-): ExpenseCategory {
-  if (typeof raw !== 'string') return fallback;
+export function parseCategoryCell(raw: unknown): { category: string; subcategory?: string } {
+  if (typeof raw !== 'string') return { category: '' };
   const trimmed = raw.trim();
-  if (!trimmed) return fallback;
-  const exact = EXPENSE_CATEGORIES.find((cat) => cat.toLowerCase() === trimmed.toLowerCase());
-  if (exact) return exact;
-  const norm = trimmed
+  if (!trimmed) return { category: '' };
+  if (trimmed.includes('>')) {
+    const [cat, ...subParts] = trimmed.split('>');
+    const category = cat.trim();
+    const subcategory = subParts.join('>').trim();
+    return { category, subcategory: subcategory || undefined };
+  }
+  return { category: trimmed };
+}
+
+export function formatCategoryCell(category?: string, subcategory?: string): string {
+  const cat = (category || '').trim();
+  const sub = (subcategory || '').trim();
+  if (!cat) return 'Compras de Reposição > Outros';
+  return sub ? `${cat} > ${sub}` : cat;
+}
+
+export function inferCategoryAndSubcategory(
+  description: string,
+  kind?: FinanceTransaction['kind'],
+  invoiceCategory?: InvoiceItemCategory,
+  categories?: CategoryConfig[]
+): { category: string; subcategory: string } {
+  const norm = (description || '')
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
-  if (/atacad|estoque|mercado|mercadoria/.test(norm)) return 'Atacado/Estoque';
-  if (/bebida|cerveja|refri|agua\s+mineral|suco|picole|sorvete/.test(norm)) return 'Bebidas';
-  if (/embalag|limpeza|sacola|descart|higiene/.test(norm)) return 'Embalagens/Limpeza';
-  if (/combust|posto|gasolina|etanol|diesel|shell|ipiranga|petrobras/.test(norm)) return 'Combustível';
-  if (/energia|luz|agua|internet|wifi|fibra|telecom|vivo|claro|tim|enel|coelba/.test(norm)) {
-    return 'Energia/Água/Internet';
+
+  const available = categories && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+  const pick = (catName: string, subName: string): { category: string; subcategory: string } => {
+    const foundCat = available.find((c) => c.name.toLowerCase() === catName.toLowerCase());
+    if (foundCat) {
+      const foundSub = foundCat.subcategories.find(
+        (s) => s.toLowerCase() === subName.toLowerCase()
+      );
+      return {
+        category: foundCat.name,
+        subcategory: foundSub || foundCat.subcategories[0] || subName,
+      };
+    }
+    return { category: catName, subcategory: subName };
+  };
+
+  if (kind === 'combustivel') {
+    return pick('Combustível e Deslocamento', 'Combustível');
   }
-  if (/manut|reparo|conserto|tecnic|ferrag|peca|eletric|refriger/.test(norm)) return 'Manutenção';
-  if (/tarifa|anuidade|juros|iof|encargo|taxa|licenca|mei|inhouse|palm|totem/.test(norm)) {
-    return 'Tarifas/Anuidade';
+  if (invoiceCategory === 'tarifa_anuidade' || invoiceCategory === 'encargo') {
+    return pick('Impostos, Taxas e Bancos', 'Anuidade / Tarifa de cartão');
   }
-  return fallback;
+
+  // Combustível e Deslocamento
+  if (/posto|combust|gasolina|etanol|diesel|abastec|ipiranga|shell|petrobras|br\s+distrib|gnv/.test(norm)) {
+    return pick('Combustível e Deslocamento', 'Combustível');
+  }
+  if (/estacionamento|pedagio|zona\s+azul|estapar|sem\s+parar/.test(norm)) {
+    return pick('Combustível e Deslocamento', 'Estacionamento / Pedágio');
+  }
+  if (/oficina|borracharia|oleo\s+motor|pneu|uber|99pop|transporte|frete/.test(norm)) {
+    return pick('Combustível e Deslocamento', 'Manutenção / Transporte');
+  }
+
+  // Retiradas e Acertos
+  if (/pro[\s-]?labore|lucro|70\/30|retirada/.test(norm)) {
+    return pick('Retiradas e Acertos', 'Pró-labore / Lucro (70/30)');
+  }
+  if (/acerto\s+evandro|evandro\s+acerto/.test(norm)) {
+    return pick('Retiradas e Acertos', 'Acerto Evandro');
+  }
+  if (/recuperacao\s+zeu|\bzeu\b/.test(norm)) {
+    return pick('Retiradas e Acertos', 'Recuperação Zeu');
+  }
+
+  // Impostos, Taxas e Bancos
+  if (/\bdas\b|\bmei\b|imposto|simples\s+nacional|receita\s+federal|alvara|tributo/.test(norm)) {
+    return pick('Impostos, Taxas e Bancos', 'DAS / MEI / Impostos');
+  }
+  if (/anuidade|tarifa|iof|encargo|juros|multa|banco|manutencao\s+de\s+conta/.test(norm)) {
+    return pick('Impostos, Taxas e Bancos', 'Anuidade / Tarifa de cartão');
+  }
+  if (/maquininha|pagseguro|pagbank\s+taxa|stone|cielo|rede|getnet|aluguel\s+maquina/.test(norm)) {
+    return pick('Impostos, Taxas e Bancos', 'Taxas de maquininha');
+  }
+
+  // Serviços e Infraestrutura
+  if (/internet|fibra|wifi|vivo|claro|\btim\b|telecom|oi\s+fibra/.test(norm)) {
+    return pick('Serviços e Infraestrutura', 'Internet');
+  }
+  if (/energia|luz|coelba|enel|cemig|embasa|sabesp|\bagua\b|saneamento|condominio/.test(norm)) {
+    return pick('Serviços e Infraestrutura', 'Energia / Água');
+  }
+  if (/inhouse|palm|totem|sistema|mensalidade|licenca|software|assinatura|shoppbud/.test(norm)) {
+    return pick('Serviços e Infraestrutura', 'Sistema / Mensalidade');
+  }
+  if (/manutencao|reparo|conserto|freezer|geladeira|refrigeracao|ar\s+condicionado|eletricista|pecas|ferragem/.test(norm)) {
+    return pick('Serviços e Infraestrutura', 'Manutenção / Reparos');
+  }
+
+  // Compras de Reposição
+  if (/sorvet|picole|kibon|gelato|acai|pote\s+de\s+sorvete/.test(norm)) {
+    return pick('Compras de Reposição', 'Sorvetes e Picolés');
+  }
+  if (
+    /atacadao|atacado|assai|mix\s+mateus|atakarejo|sam\s*s|makro|supermercado|mercado|distribuidora|mercearia|marmita|biscoito|alimento|estoque|padaria|acougue|hortifruti|bebida|ambev|coca|heineken|cerveja|refriger|suco|embalag|sacola|limpeza/.test(
+      norm
+    )
+  ) {
+    return pick('Compras de Reposição', 'Supermercado / Atacado');
+  }
+
+  if (kind === 'cartao') {
+    return pick('Compras de Reposição', 'Outros');
+  }
+  return pick('Serviços e Infraestrutura', 'Sistema / Mensalidade');
+}
+
+export function mapLegacyCategoryToTaxonomy(
+  rawCategory: unknown,
+  rawSubcategory?: string,
+  description = '',
+  kind?: FinanceTransaction['kind'],
+  categories?: CategoryConfig[]
+): { category: string; subcategory: string } {
+  const available = categories && categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+  const parsed = parseCategoryCell(rawCategory);
+  const catStr = parsed.category;
+  const subStr = (rawSubcategory || parsed.subcategory || '').trim();
+
+  if (catStr) {
+    const exact = available.find((c) => c.name.toLowerCase() === catStr.toLowerCase());
+    if (exact) {
+      const matchedSub = subStr
+        ? exact.subcategories.find((s) => s.toLowerCase() === subStr.toLowerCase()) || subStr
+        : inferCategoryAndSubcategory(description, kind, undefined, available).subcategory;
+      const finalSub = exact.subcategories.includes(matchedSub)
+        ? matchedSub
+        : exact.subcategories[0] || matchedSub || 'Outros';
+      return { category: exact.name, subcategory: finalSub };
+    }
+
+    // Legacy category name migration
+    const norm = catStr
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    if (/atacad|estoque|bebida|embalag|limpeza|reposicao|mercadoria/.test(norm)) {
+      if (/sorvet|picole/.test((description || '').toLowerCase())) {
+        return { category: 'Compras de Reposição', subcategory: 'Sorvetes e Picolés' };
+      }
+      return { category: 'Compras de Reposição', subcategory: 'Supermercado / Atacado' };
+    }
+    if (/combust|deslocamento/.test(norm)) {
+      return { category: 'Combustível e Deslocamento', subcategory: 'Combustível' };
+    }
+    if (/energia|agua|internet/.test(norm)) {
+      const sub = /internet|fibra/i.test(description) ? 'Internet' : 'Energia / Água';
+      return { category: 'Serviços e Infraestrutura', subcategory: sub };
+    }
+    if (/manut|reparo|infra/.test(norm)) {
+      return { category: 'Serviços e Infraestrutura', subcategory: 'Manutenção / Reparos' };
+    }
+    if (/tarifa|anuidade|imposto|taxa|banco/.test(norm)) {
+      if (/\bmei\b|\bdas\b|imposto/i.test(description)) {
+        return { category: 'Impostos, Taxas e Bancos', subcategory: 'DAS / MEI / Impostos' };
+      }
+      if (/inhouse|palm|totem|licenca|sistema/i.test(description)) {
+        return { category: 'Serviços e Infraestrutura', subcategory: 'Sistema / Mensalidade' };
+      }
+      return { category: 'Impostos, Taxas e Bancos', subcategory: 'Anuidade / Tarifa de cartão' };
+    }
+    if (/retirada|acerto|pro[\s-]?labore|zeu/.test(norm)) {
+      return { category: 'Retiradas e Acertos', subcategory: 'Pró-labore / Lucro (70/30)' };
+    }
+  }
+
+  return inferCategoryAndSubcategory(description, kind, undefined, available);
+}
+
+export function normalizeExpenseCategory(
+  raw: unknown,
+  fallback: ExpenseCategory = 'Compras de Reposição'
+): ExpenseCategory {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  const parsed = parseCategoryCell(raw);
+  const exact = EXPENSE_CATEGORIES.find(
+    (cat) => cat.toLowerCase() === parsed.category.toLowerCase()
+  );
+  if (exact) return exact;
+  return mapLegacyCategoryToTaxonomy(raw).category || fallback;
 }
 
 export function inferExpenseCategory(
@@ -768,41 +1070,7 @@ export function inferExpenseCategory(
   kind?: FinanceTransaction['kind'],
   invoiceCategory?: InvoiceItemCategory
 ): ExpenseCategory {
-  if (kind === 'combustivel') return 'Combustível';
-  if (invoiceCategory === 'tarifa_anuidade' || invoiceCategory === 'encargo') {
-    return 'Tarifas/Anuidade';
-  }
-  const norm = (description || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  if (/posto|combust|gasolina|etanol|diesel|ipiranga|shell|petrobras|br\s+distrib/.test(norm)) {
-    return 'Combustível';
-  }
-  if (/anuidade|tarifa|iof|encargo|juros|multa|\bmei\b|totem\s+licenca|inhouse|palm/.test(norm)) {
-    return 'Tarifas/Anuidade';
-  }
-  if (/internet|fibra|energia|luz|coelba|enel|cemig|embasa|sabesp|\bagua\b|telefone|claro|vivo|\btim\b/.test(norm)) {
-    return 'Energia/Água/Internet';
-  }
-  if (/bebida|ambev|coca|heineken|cerveja|refriger|distribuidora\s+de\s+bebida|deposito\s+de\s+bebida|adega|suco/.test(norm)) {
-    return 'Bebidas';
-  }
-  if (/embalag|sacola|limpeza|descartav|plastico|papelao|detergente|higiene/.test(norm)) {
-    return 'Embalagens/Limpeza';
-  }
-  if (/manutencao|reparo|conserto|freezer|geladeira|refrigeracao|ar\s+condicionado|eletricista|pecas|ferragem/.test(norm)) {
-    return 'Manutenção';
-  }
-  if (
-    /atacadao|assai|mix\s+mateus|atakarejo|sam\s*s|makro|supermercado|mercado|distribuidora|mercearia|marmita|picole|sorvete|lene|biscoito|alimento|estoque|padaria|acougue|hortifruti/.test(
-      norm
-    )
-  ) {
-    return 'Atacado/Estoque';
-  }
-  return 'Outros';
+  return inferCategoryAndSubcategory(description, kind, invoiceCategory).category;
 }
 
 const EVANDRO_FUEL_REGEX =
@@ -818,24 +1086,37 @@ export function isFuelText(text: string): boolean {
 
 /**
  * Classifies Cartão Evandro entries automatically into:
- * - 'combustivel' (when mentioning posto/gasolina/etanol/diesel/abastecimento or category Combustível)
+ * - 'combustivel' (when mentioning posto/gasolina/etanol/diesel/abastecimento or category Combustível e Deslocamento)
  * - 'esporadica' (punctual store purchases)
  */
 export function classifyEvandroCardTx(
-  tx: Pick<FinanceTransaction, 'kind' | 'cardName' | 'category' | 'description' | 'note'>
+  tx: Pick<FinanceTransaction, 'kind' | 'cardName' | 'category' | 'subcategory' | 'description' | 'note'>
 ): EvandroCardSubType {
   if (tx.kind === 'combustivel') return 'combustivel';
-  if (tx.category === 'Combustível') return 'combustivel';
+  if (
+    tx.category === 'Combustível' ||
+    tx.category === 'Combustível e Deslocamento' ||
+    tx.subcategory === 'Combustível'
+  ) {
+    return 'combustivel';
+  }
   if (isFuelText(`${tx.description || ''} ${tx.note || ''}`)) return 'combustivel';
   return 'esporadica';
 }
 
 export function getTransactionCategory(tx: FinanceTransaction): ExpenseCategory {
-  if (tx.cardName === 'Cartão Evandro' && classifyEvandroCardTx(tx) === 'combustivel') {
-    return 'Combustível';
+  if (tx.category && tx.category.trim()) {
+    return tx.category.trim();
   }
-  if (tx.category) return normalizeExpenseCategory(tx.category);
+  if (tx.cardName === 'Cartão Evandro' && classifyEvandroCardTx(tx) === 'combustivel') {
+    return 'Combustível e Deslocamento';
+  }
   return inferExpenseCategory(tx.description, tx.kind);
+}
+
+export function getTransactionSubcategory(tx: FinanceTransaction): string {
+  if (tx.subcategory && tx.subcategory.trim()) return tx.subcategory.trim();
+  return inferCategoryAndSubcategory(tx.description, tx.kind).subcategory;
 }
 
 export function inferSheetExpenseType(tx: FinanceTransaction): SheetExpenseType {
@@ -856,6 +1137,8 @@ export function createCardPurchaseTransactions(params: {
   totalInstallments: number;
   closingDay: number;
   category?: ExpenseCategory;
+  subcategory?: string;
+  attachmentNote?: string;
   urgentRestock?: boolean;
   createdBy?: string;
 }): FinanceTransaction[] {
@@ -871,8 +1154,9 @@ export function createCardPurchaseTransactions(params: {
 
   const firstComp = computeCardFirstCompetencia(params.purchaseDate, params.closingDay);
   const groupId = generateId('GRP');
-  const resolvedCategory =
-    params.category || inferExpenseCategory(params.description.trim(), 'cartao');
+  const inferred = inferCategoryAndSubcategory(params.description.trim(), 'cartao');
+  const resolvedCategory = params.category || inferred.category;
+  const resolvedSubcategory = params.subcategory || inferred.subcategory;
 
   return amounts.map((amount, idx) => {
     const installmentNumber = idx + 1;
@@ -883,9 +1167,12 @@ export function createCardPurchaseTransactions(params: {
       kind: 'cartao',
       sheetType: 'Cartão',
       category: resolvedCategory,
+      subcategory: resolvedSubcategory,
       cardName: params.cardName,
       paymentMethod: 'Crédito',
       description: params.description.trim(),
+      attachmentNote: params.attachmentNote?.trim() || undefined,
+      note: params.attachmentNote?.trim() || undefined,
       purchaseDate: params.purchaseDate,
       competencia,
       amount,
@@ -936,7 +1223,8 @@ export function createFuelTransaction(params: {
     groupId: id,
     kind: 'combustivel',
     sheetType: 'Combustível',
-    category: params.category || 'Combustível',
+    category: params.category || 'Combustível e Deslocamento',
+    subcategory: 'Combustível',
     cardName: params.paymentMethod === 'Crédito' ? params.cardName : undefined,
     paymentMethod: params.paymentMethod,
     description: label,
@@ -971,16 +1259,20 @@ export function createBillOrPixTransactions(params: {
   totalInstallments: number;
   isRecurring: boolean;
   category?: ExpenseCategory;
+  subcategory?: string;
+  note?: string;
   createdBy?: string;
 }): {
   transactions: FinanceTransaction[];
   recurringRule?: RecurringExpenseRule;
 } {
-  const normalizedDate = normalizeToISODate(params.dueDate);
+  const normalizedDate = normalizeToISODate(params.dueDate) || getTodayISO();
   const startCompetencia = normalizedDate.slice(0, 7);
   const dayOfMonth = Number.parseInt(normalizedDate.slice(8, 10), 10) || 10;
-  const resolvedCategory =
-    params.category || inferExpenseCategory(params.description.trim(), 'fixo');
+  const inferred = inferCategoryAndSubcategory(params.description.trim(), 'fixo');
+  const resolvedCategory = params.category || inferred.category;
+  const resolvedSubcategory = params.subcategory || inferred.subcategory;
+  const boletoPixType: 'Boleto' | 'Pix' = params.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix';
 
   if (params.isRecurring) {
     const ruleId = generateId('REC');
@@ -988,21 +1280,28 @@ export function createBillOrPixTransactions(params: {
       id: ruleId,
       description: params.description.trim(),
       paymentMethod: params.paymentMethod,
+      category: resolvedCategory,
+      subcategory: resolvedSubcategory,
       amount: Number(params.amount.toFixed(2)),
       dayOfMonth: clampDay(dayOfMonth, 10),
       startCompetencia,
       active: true,
       skippedCompetencias: [],
     };
+    const txDate = clampDateInCompetencia(startCompetencia, rule.dayOfMonth);
     const firstTx: FinanceTransaction = {
       id: generateId('FIX'),
       groupId: ruleId,
       kind: 'fixo',
       sheetType: params.paymentMethod === 'Boleto' ? 'Boleto' : 'Fixo',
       category: resolvedCategory,
+      subcategory: resolvedSubcategory,
       paymentMethod: params.paymentMethod,
+      boletoPixType,
+      dueDate: txDate,
       description: rule.description,
-      purchaseDate: clampDateInCompetencia(startCompetencia, rule.dayOfMonth),
+      note: params.note?.trim() || undefined,
+      purchaseDate: txDate,
       competencia: startCompetencia,
       amount: rule.amount,
       paidAmount: 0,
@@ -1036,15 +1335,20 @@ export function createBillOrPixTransactions(params: {
   const transactions: FinanceTransaction[] = Array.from({ length: count }, (_, idx) => {
     const installmentNumber = idx + 1;
     const competencia = addMonthsToCompetencia(startCompetencia, idx);
+    const txDate = clampDateInCompetencia(competencia, dayOfMonth);
     return {
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
       kind: 'fixo',
       sheetType,
       category: resolvedCategory,
+      subcategory: resolvedSubcategory,
       paymentMethod: params.paymentMethod,
+      boletoPixType,
+      dueDate: params.paymentMethod === 'Boleto' || params.dueDate ? txDate : undefined,
       description: params.description.trim(),
-      purchaseDate: clampDateInCompetencia(competencia, dayOfMonth),
+      note: params.note?.trim() || undefined,
+      purchaseDate: txDate,
       competencia,
       amount: eachAmount,
       paidAmount: 0,
@@ -1196,15 +1500,20 @@ export function getEffectiveTransactionsForCompetencia(
     if (rule.skippedCompetencias?.includes(competencia)) continue;
     if (existingRuleIds.has(rule.id)) continue;
 
+    const txDate = clampDateInCompetencia(competencia, rule.dayOfMonth);
+    const inferred = inferCategoryAndSubcategory(rule.description, 'fixo', undefined, db.categories);
     virtualRecurring.push({
       id: `VIRTUAL-${rule.id}-${competencia}`,
       groupId: rule.id,
       kind: 'fixo',
       sheetType: rule.paymentMethod === 'Boleto' ? 'Boleto' : 'Fixo',
-      category: inferExpenseCategory(rule.description, 'fixo'),
+      category: rule.category || inferred.category,
+      subcategory: rule.subcategory || inferred.subcategory,
       paymentMethod: rule.paymentMethod,
+      boletoPixType: rule.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix',
+      dueDate: txDate,
       description: rule.description,
-      purchaseDate: clampDateInCompetencia(competencia, rule.dayOfMonth),
+      purchaseDate: txDate,
       competencia,
       amount: rule.amount,
       paidAmount: 0,
@@ -1908,3 +2217,462 @@ export function exportTransactionsToCSV(db: LocalFinanceDB): string {
   ]);
   return [headers.join(';'), ...rows.map((r) => r.map(escape).join(';'))].join('\n');
 }
+
+// ============================================================
+// CHECKPOINTS, TETO DE REPOSIÇÃO, ANTI-DUPLICIDADE, VENCIMENTOS E MIGRAÇÃO SEGURA
+// ============================================================
+
+export function getCategories(db: LocalFinanceDB): CategoryConfig[] {
+  return Array.isArray(db.categories) && db.categories.length > 0
+    ? db.categories
+    : DEFAULT_CATEGORIES;
+}
+
+export function doesTransactionConsumeRestockCeiling(
+  tx: FinanceTransaction,
+  categories: CategoryConfig[]
+): boolean {
+  const txCat = getTransactionCategory(tx).trim().toLowerCase();
+  const matched = categories.find((c) => c.name.trim().toLowerCase() === txCat);
+  if (matched) {
+    return Boolean(matched.consumesRestockCeiling);
+  }
+  return txCat === 'compras de reposição';
+}
+
+export function getCheckpointsForCompetencia(
+  db: LocalFinanceDB,
+  competencia: string
+): CashflowCheckpoint[] {
+  return (db.checkpoints || [])
+    .filter((cp) => cp.competencia === competencia)
+    .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+}
+
+export function getLatestCheckpointForCompetencia(
+  db: LocalFinanceDB,
+  competencia: string
+): CashflowCheckpoint | null {
+  const list = getCheckpointsForCompetencia(db, competencia);
+  return list.length > 0 ? list[0] : null;
+}
+
+export function createCashflowCheckpoint(params: {
+  competencia: string;
+  grossSalesShoppbud: number;
+  availableShoppbud: number;
+  pagbankBalance: number;
+  recordedBy?: string;
+}): CashflowCheckpoint {
+  const gross = Math.max(0, Number(params.grossSalesShoppbud) || 0);
+  const avail = Math.max(0, Number(params.availableShoppbud) || 0);
+  const pagbank = Math.max(0, Number(params.pagbankBalance) || 0);
+  const totalNetCycle = Number((avail + pagbank).toFixed(2));
+  const retentionAmount = Number(Math.max(0, gross - totalNetCycle).toFixed(2));
+  const retentionPct =
+    gross > 0 ? Number(((1 - totalNetCycle / gross) * 100).toFixed(2)) : 0;
+
+  return {
+    id: generateId('CHK'),
+    competencia: params.competencia,
+    recordedAt: new Date().toISOString(),
+    grossSalesShoppbud: Number(gross.toFixed(2)),
+    availableShoppbud: Number(avail.toFixed(2)),
+    pagbankBalance: Number(pagbank.toFixed(2)),
+    totalNetCycle,
+    retentionAmount,
+    retentionPct,
+    recordedBy: params.recordedBy,
+  };
+}
+
+export function isCycleLocked(db: LocalFinanceDB, competencia: string): boolean {
+  return Boolean(db.lockedCycles?.[competencia] || db.monthlyClosings?.[competencia]?.cycleLocked);
+}
+
+/**
+ * Cycle closing lock is naturally unlocked starting day 30 of the sales month or day 1st of the closing month (or past months).
+ */
+export function isCycleCloseWindowOpen(competencia: string, todayISO = getTodayISO()): boolean {
+  const currentComp = todayISO.slice(0, 7);
+  if (competencia < currentComp) return true;
+  if (competencia === currentComp) {
+    const day = Number.parseInt(todayISO.slice(8, 10), 10) || 1;
+    return day >= 1;
+  }
+  const prevOfTarget = addMonthsToCompetencia(competencia, -1);
+  if (prevOfTarget === currentComp) {
+    const day = Number.parseInt(todayISO.slice(8, 10), 10) || 1;
+    return day >= 30;
+  }
+  return false;
+}
+
+export interface RestockCeilingSummary {
+  competencia: string;
+  latestCheckpoint: CashflowCheckpoint | null;
+  totalLiquidoCiclo: number; // Disponível Shoppbud + Saldo PagBank (ou projeção/receita)
+  retencaoEfetivaPct: number;
+  retencaoEfetivaBRL: number;
+  compromissosNaoReposicao: number; // Parcelas antigas + Boletos/Pix/Fixos + Combustível/outros
+  totalParcelasBoletosFixos: number; // Total compromissos do ciclo (p/ Gráfico 1)
+  tetoSugerido: number;
+  tetoAtivo: number;
+  isManualTeto: boolean;
+  consumidoReposicao: number; // SOMENTE lançamentos na categoria "Compras de Reposição"
+  disponivelReposicao: number;
+  percentUsed: number; // 0..999
+  isWarning80: boolean;
+  isExceeded: boolean;
+  faltaPagarNoCiclo: number; // Gráfico 2: o que falta pagar no ciclo
+  caixaDisponivelReceber: number; // Gráfico 2: caixa disponível p/ receber/resgatar
+  coberturaPct: number;
+}
+
+export function computeRestockCeilingSummary(
+  db: LocalFinanceDB,
+  competencia: string
+): RestockCeilingSummary {
+  const categories = getCategories(db);
+  const latestCheckpoint = getLatestCheckpointForCompetencia(db, competencia);
+  const monthTotals = computeMonthTotals(db, competencia);
+  const shoppbud = computeShoppbudProjection(db, competencia);
+  const tracker = db.shoppbudByMonth?.[competencia];
+  const txs = getEffectiveTransactionsForCompetencia(db, competencia);
+
+  const totalLiquidoCiclo = latestCheckpoint
+    ? latestCheckpoint.totalNetCycle
+    : shoppbud.baseNetForCeiling > 0
+      ? shoppbud.baseNetForCeiling
+      : monthTotals.cashAvailableForCycle;
+
+  const retencaoEfetivaPct = latestCheckpoint
+    ? latestCheckpoint.retentionPct
+    : shoppbud.historicalRetentionPct;
+
+  const retencaoEfetivaBRL = latestCheckpoint
+    ? latestCheckpoint.retentionAmount
+    : 0;
+
+  // SOMENTE a categoria "Compras de Reposição" consome o teto de reposição!
+  let consumidoReposicao = 0;
+  let compromissosNaoReposicao = 0;
+
+  for (const tx of txs) {
+    if (doesTransactionConsumeRestockCeiling(tx, categories)) {
+      consumidoReposicao += tx.amount;
+    } else {
+      compromissosNaoReposicao += tx.amount;
+    }
+  }
+
+  // Include checklist fixed items that aren't already represented as individual txs
+  const checklistFixedBaseline = Math.max(
+    0,
+    monthTotals.fixosChecklistTotal + monthTotals.zeuMonitoringFixed
+  );
+  const totalCompromissosNaoReposicao = Number(
+    (compromissosNaoReposicao + checklistFixedBaseline).toFixed(2)
+  );
+  const totalParcelasBoletosFixos = Number(
+    Math.max(monthTotals.totalContasPagar, totalCompromissosNaoReposicao + consumidoReposicao).toFixed(2)
+  );
+
+  const safetyMarginPct =
+    typeof tracker?.safetyMarginPct === 'number' && Number.isFinite(tracker.safetyMarginPct)
+      ? Math.max(0, Math.min(50, tracker.safetyMarginPct))
+      : 10;
+  const safetyBRL = Number(((totalLiquidoCiclo * safetyMarginPct) / 100).toFixed(2));
+  const tetoSugerido = Number(
+    Math.max(0, totalLiquidoCiclo - totalCompromissosNaoReposicao - safetyBRL).toFixed(2)
+  );
+
+  const isManualTeto =
+    typeof tracker?.manualBudgetLimit === 'number' &&
+    Number.isFinite(tracker.manualBudgetLimit) &&
+    tracker.manualBudgetLimit >= 0;
+
+  const tetoAtivo = isManualTeto
+    ? Number((tracker?.manualBudgetLimit || 0).toFixed(2))
+    : tetoSugerido;
+
+  const safeConsumido = Number(consumidoReposicao.toFixed(2));
+  const disponivelReposicao = Number((tetoAtivo - safeConsumido).toFixed(2));
+  const percentUsed =
+    tetoAtivo > 0
+      ? Math.round((safeConsumido / tetoAtivo) * 100)
+      : safeConsumido > 0
+        ? 100
+        : 0;
+
+  const caixaDisponivelReceber = Number(
+    Math.max(totalLiquidoCiclo, monthTotals.cashAvailableForCycle).toFixed(2)
+  );
+  const faltaPagarNoCiclo = monthTotals.faltaPagar;
+  const coberturaPct =
+    faltaPagarNoCiclo > 0
+      ? Math.min(100, Math.round((caixaDisponivelReceber / faltaPagarNoCiclo) * 100))
+      : caixaDisponivelReceber > 0
+        ? 100
+        : 0;
+
+  return {
+    competencia,
+    latestCheckpoint,
+    totalLiquidoCiclo: Number(totalLiquidoCiclo.toFixed(2)),
+    retencaoEfetivaPct,
+    retencaoEfetivaBRL,
+    compromissosNaoReposicao: totalCompromissosNaoReposicao,
+    totalParcelasBoletosFixos,
+    tetoSugerido,
+    tetoAtivo,
+    isManualTeto,
+    consumidoReposicao: safeConsumido,
+    disponivelReposicao,
+    percentUsed,
+    isWarning80: percentUsed >= 80,
+    isExceeded: percentUsed >= 100 || disponivelReposicao < 0,
+    faltaPagarNoCiclo,
+    caixaDisponivelReceber,
+    coberturaPct,
+  };
+}
+
+/**
+ * Classifies due dates for Boletos e Pix:
+ * - 'pago' if already checked
+ * - 'vencido' if dueDate < today
+ * - 'hoje' if dueDate === today
+ * - 'proximos_3_dias' if dueDate is 1..3 days ahead
+ * - 'futuro' if > 3 days ahead
+ */
+export function classifyDueDateStatus(
+  dueDateISO?: string,
+  checked?: boolean,
+  todayISO = getTodayISO()
+): DueDateAlertStatus {
+  if (checked) return 'pago';
+  const norm = normalizeToISODate(dueDateISO);
+  const mDue = /^(\d{4})-(\d{2})-(\d{2})$/.exec(norm);
+  const mToday = /^(\d{4})-(\d{2})-(\d{2})$/.exec(todayISO);
+  if (!mDue || !mToday) return 'sem_vencimento';
+
+  const tDue = Date.UTC(Number(mDue[1]), Number(mDue[2]) - 1, Number(mDue[3]));
+  const tToday = Date.UTC(Number(mToday[1]), Number(mToday[2]) - 1, Number(mToday[3]));
+  const diffDays = Math.round((tDue - tToday) / 86400000);
+
+  if (diffDays < 0) return 'vencido';
+  if (diffDays === 0) return 'hoje';
+  if (diffDays <= 3) return 'proximos_3_dias';
+  return 'futuro';
+}
+
+export function getPaymentChannelLabel(tx: Pick<FinanceTransaction, 'kind' | 'cardName' | 'paymentMethod' | 'boletoPixType'>): string {
+  if (tx.kind === 'cartao' || tx.cardName) {
+    return tx.cardName || 'Cartão';
+  }
+  if (tx.boletoPixType) return tx.boletoPixType;
+  return tx.paymentMethod || 'Pix';
+}
+
+/**
+ * Strict Anti-Duplicity Check (blocks silent writes on manual launch, import & closing):
+ * Compares incoming transactions against existing transactions by:
+ * - Date tolerance ±1 day (purchaseDate or dueDate)
+ * - Exact/near value (±R$ 0,05)
+ * - Same payment method / card
+ * - Normalized description match
+ */
+export function findPotentialDuplicates(
+  existingTxs: FinanceTransaction[],
+  incomingTxs: FinanceTransaction[]
+): DuplicateConflictPair[] {
+  const conflicts: DuplicateConflictPair[] = [];
+
+  for (const incoming of incomingTxs) {
+    const incChannel = getPaymentChannelLabel(incoming).toLowerCase();
+    const incDesc = normalizeDescriptionForKey(incoming.description);
+    const incCents = Math.abs(Math.round(incoming.amount * 100));
+    const incDate = incoming.dueDate || incoming.purchaseDate;
+
+    for (const existing of existingTxs) {
+      if (existing.id === incoming.id) continue;
+
+      const exChannel = getPaymentChannelLabel(existing).toLowerCase();
+      if (incChannel !== exChannel) continue;
+
+      const exCents = Math.abs(Math.round(existing.amount * 100));
+      const centsDiff = Math.abs(incCents - exCents);
+      if (centsDiff > 5) continue;
+
+      const exDate = existing.dueDate || existing.purchaseDate;
+      const dayDiff = isoDateDiffDays(incDate, exDate);
+      const sameComp = existing.competencia === incoming.competencia;
+      if (dayDiff > 1 && !(sameComp && existing.installmentNumber === incoming.installmentNumber && existing.totalInstallments === incoming.totalInstallments)) {
+        continue;
+      }
+
+      const exDesc = normalizeDescriptionForKey(existing.description);
+      const descMatches =
+        descriptionsLookEquivalent(incDesc, exDesc) ||
+        (dayDiff <= 1 && centsDiff === 0 && incChannel === exChannel);
+      if (!descMatches) continue;
+
+      const reasons: string[] = [];
+      if (dayDiff === 0) reasons.push('Mesma data');
+      else if (dayDiff === 1) reasons.push('Data com diferença de ±1 dia');
+      else reasons.push(`Mesma competência (${existing.competencia})`);
+
+      if (centsDiff === 0) reasons.push('Valor idêntico');
+      else reasons.push('Valor aproximado (±R$ 0,05)');
+
+      reasons.push(`Meio: ${getPaymentChannelLabel(existing)}`);
+      if (descriptionsLookEquivalent(incDesc, exDesc)) {
+        reasons.push('Descrição equivalente');
+      }
+
+      conflicts.push({
+        id: `${incoming.id}__${existing.id}`,
+        incomingTx: incoming,
+        existingTx: existing,
+        reasons,
+      });
+      break; // Report the strongest match per incoming tx
+    }
+  }
+
+  return conflicts;
+}
+
+/**
+ * Finds suspected duplicate pairs already inside a cycle (for closing audit).
+ */
+export function findCycleDuplicatePairs(
+  txs: FinanceTransaction[]
+): DuplicateConflictPair[] {
+  const seen: FinanceTransaction[] = [];
+  const pairs: DuplicateConflictPair[] = [];
+  for (const tx of txs) {
+    const found = findPotentialDuplicates(seen, [tx]);
+    if (found.length > 0) {
+      pairs.push(found[0]);
+    }
+    seen.push(tx);
+  }
+  return pairs;
+}
+
+/**
+ * Safe Category/Subcategory Migration Impact Counter.
+ */
+export function getCategoryImpact(
+  db: LocalFinanceDB,
+  categoryName: string,
+  subcategoryName?: string
+): {
+  transactions: FinanceTransaction[];
+  recurringRules: RecurringExpenseRule[];
+  totalCount: number;
+} {
+  const targetCat = categoryName.trim().toLowerCase();
+  const targetSub = subcategoryName ? subcategoryName.trim().toLowerCase() : null;
+
+  const affectedTxs = db.transactions.filter((tx) => {
+    const catMatch = getTransactionCategory(tx).trim().toLowerCase() === targetCat;
+    if (!catMatch) return false;
+    if (!targetSub) return true;
+    return getTransactionSubcategory(tx).trim().toLowerCase() === targetSub;
+  });
+
+  const affectedRules = db.recurringRules.filter((r) => {
+    const catMatch = (r.category || '').trim().toLowerCase() === targetCat;
+    if (!catMatch) return false;
+    if (!targetSub) return true;
+    return (r.subcategory || '').trim().toLowerCase() === targetSub;
+  });
+
+  return {
+    transactions: affectedTxs,
+    recurringRules: affectedRules,
+    totalCount: affectedTxs.length + affectedRules.length,
+  };
+}
+
+/**
+ * Atomically migrates affected transactions & recurring rules from an old category/subcategory
+ * to a target category/subcategory, ensuring zero broken data in App & Google Sheets.
+ */
+export function migrateCategoryRecords(
+  db: LocalFinanceDB,
+  params: {
+    sourceCategory: string;
+    sourceSubcategory?: string;
+    targetCategory: string;
+    targetSubcategory: string;
+    nextCategories: CategoryConfig[];
+  }
+): { nextDb: LocalFinanceDB; migratedTxCount: number; migratedRuleCount: number } {
+  const srcCat = params.sourceCategory.trim().toLowerCase();
+  const srcSub = params.sourceSubcategory ? params.sourceSubcategory.trim().toLowerCase() : null;
+
+  let migratedTxCount = 0;
+  const nextTransactions = db.transactions.map((tx) => {
+    const catMatch = getTransactionCategory(tx).trim().toLowerCase() === srcCat;
+    const subMatch = !srcSub || getTransactionSubcategory(tx).trim().toLowerCase() === srcSub;
+    if (catMatch && subMatch) {
+      migratedTxCount += 1;
+      return {
+        ...tx,
+        category: params.targetCategory,
+        subcategory: params.targetSubcategory,
+      };
+    }
+    return tx;
+  });
+
+  let migratedRuleCount = 0;
+  const nextRules = db.recurringRules.map((rule) => {
+    const catMatch = (rule.category || '').trim().toLowerCase() === srcCat;
+    const subMatch = !srcSub || (rule.subcategory || '').trim().toLowerCase() === srcSub;
+    if (catMatch && subMatch) {
+      migratedRuleCount += 1;
+      return {
+        ...rule,
+        category: params.targetCategory,
+        subcategory: params.targetSubcategory,
+      };
+    }
+    return rule;
+  });
+
+  return {
+    nextDb: {
+      ...db,
+      categories: params.nextCategories,
+      transactions: nextTransactions,
+      recurringRules: nextRules,
+    },
+    migratedTxCount,
+    migratedRuleCount,
+  };
+}
+
+/**
+ * Creates a dated 1-click JSON backup snapshot ready for immediate download.
+ */
+export function createDatedBackupSnapshot(db: LocalFinanceDB): {
+  filename: string;
+  json: string;
+} {
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const min = String(now.getMinutes()).padStart(2, '0');
+  return {
+    filename: `backup-inhouse-${yyyy}-${mm}-${dd}-${hh}${min}.json`,
+    json: exportDBToJSON(db),
+  };
+}
+

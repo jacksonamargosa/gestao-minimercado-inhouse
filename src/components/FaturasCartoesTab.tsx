@@ -1,0 +1,989 @@
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Circle,
+  CreditCard,
+  FileSpreadsheet,
+  Lock,
+  Paperclip,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  OFFICIAL_PAYMENT_FILTERS,
+  type FinanceTransaction,
+  type LocalFinanceDB,
+  type MainTab,
+  type OfficialPaymentFilter,
+  type ParsedInvoiceItem,
+  type RecurringExpenseRule,
+  type UserRole,
+} from '../types/finance';
+import {
+  buildTransactionsFromImportedInvoice,
+  computeCardFirstCompetencia,
+  computeRestockCeilingSummary,
+  createCardPurchaseTransactions,
+  getActiveCards,
+  getCardCycle,
+  getCategories,
+  getEffectiveTransactionsForCompetencia,
+  getTransactionCategory,
+  getTransactionSubcategory,
+  inferCategoryAndSubcategory,
+  isCycleLocked,
+} from '../storage/localDb';
+import {
+  extractTextFromInvoiceFile,
+  parseInvoiceStatement,
+} from '../utils/invoiceParser';
+import {
+  addMonthsToCompetencia,
+  formatCompetenciaLong,
+  formatCompetenciaShort,
+  formatISOToBR,
+  formatMoney,
+  getTodayISO,
+  parseBRL,
+} from '../utils/format';
+
+interface FaturasCartoesTabProps {
+  db: LocalFinanceDB;
+  effectiveRole: UserRole;
+  currentUserEmail: string;
+  selectedCompetencia: string;
+  onChangeCompetencia: (comp: string) => void;
+  selectedPaymentFilter: OfficialPaymentFilter;
+  onChangePaymentFilter: (filter: OfficialPaymentFilter) => void;
+  hideValues: boolean;
+  onRequestAddTransactions: (
+    txs: FinanceTransaction[],
+    recurringRule?: RecurringExpenseRule,
+    successMessage?: string
+  ) => void;
+  onToggleChecked: (tx: FinanceTransaction) => void;
+  onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
+  onNavigateTab: (tab: MainTab) => void;
+  onNotify: (msg: string, tone?: 'success' | 'warning') => void;
+}
+
+export function FaturasCartoesTab({
+  db,
+  effectiveRole,
+  currentUserEmail,
+  selectedCompetencia,
+  onChangeCompetencia,
+  selectedPaymentFilter,
+  onChangePaymentFilter,
+  hideValues,
+  onRequestAddTransactions,
+  onToggleChecked,
+  onDeleteTransaction,
+  onNavigateTab,
+  onNotify,
+}: FaturasCartoesTabProps) {
+  const isMaster = effectiveRole === 'master';
+  const activeCards = useMemo(() => getActiveCards(db), [db]);
+  const categories = useMemo(() => getCategories(db), [db]);
+  const cycleLocked = useMemo(
+    () => isCycleLocked(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+  const restockSummary = useMemo(
+    () => computeRestockCeilingSummary(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
+  // Fast Card Purchase Form State
+  const [cardName, setCardName] = useState<string>(activeCards[0]?.name || 'Cartão Atacadão');
+  const [description, setDescription] = useState('');
+  const [amountInput, setAmountInput] = useState('');
+  const [amountMode, setAmountMode] = useState<'total' | 'parcela'>('total');
+  const [installments, setInstallments] = useState(1);
+  const [purchaseDate, setPurchaseDate] = useState(getTodayISO);
+  const [attachmentNote, setAttachmentNote] = useState('');
+  const [categoryOverride, setCategoryOverride] = useState<string>('');
+  const [subcategoryOverride, setSubcategoryOverride] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
+
+  // Invoice Import Drawer (Master-only)
+  const [showImport, setShowImport] = useState(false);
+  const [importCard, setImportCard] = useState<string>('Cartão Atacadão');
+  const [importText, setImportText] = useState('');
+  const [parsedItems, setParsedItems] = useState<ParsedInvoiceItem[]>([]);
+  const [includeCurrentLine, setIncludeCurrentLine] = useState(true);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Auto-inferred category & subcategory when typing description
+  const inferredTaxonomy = useMemo(
+    () => inferCategoryAndSubcategory(description, 'cartao', undefined, categories),
+    [description, categories]
+  );
+
+  const effectiveCategory = categoryOverride || inferredTaxonomy.category;
+  const activeCatObj = useMemo(
+    () => categories.find((c) => c.name === effectiveCategory) || categories[0],
+    [categories, effectiveCategory]
+  );
+  const effectiveSubcategory =
+    subcategoryOverride && activeCatObj?.subcategories.includes(subcategoryOverride)
+      ? subcategoryOverride
+      : activeCatObj?.subcategories.includes(inferredTaxonomy.subcategory)
+        ? inferredTaxonomy.subcategory
+        : activeCatObj?.subcategories[0] || 'Outros';
+
+  const cardCycle = useMemo(() => getCardCycle(db, cardName), [db, cardName]);
+  const previewFirstComp = useMemo(
+    () => computeCardFirstCompetencia(purchaseDate, cardCycle.closingDay),
+    [purchaseDate, cardCycle.closingDay]
+  );
+
+  const monthCardTxs = useMemo(() => {
+    const all = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
+      (tx) => tx.kind === 'cartao' || Boolean(tx.cardName)
+    );
+    return all
+      .filter((tx) => {
+        if (
+          selectedPaymentFilter !== 'Todos' &&
+          selectedPaymentFilter !== 'Boletos e Pix' &&
+          tx.cardName !== selectedPaymentFilter
+        ) {
+          return false;
+        }
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          const haystack = `${tx.description} ${tx.cardName || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
+          return haystack.includes(q);
+        }
+        return true;
+      })
+      .sort((a, b) => b.purchaseDate.localeCompare(a.purchaseDate));
+  }, [db, selectedCompetencia, selectedPaymentFilter, searchQuery]);
+
+  // Per-card totals for the month
+  const cardTotals = useMemo(() => {
+    const allMonth = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
+      (tx) => tx.kind === 'cartao' || Boolean(tx.cardName)
+    );
+    const map = new Map<string, { total: number; paid: number; count: number }>();
+    for (const card of activeCards) {
+      map.set(card.name, { total: 0, paid: 0, count: 0 });
+    }
+    for (const tx of allMonth) {
+      const key = tx.cardName || 'Cartão Atacadão';
+      const cur = map.get(key) || { total: 0, paid: 0, count: 0 };
+      cur.total = Number((cur.total + tx.amount).toFixed(2));
+      if (tx.checked) cur.paid = Number((cur.paid + (tx.paidAmount || tx.amount)).toFixed(2));
+      cur.count += 1;
+      map.set(key, cur);
+    }
+    return map;
+  }, [db, selectedCompetencia, activeCards]);
+
+  const filteredTotal = useMemo(
+    () => Number(monthCardTxs.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)),
+    [monthCardTxs]
+  );
+
+  const handleSubmitCardPurchase = (e: FormEvent) => {
+    e.preventDefault();
+    if (cycleLocked) {
+      onNotify('Este ciclo está travado. Destrave na aba Fechamento para alterar.', 'warning');
+      return;
+    }
+    const val = parseBRL(amountInput);
+    const desc = description.trim();
+    if (!desc || val <= 0) {
+      onNotify('Informe descrição e valor válido para a compra.', 'warning');
+      return;
+    }
+
+    const txs = createCardPurchaseTransactions({
+      cardName,
+      description: desc,
+      purchaseDate,
+      amountMode,
+      inputAmount: val,
+      totalInstallments: installments,
+      closingDay: cardCycle.closingDay,
+      category: effectiveCategory,
+      subcategory: effectiveSubcategory,
+      attachmentNote,
+      createdBy: currentUserEmail,
+    });
+
+    onRequestAddTransactions(
+      txs,
+      undefined,
+      txs.length > 1
+        ? `Compra parcelada em ${txs.length}x lançada no ${cardName}.`
+        : `Compra lançada no ${cardName} (${formatCompetenciaShort(previewFirstComp)}).`
+    );
+
+    setDescription('');
+    setAmountInput('');
+    setInstallments(1);
+    setAttachmentNote('');
+    setCategoryOverride('');
+    setSubcategoryOverride('');
+  };
+
+  const handleParseInvoiceText = () => {
+    if (!importText.trim()) {
+      onNotify('Cole o texto da fatura para extrair os lançamentos.', 'warning');
+      return;
+    }
+    const result = parseInvoiceStatement(
+      importText,
+      importCard,
+      selectedCompetencia,
+      db.transactions
+    );
+    setParsedItems(result.items);
+    if (result.items.length === 0) {
+      onNotify('Nenhum lançamento reconhecido no texto colado.', 'warning');
+    } else {
+      onNotify(`${result.items.length} linha(s) extraída(s) da fatura ${importCard}.`);
+    }
+  };
+
+  const handleUploadInvoiceFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const extractedText = await extractTextFromInvoiceFile(file);
+      const result = parseInvoiceStatement(
+        extractedText,
+        importCard,
+        selectedCompetencia,
+        db.transactions
+      );
+      setParsedItems(result.items);
+      if (result.items.length === 0) {
+        onNotify('Nenhum lançamento encontrado neste arquivo.', 'warning');
+      } else {
+        onNotify(`${result.items.length} lançamento(s) extraído(s) de ${file.name}.`);
+      }
+    } catch {
+      onNotify('Não foi possível ler o arquivo selecionado. Use CSV, XLSX ou cole o texto.', 'warning');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleConfirmImport = () => {
+    if (parsedItems.length === 0) return;
+    const built = buildTransactionsFromImportedInvoice(
+      parsedItems,
+      db.transactions,
+      includeCurrentLine,
+      currentUserEmail
+    );
+    if (built.transactions.length === 0) {
+      onNotify('Nenhum lançamento novo selecionado para importar.', 'warning');
+      return;
+    }
+    const enriched = built.transactions.map((tx) => {
+      const inf = inferCategoryAndSubcategory(tx.description, 'cartao', undefined, categories);
+      return {
+        ...tx,
+        category: inf.category,
+        subcategory: inf.subcategory,
+      };
+    });
+    onRequestAddTransactions(
+      enriched,
+      undefined,
+      `${enriched.length} lançamento(s) da fatura ${importCard} importado(s).`
+    );
+    setParsedItems([]);
+    setImportText('');
+    setShowImport(false);
+  };
+
+  const handleFilterClick = (filter: OfficialPaymentFilter) => {
+    if (filter === 'Boletos e Pix') {
+      onChangePaymentFilter('Boletos e Pix');
+      onNavigateTab('boletos_pix');
+      return;
+    }
+    onChangePaymentFilter(filter);
+    if (filter !== 'Todos') {
+      setCardName(filter);
+    }
+  };
+
+  const consumesCeiling = Boolean(activeCatObj?.consumesRestockCeiling);
+
+  return (
+    <div className="space-y-4">
+      {/* Month selector + Official Payment Filters */}
+      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, -1))}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            aria-label="Mês anterior"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+          <div className="text-center">
+            <h1 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
+              <span>Faturas dos Cartões — {formatCompetenciaLong(selectedCompetencia)}</span>
+              {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />}
+            </h1>
+            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+              Teto de Reposição disponível:{' '}
+              <strong
+                className={`num-value ${
+                  restockSummary.disponivelReposicao < 0
+                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                    : 'text-[#047857] dark:text-[#10B981]'
+                }`}
+              >
+                {formatMoney(restockSummary.disponivelReposicao, hideValues)}
+              </strong>{' '}
+              ({restockSummary.percentUsed}% usado)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, 1))}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            aria-label="Próximo mês"
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Official Payment-Method Filter Bar ONLY */}
+        <div
+          className="flex items-center gap-1.5 overflow-x-auto scroll-strip pb-0.5"
+          role="tablist"
+          aria-label="Filtros oficiais de meio de pagamento"
+        >
+          {OFFICIAL_PAYMENT_FILTERS.map((filter) => {
+            const active = selectedPaymentFilter === filter;
+            return (
+              <button
+                key={filter}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleFilterClick(filter)}
+                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                  active
+                    ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                    : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                }`}
+              >
+                {filter}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Per-Card Summary Strip (Master sees full totals; Usuário sees operational card counts/totals) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {activeCards.slice(0, 3).map((card) => {
+          const stat = cardTotals.get(card.name) || { total: 0, paid: 0, count: 0 };
+          const active = selectedPaymentFilter === card.name;
+          return (
+            <button
+              key={card.id}
+              type="button"
+              onClick={() =>
+                onChangePaymentFilter(
+                  active ? 'Todos' : (card.name as OfficialPaymentFilter)
+                )
+              }
+              className={`text-left bg-white dark:bg-[#141B29] border rounded-2xl p-3.5 transition-colors ${
+                active
+                  ? 'border-[#0057B8] dark:border-[#3B82F6] ring-1 ring-[#0057B8]/30'
+                  : 'border-[#E2E8F0] dark:border-[#243044] hover:border-[#94A3B8]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                  {card.name}
+                </span>
+                <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] shrink-0">
+                  Fecha dia {card.closingDay}
+                </span>
+              </div>
+              <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+                {formatMoney(stat.total, hideValues)}
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                {stat.count} lançamento(s) · Vence dia {card.dueDay}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Desktop 2-column layout: Fast Card Launch Form + Card Transactions List */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {/* Fast Card Purchase Form */}
+        <section className="lg:col-span-5 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+              <CreditCard className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
+              <span>Lançar Compra no Cartão</span>
+            </h2>
+            {isMaster && (
+              <button
+                type="button"
+                onClick={() => setShowImport((v) => !v)}
+                className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] inline-flex items-center gap-1 hover:underline"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>{showImport ? 'Fechar importador' : 'Importar fatura'}</span>
+              </button>
+            )}
+          </div>
+
+          {cycleLocked && (
+            <div className="p-3 rounded-xl bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/15 text-xs font-semibold text-[#B45309] dark:text-[#FCD34D] flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>Ciclo travado. Novos lançamentos ficam bloqueados até destravar.</span>
+            </div>
+          )}
+
+          {/* Optional Master Invoice Importer */}
+          {isMaster && showImport ? (
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                    Cartão da fatura
+                  </span>
+                  <select
+                    value={importCard}
+                    onChange={(e) => setImportCard(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {activeCards.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="flex items-end">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".csv,.xlsx,.xls,.txt"
+                    onChange={(e) => void handleUploadInvoiceFile(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>CSV / Excel</span>
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                rows={4}
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+                placeholder="Cole aqui as linhas de lançamentos da fatura Atacadão ou Banco Inter..."
+                className="w-full p-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+              />
+
+              <button
+                type="button"
+                onClick={handleParseInvoiceText}
+                className="w-full min-h-[44px] rounded-xl bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] text-xs font-semibold"
+              >
+                Extrair lançamentos do texto
+              </button>
+
+              {parsedItems.length > 0 && (
+                <div className="space-y-2.5 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      {parsedItems.filter((i) => i.selected).length} selecionado(s) de{' '}
+                      {parsedItems.length}
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                      <input
+                        type="checkbox"
+                        checked={includeCurrentLine}
+                        onChange={(e) => setIncludeCurrentLine(e.target.checked)}
+                      />
+                      <span>Incluir parcela atual</span>
+                    </label>
+                  </div>
+                  <div className="max-h-52 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl">
+                    {parsedItems.map((item) => (
+                      <label
+                        key={item.tempId}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer hover:bg-[#F4F6F8] dark:hover:bg-[#0B0F17]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={item.selected}
+                            onChange={(e) =>
+                              setParsedItems((prev) =>
+                                prev.map((p) =>
+                                  p.tempId === item.tempId
+                                    ? { ...p, selected: e.target.checked }
+                                    : p
+                                )
+                              )
+                            }
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                              {item.description}
+                            </p>
+                            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                              {formatISOToBR(item.purchaseDate)} · {item.currentInstallment}/
+                              {item.totalInstallments}
+                              {item.isDuplicate ? ' · Suspeita duplicada' : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+                          {formatMoney(item.installmentAmount, hideValues)}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleConfirmImport}
+                    className="w-full min-h-[46px] rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white text-sm font-semibold"
+                  >
+                    Conferir e importar selecionados
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleSubmitCardPurchase} className="space-y-3">
+              {/* Card Selector Buttons */}
+              <div className="grid grid-cols-3 gap-1.5">
+                {activeCards.slice(0, 3).map((c) => {
+                  const selected = cardName === c.name;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => setCardName(c.name)}
+                      className={`min-h-[44px] px-2 rounded-xl text-xs font-bold border transition-colors ${
+                        selected
+                          ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                          : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                      }`}
+                    >
+                      {c.shortLabel || c.name}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeCards.length > 3 && (
+                <select
+                  value={cardName}
+                  onChange={(e) => setCardName(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  {activeCards.map((c) => (
+                    <option key={c.id} value={c.name}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {/* Description + Quick Suggestions */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Descrição da compra
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Ex.: Atacadão, Picolé, Posto Ipiranga..."
+                  className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {db.cardQuickSuggestions.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setDescription(s)}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#0057B8]"
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Amount + Installments */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Valor ({amountMode === 'total' ? 'Total' : 'da Parcela'})
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    required
+                    value={amountInput}
+                    onChange={(e) => setAmountInput(e.target.value)}
+                    placeholder="R$ 0,00"
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Parcelas
+                  </span>
+                  <select
+                    value={installments}
+                    onChange={(e) => setInstallments(Number(e.target.value))}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {Array.from({ length: 12 }, (_, idx) => idx + 1).map((n) => (
+                      <option key={n} value={n}>
+                        {n === 1 ? 'À vista (1x)' : `${n}x`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {installments > 1 && (
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setAmountMode('total')}
+                    className={`flex-1 min-h-[36px] rounded-lg border font-semibold ${
+                      amountMode === 'total'
+                        ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
+                        : 'border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    Valor informado é Total
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAmountMode('parcela')}
+                    className={`flex-1 min-h-[36px] rounded-lg border font-semibold ${
+                      amountMode === 'parcela'
+                        ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
+                        : 'border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    Valor informado é Parcela
+                  </button>
+                </div>
+              )}
+
+              {/* Date + Attachment / Receipt Reference */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Data da compra
+                  </span>
+                  <input
+                    type="date"
+                    required
+                    value={purchaseDate}
+                    onChange={(e) => setPurchaseDate(e.target.value)}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1">
+                    <Paperclip className="w-3.5 h-3.5" />
+                    <span>Nota / Comprovante</span>
+                  </span>
+                  <input
+                    type="text"
+                    value={attachmentNote}
+                    onChange={(e) => setAttachmentNote(e.target.value)}
+                    placeholder="Opcional (ex.: NF 482)"
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+              </div>
+
+              {/* Category + Subcategory (Auto-recognized with manual override) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Categoria (auto)
+                  </span>
+                  <select
+                    value={effectiveCategory}
+                    onChange={(e) => {
+                      const nextCat = e.target.value;
+                      setCategoryOverride(nextCat);
+                      const obj = categories.find((c) => c.name === nextCat);
+                      setSubcategoryOverride(obj?.subcategories[0] || '');
+                    }}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Subcategoria
+                  </span>
+                  <select
+                    value={effectiveSubcategory}
+                    onChange={(e) => setSubcategoryOverride(e.target.value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {(activeCatObj?.subcategories || ['Outros']).map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {/* Info line: 1st billing cycle + Restock Ceiling feedback */}
+              <div className="text-[11px] text-[#475569] dark:text-[#94A3B8] flex flex-wrap items-center justify-between gap-1 pt-0.5">
+                <span>
+                  1ª fatura: <strong>{formatCompetenciaShort(previewFirstComp)}</strong> (fecha dia{' '}
+                  {cardCycle.closingDay})
+                </span>
+                <span
+                  className={
+                    consumesCeiling
+                      ? 'font-semibold text-[#0057B8] dark:text-[#3B82F6]'
+                      : 'text-[#475569] dark:text-[#94A3B8]'
+                  }
+                >
+                  {consumesCeiling ? 'Abate do Teto de Reposição' : 'Fora do Teto de Reposição'}
+                </span>
+              </div>
+
+              <button
+                type="submit"
+                disabled={cycleLocked}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Lançar no {cardName}</span>
+              </button>
+            </form>
+          )}
+        </section>
+
+        {/* Card Statement List */}
+        <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Lançamentos ({monthCardTxs.length})
+              </h2>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                Total filtrado:{' '}
+                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(filteredTotal, hideValues)}
+                </strong>
+              </p>
+            </div>
+            <div className="relative sm:w-56">
+              <Search className="w-4 h-4 text-[#475569] dark:text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Buscar compra..."
+                className="w-full min-h-[40px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+              />
+            </div>
+          </div>
+
+          {monthCardTxs.length === 0 ? (
+            <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-8 text-center">
+              Nenhuma compra nos cartões para este filtro em{' '}
+              {formatCompetenciaLong(selectedCompetencia)}.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
+              {monthCardTxs.map((tx) => {
+                const cat = getTransactionCategory(tx);
+                const sub = getTransactionSubcategory(tx);
+                return (
+                  <div
+                    key={tx.id}
+                    className="py-3 flex items-start justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        disabled={cycleLocked}
+                        onClick={() => onToggleChecked(tx)}
+                        className="min-h-[40px] min-w-[36px] flex items-center justify-center shrink-0 text-[#047857] dark:text-[#10B981] disabled:opacity-40"
+                        title={tx.checked ? 'Conferido / Pago' : 'Marcar como conferido'}
+                        aria-label={tx.checked ? 'Desmarcar conferido' : 'Marcar conferido'}
+                      >
+                        {tx.checked ? (
+                          <CheckCircle2 className="w-5 h-5" />
+                        ) : (
+                          <Circle className="w-5 h-5 text-[#94A3B8]" />
+                        )}
+                      </button>
+
+                      <div className="min-w-0 space-y-0.5">
+                        <p
+                          className={`text-sm font-bold break-words ${
+                            tx.checked
+                              ? 'line-through text-[#64748B] dark:text-[#64748B]'
+                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                          }`}
+                        >
+                          {tx.description}
+                        </p>
+                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          {formatISOToBR(tx.purchaseDate)} · {tx.cardName || 'Cartão'}
+                          {tx.totalInstallments > 1
+                            ? ` · Parcela ${tx.installmentNumber}/${tx.totalInstallments}`
+                            : ''}
+                        </p>
+                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          {cat} / {sub}
+                          {tx.attachmentNote ? ` · Ref.: ${tx.attachmentNote}` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="text-right">
+                        <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatMoney(tx.amount, hideValues)}
+                        </p>
+                        <p
+                          className={`text-[10px] font-semibold ${
+                            tx.checked
+                              ? 'text-[#047857] dark:text-[#10B981]'
+                              : 'text-[#475569] dark:text-[#94A3B8]'
+                          }`}
+                        >
+                          {tx.checked ? 'Conferido' : 'Em aberto'}
+                        </p>
+                      </div>
+                      {!cycleLocked && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteTx(tx)}
+                          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
+                          aria-label={`Excluir ${tx.description}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Delete Confirmation Modal */}
+      {confirmDeleteTx && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setConfirmDeleteTx(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 text-[#B91C1C] dark:text-[#EF4444]">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Mover para Lixeira?
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTx(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+              <strong>{confirmDeleteTx.description}</strong> —{' '}
+              {formatMoney(confirmDeleteTx.amount, hideValues)}
+            </p>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteTransaction(confirmDeleteTx, 'single');
+                  setConfirmDeleteTx(null);
+                }}
+                className="w-full min-h-[44px] rounded-xl bg-[#B91C1C] text-white text-xs font-semibold"
+              >
+                Excluir apenas este lançamento
+              </button>
+              {confirmDeleteTx.totalInstallments > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteTransaction(confirmDeleteTx, 'future');
+                    setConfirmDeleteTx(null);
+                  }}
+                  className="w-full min-h-[44px] rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] text-xs font-semibold"
+                >
+                  Excluir esta parcela e futuras
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTx(null)}
+                className="w-full min-h-[42px] rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

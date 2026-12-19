@@ -38,24 +38,67 @@ export type SheetExpenseType = 'Cartão' | 'Boleto' | 'Fixo' | 'Combustível' | 
 export type EvandroCardSubType = 'combustivel' | 'esporadica';
 export type ZeuRecoveryStatus = 'recuperado' | 'pendente';
 
-export const EXPENSE_CATEGORIES = [
-  'Atacado/Estoque',
-  'Bebidas',
-  'Embalagens/Limpeza',
-  'Combustível',
-  'Energia/Água/Internet',
-  'Manutenção',
-  'Tarifas/Anuidade',
-  'Outros',
+export const OFFICIAL_PAYMENT_FILTERS = [
+  'Todos',
+  'Cartão Atacadão',
+  'Banco Inter',
+  'Cartão Evandro',
+  'Boletos e Pix',
 ] as const;
-export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+export type OfficialPaymentFilter = (typeof OFFICIAL_PAYMENT_FILTERS)[number];
 
-export type MainTab = 'resumo' | 'graficos' | 'lancar' | 'conferencia' | 'fechamento';
+export const EXPENSE_CATEGORIES = [
+  'Compras de Reposição',
+  'Combustível e Deslocamento',
+  'Serviços e Infraestrutura',
+  'Impostos, Taxas e Bancos',
+  'Retiradas e Acertos',
+] as const;
+export type ExpenseCategory = string;
+
+export interface CategoryConfig {
+  id: string;
+  name: string;
+  subcategories: string[];
+  consumesRestockCeiling?: boolean;
+  isSystem?: boolean;
+  note?: string;
+}
+
+export interface CashflowCheckpoint {
+  id: string;
+  competencia: string; // YYYY-MM
+  recordedAt: string; // ISO datetime
+  grossSalesShoppbud: number; // Venda Bruta (Shoppbud)
+  availableShoppbud: number; // Disponível para saque (Shoppbud)
+  pagbankBalance: number; // Saldo PagBank (Pix + cartão PWA)
+  totalNetCycle: number; // availableShoppbud + pagbankBalance
+  retentionAmount: number; // max(0, grossSalesShoppbud - totalNetCycle)
+  retentionPct: number; // (1 - totalNetCycle / grossSalesShoppbud) * 100
+  recordedBy?: string;
+}
+
+export type DueDateAlertStatus =
+  | 'pago'
+  | 'vencido'
+  | 'hoje'
+  | 'proximos_3_dias'
+  | 'futuro'
+  | 'sem_vencimento';
+
+export interface DuplicateConflictPair {
+  id: string;
+  incomingTx: FinanceTransaction;
+  existingTx: FinanceTransaction;
+  reasons: string[];
+}
+
+export type MainTab = 'fluxo' | 'cartoes' | 'boletos_pix' | 'fechamento';
 export type DisplayMode = 'auto' | 'compact' | 'wide';
 
 export type ConferenceFilter = string;
 
-// Two clear permission roles: Master (Admin / Zeu) and Secundario (Operacional / Evandro & others)
+// Two clear permission roles: Master (Admin / Jackson) and Secundario (Operacional / Evandro)
 export type UserRole = 'master' | 'secundario';
 
 export interface AuthUserSession {
@@ -94,10 +137,14 @@ export interface FinanceTransaction {
   kind: 'cartao' | 'combustivel' | 'fixo';
   sheetType?: SheetExpenseType;
   category?: ExpenseCategory;
+  subcategory?: string;
   cardName?: CardName;
   paymentMethod: PaymentMethod;
+  boletoPixType?: 'Boleto' | 'Pix';
+  dueDate?: string; // YYYY-MM-DD (obrigatório para Boletos)
   description: string;
   note?: string;
+  attachmentNote?: string; // Comprovante / referência rápida (ex.: número da nota ou recibo)
   purchaseDate: string; // YYYY-MM-DD
   competencia: string; // YYYY-MM
   amount: number; // Valor Previsto (2-decimal BRL)
@@ -127,6 +174,8 @@ export interface RecurringExpenseRule {
   id: string;
   description: string;
   paymentMethod: BillPaymentMethod;
+  category?: ExpenseCategory;
+  subcategory?: string;
   amount: number;
   dayOfMonth: number; // 1..31
   startCompetencia: string; // YYYY-MM
@@ -212,7 +261,13 @@ export interface MonthlyClosingRecord {
   evandroCardSporadic?: number;
   fuelTotal: number;
   netProfit: number; // Lucro Líquido
+  masterShare70?: number; // 70% Loja / Master
   evandroProLabore30: number; // Pró-labore Evandro 30%
+  shoppbudAvailable?: number; // Disponível Shoppbud no fechamento
+  pagbankBalance?: number; // Saldo PagBank no fechamento
+  cycleLocked?: boolean; // Trava do ciclo (a partir do dia 30/dia 1º)
+  lockedAt?: string;
+  lockedBy?: string;
   status: ClosingStatus;
   notes?: string;
   closedAt: string;
@@ -263,7 +318,16 @@ export interface AuditLogEntry {
 export interface PendingSyncChange {
   id: string;
   timestamp: string;
-  kind: 'tx' | 'payment' | 'closing' | 'cards' | 'users' | 'shoppbud' | 'other';
+  kind:
+    | 'tx'
+    | 'payment'
+    | 'closing'
+    | 'cards'
+    | 'users'
+    | 'shoppbud'
+    | 'categories'
+    | 'checkpoint'
+    | 'other';
   summary: string;
 }
 
@@ -286,6 +350,9 @@ export interface LocalFinanceDB {
   authorizedUsers: AuthorizedUser[];
   cards: CreditCardConfig[];
   cardCycles: Record<string, CardCycleSettings>;
+  categories: CategoryConfig[];
+  checkpoints: CashflowCheckpoint[];
+  lockedCycles: Record<string, { lockedAt: string; lockedBy: string }>;
   transactions: FinanceTransaction[];
   trash: TrashItem[];
   recurringRules: RecurringExpenseRule[];

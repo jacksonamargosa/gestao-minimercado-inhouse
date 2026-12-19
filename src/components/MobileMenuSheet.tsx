@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { AuthUserSession, DisplayMode, MainTab, UserRole } from '../types/finance';
 import type { ThemeMode } from '../hooks/useTheme';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface MobileMenuSheetProps {
   open: boolean;
@@ -110,9 +111,9 @@ export function MobileMenuSheet({
               <p className="text-[11px] font-semibold mt-0.5 text-[#0057B8] dark:text-[#3B82F6]">
                 {isRealMaster
                   ? previewAsSecundario
-                    ? 'Master (visualizando como Secundário)'
+                    ? 'Master (visualizando como Usuário / Evandro)'
                     : 'Master (Administrador)'
-                  : 'Secundário (Operacional)'}
+                  : 'Usuário (Operacional / Evandro)'}
               </p>
             </div>
           </div>
@@ -129,7 +130,7 @@ export function MobileMenuSheet({
 
         {/* Scrollable Sheet Content */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {/* Master-ONLY: Quick jump to Receitas & Fechamento */}
+          {/* Master-ONLY: Quick jump to Fechamento & Categorias */}
           {isMasterView && (
             <button
               type="button"
@@ -141,13 +142,13 @@ export function MobileMenuSheet({
             >
               <span className="inline-flex items-center gap-2.5">
                 <Calculator className="w-5 h-5 shrink-0" />
-                <span>Receitas & Fechamento (Master)</span>
+                <span>Fechamento e Categorias (Master)</span>
               </span>
               <span className="text-xs opacity-90">Abrir</span>
             </button>
           )}
 
-          {/* Real Master ONLY: Switch Master <-> Secundário preview */}
+          {/* Real Master ONLY: Switch Master <-> Usuário (Evandro) preview */}
           {isRealMaster && (
             <button
               type="button"
@@ -168,7 +169,7 @@ export function MobileMenuSheet({
                   <UserCheck className="w-4 h-4 shrink-0" />
                 )}
                 <span>
-                  {previewAsSecundario ? 'Voltar para visão Master' : 'Ver como Secundário'}
+                  {previewAsSecundario ? 'Voltar para visão Master' : 'Ver como Usuário (Evandro)'}
                 </span>
               </span>
             </button>
@@ -280,6 +281,8 @@ export function MobileMenuSheet({
                 <span>Como usar / Ajuda</span>
               </span>
             </button>
+
+            <PWAInstallButton variant="menu" onInstalled={onClose} />
           </div>
 
           {/* Sign Out */}
