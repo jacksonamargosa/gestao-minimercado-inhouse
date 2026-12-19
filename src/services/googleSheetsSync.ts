@@ -1,0 +1,1882 @@
+import {
+  CARD_OPTIONS,
+  type AuthorizedUser,
+  type BillPaymentMethod,
+  type CardBrand,
+  type CardCycleSettings,
+  type CardName,
+  type ClosingStatus,
+  type CreditCardConfig,
+  type CustomerRecoveryEntry,
+  type CycleOtherReceipt,
+  type FinanceTransaction,
+  type LocalFinanceDB,
+  type MonthlyClosingRecord,
+  type MonthlyPaymentTemplateItem,
+  type PaymentMethod,
+  type SheetComparisonReport,
+  type SheetConflictItem,
+  type SheetDuplicateItem,
+  type SheetExpenseType,
+  type ShoppbudTracker,
+  type SpreadsheetLinkStatus,
+  type TrashItem,
+} from '../types/finance';
+import {
+  buildCanonicalKey,
+  buildCardCyclesFromCards,
+  clampDay,
+  DEFAULT_CARDS,
+  findMonthDuplicateMap,
+  getAllCards,
+  getTransactionCanonicalKey,
+  getTransactionCategory,
+  inferExpenseCategory,
+  inferSheetExpenseType,
+  normalizeDescriptionForKey,
+  normalizeExpenseCategory,
+  normalizeQuickSuggestionsList,
+  normalizeZeuShortcutLabel,
+} from '../storage/localDb';
+import { generateId, normalizeToISODate, parseBRL } from '../utils/format';
+
+export const DRIVE_FOLDER_NAME = 'Gestão Minimercado InHouse';
+export const SPREADSHEET_NAME = 'Controle Financeiro Minimercado InHouse';
+
+export const SHEET_TABS = {
+  FECHAMENTO: 'Fechamento_Mensal',
+  LANCAMENTOS: 'Lancamentos_Contas',
+  CONFIG: 'Config_Usuarios',
+  LIXEIRA: 'Lixeira',
+} as const;
+
+const FECHAMENTO_HEADERS = [
+  'Mês',
+  'Vendas Brutas',
+  'Líquido Recebido',
+  'Custo Franquia R$',
+  'Custo Franquia %',
+  'Total Contas/Fixos',
+  'Total Cartões',
+  'Combustível',
+  'Recuperação Zeu',
+  'Comissão Zeu 20%',
+  'Reposição 50%',
+  'Sobra 30%',
+  'Pró-labore Zeu Fixo',
+  'Lucro Líquido',
+  'Pró-labore Evandro 30%',
+  'Status',
+  'Observações',
+  'Fechado Em',
+  'Outros Recebimentos',
+  'Mês Vendas',
+];
+
+const LANCAMENTOS_HEADERS = [
+  'Data',
+  'Mês competência',
+  'Tipo',
+  'Categoria',
+  'Descrição',
+  'Meio/Cartão',
+  'Parcela',
+  'Valor Previsto',
+  'Valor Pago',
+  'Status',
+  'Inserido por',
+  'Data Pagamento',
+  'ID',
+  'Grupo_ID',
+  'Recorrente',
+  'Origem',
+];
+
+const CONFIG_HEADERS = ['Secao', 'Chave', 'Valor_1', 'Valor_2', 'Valor_3', 'Valor_4'];
+
+const LIXEIRA_HEADERS = [
+  'Excluído em',
+  'Excluído por',
+  'ID',
+  'Data',
+  'Mês competência',
+  'Tipo',
+  'Descrição',
+  'Meio/Cartão',
+  'Parcela',
+  'Valor Previsto',
+  'Origem',
+];
+
+export class WorkspaceAuthError extends Error {
+  constructor(message = 'Sua sessão do Google Drive/Sheets expirou. Entre novamente para sincronizar.') {
+    super(message);
+    this.name = 'WorkspaceAuthError';
+  }
+}
+
+async function googleFetch<T>(url: string, accessToken: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+
+  if (res.status === 401) {
+    throw new WorkspaceAuthError();
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Erro na API do Google (${res.status}): ${errText.slice(0, 180)}`);
+  }
+
+  return (await res.json()) as T;
+}
+
+export interface DriveSpreadsheetCandidate {
+  id: string;
+  name: string;
+  folderId?: string;
+  modifiedTime?: string;
+  webViewLink: string;
+}
+
+export interface SpreadsheetVerificationResult {
+  status: SpreadsheetLinkStatus;
+  spreadsheetId: string;
+  spreadsheetName?: string;
+  folderId?: string;
+  spreadsheetUrl: string;
+  message: string;
+}
+
+export function buildSpreadsheetOpenUrl(spreadsheetId: string): string {
+  return `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId.trim())}/edit`;
+}
+
+export function buildDriveLocateUrl(folderId?: string): string {
+  const cleanFolder = (folderId || '').trim();
+  if (cleanFolder) {
+    return `https://drive.google.com/drive/folders/${encodeURIComponent(cleanFolder)}`;
+  }
+  return `https://drive.google.com/drive/search?q=${encodeURIComponent(SPREADSHEET_NAME)}`;
+}
+
+export function formatShortSpreadsheetId(spreadsheetId?: string): string {
+  const clean = (spreadsheetId || '').trim();
+  if (!clean) return 'Não vinculado';
+  if (clean.length <= 14) return clean;
+  return `${clean.slice(0, 8)}…${clean.slice(-4)}`;
+}
+
+/**
+ * Extracts a Google Spreadsheet ID from either a full Google Sheets URL or a raw ID string.
+ */
+export function extractSpreadsheetIdFromInput(raw: string): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+
+  const urlMatch = /\/spreadsheets\/d\/([a-zA-Z0-9-_]{15,})/.exec(trimmed);
+  if (urlMatch) return urlMatch[1];
+
+  const idParamMatch = /[?&]id=([a-zA-Z0-9-_]{15,})/.exec(trimmed);
+  if (idParamMatch) return idParamMatch[1];
+
+  if (/^[a-zA-Z0-9-_]{15,120}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return null;
+}
+
+/**
+ * Verifies whether a given spreadsheetId exists and is accessible with the current OAuth token.
+ * Never throws on 404/403 so callers can render status cleanly without blocking UI.
+ */
+export async function verifySpreadsheetLink(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<SpreadsheetVerificationResult> {
+  const cleanId = spreadsheetId.trim();
+  const fallbackUrl = buildSpreadsheetOpenUrl(cleanId);
+
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?fields=id,name,parents,webViewLink,trashed,mimeType`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (res.status === 401) {
+    throw new WorkspaceAuthError();
+  }
+
+  if (res.status === 403) {
+    return {
+      status: 'no_permission',
+      spreadsheetId: cleanId,
+      spreadsheetUrl: fallbackUrl,
+      message: 'Sem permissão para acessar esta planilha nesta conta Google.',
+    };
+  }
+
+  if (res.status === 404) {
+    return {
+      status: 'not_found',
+      spreadsheetId: cleanId,
+      spreadsheetUrl: fallbackUrl,
+      message: 'Planilha não encontrada no Google Drive (pode ter sido removida).',
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      status: 'unverified',
+      spreadsheetId: cleanId,
+      spreadsheetUrl: fallbackUrl,
+      message: `Não foi possível verificar o vínculo (HTTP ${res.status}).`,
+    };
+  }
+
+  const file = (await res.json()) as {
+    id?: string;
+    name?: string;
+    parents?: string[];
+    webViewLink?: string;
+    trashed?: boolean;
+    mimeType?: string;
+  };
+
+  if (file.trashed) {
+    return {
+      status: 'not_found',
+      spreadsheetId: cleanId,
+      spreadsheetName: file.name,
+      spreadsheetUrl: file.webViewLink || fallbackUrl,
+      message: 'A planilha vinculada está na Lixeira do Google Drive.',
+    };
+  }
+
+  if (file.mimeType && file.mimeType !== 'application/vnd.google-apps.spreadsheet') {
+    return {
+      status: 'not_found',
+      spreadsheetId: cleanId,
+      spreadsheetName: file.name,
+      spreadsheetUrl: fallbackUrl,
+      message: 'O ID informado não corresponde a uma Planilha Google válida.',
+    };
+  }
+
+  return {
+    status: 'linked',
+    spreadsheetId: file.id || cleanId,
+    spreadsheetName: file.name || SPREADSHEET_NAME,
+    folderId: file.parents?.[0],
+    spreadsheetUrl: file.webViewLink || fallbackUrl,
+    message: 'Planilha vinculada e acessível.',
+  };
+}
+
+/**
+ * Lists spreadsheets accessible in the user's Google Drive so Master can reconnect or switch spreadsheets.
+ */
+export async function listDriveSpreadsheets(
+  accessToken: string,
+  searchQuery?: string
+): Promise<DriveSpreadsheetCandidate[]> {
+  const safeQuery = (searchQuery || '').trim().replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const clauses = [
+    "mimeType='application/vnd.google-apps.spreadsheet'",
+    'trashed=false',
+  ];
+  if (safeQuery) {
+    clauses.push(`name contains '${safeQuery}'`);
+  }
+
+  const q = encodeURIComponent(clauses.join(' and '));
+  const data = await googleFetch<{
+    files?: Array<{
+      id: string;
+      name: string;
+      parents?: string[];
+      modifiedTime?: string;
+      webViewLink?: string;
+    }>;
+  }>(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,parents,modifiedTime,webViewLink)&orderBy=modifiedTime%20desc&pageSize=20&spaces=drive`,
+    accessToken
+  );
+
+  return (data.files || []).map((f) => ({
+    id: f.id,
+    name: f.name,
+    folderId: f.parents?.[0],
+    modifiedTime: f.modifiedTime,
+    webViewLink: f.webViewLink || buildSpreadsheetOpenUrl(f.id),
+  }));
+}
+
+// Anti-duplication lock in memory
+let provisionInFlight: Promise<{
+  folderId: string;
+  spreadsheetId: string;
+  spreadsheetName: string;
+  spreadsheetUrl: string;
+  createdNew: boolean;
+}> | null = null;
+
+async function findOrCreateDriveFolder(accessToken: string): Promise<string> {
+  const q = encodeURIComponent(
+    `mimeType='application/vnd.google-apps.folder' and name='${DRIVE_FOLDER_NAME}' and trashed=false`
+  );
+  const search = await googleFetch<{ files?: Array<{ id: string; name: string }> }>(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&spaces=drive`,
+    accessToken
+  );
+
+  if (search.files && search.files.length > 0) {
+    return search.files[0].id;
+  }
+
+  const created = await googleFetch<{ id: string }>(
+    'https://www.googleapis.com/drive/v3/files?fields=id',
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        name: DRIVE_FOLDER_NAME,
+        mimeType: 'application/vnd.google-apps.folder',
+      }),
+    }
+  );
+  return created.id;
+}
+
+async function findExistingSpreadsheet(
+  accessToken: string,
+  folderId: string
+): Promise<{ id: string; name?: string; parents?: string[]; webViewLink?: string } | null> {
+  // First search inside the dedicated folder
+  const qInFolder = encodeURIComponent(
+    `mimeType='application/vnd.google-apps.spreadsheet' and name='${SPREADSHEET_NAME}' and '${folderId}' in parents and trashed=false`
+  );
+  const resFolder = await googleFetch<{
+    files?: Array<{ id: string; name?: string; parents?: string[]; webViewLink?: string }>;
+  }>(
+    `https://www.googleapis.com/drive/v3/files?q=${qInFolder}&fields=files(id,name,parents,webViewLink)&spaces=drive`,
+    accessToken
+  );
+  if (resFolder.files && resFolder.files.length > 0) {
+    return resFolder.files[0];
+  }
+
+  // Fallback search across Drive by exact name so we never duplicate an existing spreadsheet
+  const qAny = encodeURIComponent(
+    `mimeType='application/vnd.google-apps.spreadsheet' and name='${SPREADSHEET_NAME}' and trashed=false`
+  );
+  const resAny = await googleFetch<{
+    files?: Array<{ id: string; name?: string; parents?: string[]; webViewLink?: string }>;
+  }>(
+    `https://www.googleapis.com/drive/v3/files?q=${qAny}&fields=files(id,name,parents,webViewLink)&spaces=drive`,
+    accessToken
+  );
+  if (resAny.files && resAny.files.length > 0) {
+    return resAny.files[0];
+  }
+
+  return null;
+}
+
+async function ensureRequiredTabsAndHeaders(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<void> {
+  const meta = await googleFetch<{
+    sheets?: Array<{ properties?: { title?: string; sheetId?: number } }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(title,sheetId)`,
+    accessToken
+  );
+
+  const existingTitles = new Set(
+    (meta.sheets || []).map((s) => s.properties?.title || '').filter(Boolean)
+  );
+
+  const required = [
+    SHEET_TABS.FECHAMENTO,
+    SHEET_TABS.LANCAMENTOS,
+    SHEET_TABS.CONFIG,
+    SHEET_TABS.LIXEIRA,
+  ];
+  const missing = required.filter((title) => !existingTitles.has(title));
+
+  if (missing.length > 0) {
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: missing.map((title) => ({
+            addSheet: { properties: { title } },
+          })),
+        }),
+      }
+    );
+  }
+
+  // Check if row 1 headers exist on each tab; initialize ONLY empty tabs (never overwrite data!)
+  const headerRanges = required.map((t) => `${t}!A1:T1`);
+  const rangeParams = headerRanges
+    .map((r) => `ranges=${encodeURIComponent(r)}`)
+    .join('&');
+  const existingHeaders = await googleFetch<{
+    valueRanges?: Array<{ range?: string; values?: string[][] }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${rangeParams}`,
+    accessToken
+  );
+
+  const headerPayload: Array<{ range: string; values: string[][] }> = [];
+  const expectedMap: Record<string, string[]> = {
+    [SHEET_TABS.FECHAMENTO]: FECHAMENTO_HEADERS,
+    [SHEET_TABS.LANCAMENTOS]: LANCAMENTOS_HEADERS,
+    [SHEET_TABS.CONFIG]: CONFIG_HEADERS,
+    [SHEET_TABS.LIXEIRA]: LIXEIRA_HEADERS,
+  };
+
+  required.forEach((tab, idx) => {
+    const row1 = existingHeaders.valueRanges?.[idx]?.values?.[0];
+    if (!row1 || row1.length === 0) {
+      headerPayload.push({
+        range: `${tab}!A1`,
+        values: [expectedMap[tab]],
+      });
+    }
+  });
+
+  if (headerPayload.length > 0) {
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'RAW',
+          data: headerPayload,
+        }),
+      }
+    );
+  }
+}
+
+/**
+ * Applies professional Google Sheets styling across all 4 tabs:
+ * - Row 1 frozen with dark navy (#0F172A) background and bold white text
+ * - Auto-filter enabled on all columns of Lancamentos_Contas and Fechamento_Mensal
+ * - BRL currency formatting (R$ #,##0.00) on monetary columns and dd/mm/yyyy on date columns
+ * - Light zebra striping (addBanding, guarded against existing bandedRanges)
+ * - Auto column width sizing (autoResizeDimensions)
+ */
+export async function applyProfessionalSheetFormatting(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<void> {
+  const meta = await googleFetch<{
+    sheets?: Array<{
+      properties?: {
+        sheetId?: number;
+        title?: string;
+        gridProperties?: { columnCount?: number; rowCount?: number };
+      };
+      bandedRanges?: Array<{ bandedRangeId?: number }>;
+    }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets(properties(sheetId,title,gridProperties(columnCount,rowCount)),bandedRanges(bandedRangeId))`,
+    accessToken
+  );
+
+  const tabColumns: Record<string, number> = {
+    [SHEET_TABS.FECHAMENTO]: FECHAMENTO_HEADERS.length,
+    [SHEET_TABS.LANCAMENTOS]: LANCAMENTOS_HEADERS.length,
+    [SHEET_TABS.CONFIG]: CONFIG_HEADERS.length,
+    [SHEET_TABS.LIXEIRA]: LIXEIRA_HEADERS.length,
+  };
+
+  const navyBg = { red: 15 / 255, green: 23 / 255, blue: 42 / 255 };
+  const whiteColor = { red: 1, green: 1, blue: 1 };
+  const zebraColor = { red: 248 / 255, green: 250 / 255, blue: 252 / 255 };
+
+  const requests: Array<Record<string, unknown>> = [];
+
+  for (const sheet of meta.sheets || []) {
+    const title = sheet.properties?.title || '';
+    const sheetId = sheet.properties?.sheetId;
+    const colCount = tabColumns[title];
+    if (sheetId === undefined || !colCount) continue;
+
+    // 1. Freeze row 1
+    requests.push({
+      updateSheetProperties: {
+        properties: {
+          sheetId,
+          gridProperties: { frozenRowCount: 1 },
+        },
+        fields: 'gridProperties.frozenRowCount',
+      },
+    });
+
+    // 2. Dark navy header row with bold white text
+    requests.push({
+      repeatCell: {
+        range: {
+          sheetId,
+          startRowIndex: 0,
+          endRowIndex: 1,
+          startColumnIndex: 0,
+          endColumnIndex: colCount,
+        },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: navyBg,
+            horizontalAlignment: 'LEFT',
+            verticalAlignment: 'MIDDLE',
+            textFormat: {
+              foregroundColor: whiteColor,
+              bold: true,
+              fontSize: 10,
+            },
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,horizontalAlignment,verticalAlignment,textFormat)',
+      },
+    });
+
+    // 3. Comfortable header height (34px)
+    requests.push({
+      updateDimensionProperties: {
+        range: {
+          sheetId,
+          dimension: 'ROWS',
+          startIndex: 0,
+          endIndex: 1,
+        },
+        properties: { pixelSize: 34 },
+        fields: 'pixelSize',
+      },
+    });
+
+    // 4. Light zebra striping (only add if sheet doesn't already have a bandedRange)
+    if (!sheet.bandedRanges || sheet.bandedRanges.length === 0) {
+      requests.push({
+        addBanding: {
+          bandedRange: {
+            range: {
+              sheetId,
+              startRowIndex: 0,
+              startColumnIndex: 0,
+              endColumnIndex: colCount,
+            },
+            rowProperties: {
+              headerColor: navyBg,
+              firstBandColor: whiteColor,
+              secondBandColor: zebraColor,
+            },
+          },
+        },
+      });
+    }
+
+    // 5. Auto-filter across ALL columns on Lancamentos_Contas & Fechamento_Mensal
+    if (title === SHEET_TABS.LANCAMENTOS || title === SHEET_TABS.FECHAMENTO) {
+      requests.push({
+        setBasicFilter: {
+          filter: {
+            range: {
+              sheetId,
+              startRowIndex: 0,
+              startColumnIndex: 0,
+              endColumnIndex: colCount,
+            },
+          },
+        },
+      });
+    }
+
+    // 6. BRL Currency & dd/mm/yyyy Date number formatting per tab
+    if (title === SHEET_TABS.LANCAMENTOS) {
+      // Data (col A = 0) and Data Pagamento (col L = 11)
+      requests.push(
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 0, endColumnIndex: 1 },
+            cell: { userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'dd/mm/yyyy' } } },
+            fields: 'userEnteredFormat.numberFormat',
+          },
+        },
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 11, endColumnIndex: 12 },
+            cell: { userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'dd/mm/yyyy' } } },
+            fields: 'userEnteredFormat.numberFormat',
+          },
+        },
+        // Valor Previsto (col H = 7) & Valor Pago (col I = 8)
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 7, endColumnIndex: 9 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '"R$" #,##0.00' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        }
+      );
+    } else if (title === SHEET_TABS.FECHAMENTO) {
+      // Vendas Brutas, Líquido Recebido, Custo Franquia R$ (cols B..D = 1..4)
+      requests.push(
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 1, endColumnIndex: 4 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '"R$" #,##0.00' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        },
+        // Custo Franquia % (col E = 4)
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 4, endColumnIndex: 5 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'NUMBER', pattern: '0.00"%"' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        },
+        // Total Contas/Fixos through Pró-labore Evandro 30% (cols F..O = 5..15)
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 5, endColumnIndex: 15 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '"R$" #,##0.00' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        },
+        // Outros Recebimentos (col S = 18)
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 18, endColumnIndex: 19 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '"R$" #,##0.00' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        }
+      );
+    } else if (title === SHEET_TABS.LIXEIRA) {
+      // Data (col D = 3) & Valor Previsto (col J = 9)
+      requests.push(
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 3, endColumnIndex: 4 },
+            cell: { userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'dd/mm/yyyy' } } },
+            fields: 'userEnteredFormat.numberFormat',
+          },
+        },
+        {
+          repeatCell: {
+            range: { sheetId, startRowIndex: 1, startColumnIndex: 9, endColumnIndex: 10 },
+            cell: {
+              userEnteredFormat: {
+                numberFormat: { type: 'CURRENCY', pattern: '"R$" #,##0.00' },
+                horizontalAlignment: 'RIGHT',
+              },
+            },
+            fields: 'userEnteredFormat(numberFormat,horizontalAlignment)',
+          },
+        }
+      );
+    }
+
+    // 7. Auto column widths
+    requests.push({
+      autoResizeDimensions: {
+        dimensions: {
+          sheetId,
+          dimension: 'COLUMNS',
+          startIndex: 0,
+          endIndex: colCount,
+        },
+      },
+    });
+  }
+
+  if (requests.length > 0) {
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({ requests }),
+      }
+    );
+  }
+}
+
+/**
+ * Provisions folder "Gestão Minimercado InHouse" and spreadsheet "Controle Financeiro Minimercado InHouse"
+ * in Google Drive with anti-duplication lock, without overwriting existing files.
+ * If `preferredSpreadsheetId` is provided and still valid, reuses that linked spreadsheet.
+ */
+export async function ensureDriveSpreadsheet(
+  accessToken: string,
+  preferredSpreadsheetId?: string
+): Promise<{
+  folderId: string;
+  spreadsheetId: string;
+  spreadsheetName: string;
+  spreadsheetUrl: string;
+  createdNew: boolean;
+}> {
+  if (provisionInFlight) return provisionInFlight;
+
+  provisionInFlight = (async () => {
+    // 1. Honor explicitly connected spreadsheetId when valid and accessible
+    const cleanPreferred = (preferredSpreadsheetId || '').trim();
+    if (cleanPreferred) {
+      const check = await verifySpreadsheetLink(accessToken, cleanPreferred);
+      if (check.status === 'linked') {
+        await ensureRequiredTabsAndHeaders(accessToken, check.spreadsheetId);
+        await applyProfessionalSheetFormatting(accessToken, check.spreadsheetId).catch(() => {});
+        return {
+          folderId: check.folderId || '',
+          spreadsheetId: check.spreadsheetId,
+          spreadsheetName: check.spreadsheetName || SPREADSHEET_NAME,
+          spreadsheetUrl: check.spreadsheetUrl,
+          createdNew: false,
+        };
+      }
+    }
+
+    const folderId = await findOrCreateDriveFolder(accessToken);
+    const existing = await findExistingSpreadsheet(accessToken, folderId);
+
+    if (existing) {
+      await ensureRequiredTabsAndHeaders(accessToken, existing.id);
+      await applyProfessionalSheetFormatting(accessToken, existing.id).catch(() => {});
+      return {
+        folderId: existing.parents?.[0] || folderId,
+        spreadsheetId: existing.id,
+        spreadsheetName: existing.name || SPREADSHEET_NAME,
+        spreadsheetUrl: existing.webViewLink || buildSpreadsheetOpenUrl(existing.id),
+        createdNew: false,
+      };
+    }
+
+    // Create new spreadsheet directly inside the folder via Drive API, then add 4 tabs via Sheets API
+    const createdFile = await googleFetch<{ id: string; webViewLink?: string }>(
+      'https://www.googleapis.com/drive/v3/files?fields=id,webViewLink',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: SPREADSHEET_NAME,
+          mimeType: 'application/vnd.google-apps.spreadsheet',
+          parents: [folderId],
+        }),
+      }
+    );
+
+    // Rename default first sheet to Fechamento_Mensal and create the other 3 tabs
+    const meta = await googleFetch<{
+      sheets?: Array<{ properties?: { sheetId?: number } }>;
+    }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${createdFile.id}?fields=sheets.properties.sheetId`,
+      accessToken
+    );
+
+    const firstSheetId = meta.sheets?.[0]?.properties?.sheetId ?? 0;
+
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${createdFile.id}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: [
+            {
+              updateSheetProperties: {
+                properties: { sheetId: firstSheetId, title: SHEET_TABS.FECHAMENTO },
+                fields: 'title',
+              },
+            },
+            { addSheet: { properties: { title: SHEET_TABS.LANCAMENTOS } } },
+            { addSheet: { properties: { title: SHEET_TABS.CONFIG } } },
+            { addSheet: { properties: { title: SHEET_TABS.LIXEIRA } } },
+          ],
+        }),
+      }
+    );
+
+    await ensureRequiredTabsAndHeaders(accessToken, createdFile.id);
+    await applyProfessionalSheetFormatting(accessToken, createdFile.id).catch(() => {});
+
+    return {
+      folderId,
+      spreadsheetId: createdFile.id,
+      spreadsheetName: SPREADSHEET_NAME,
+      spreadsheetUrl: createdFile.webViewLink || buildSpreadsheetOpenUrl(createdFile.id),
+      createdNew: true,
+    };
+  })();
+
+  try {
+    return await provisionInFlight;
+  } finally {
+    provisionInFlight = null;
+  }
+}
+
+/**
+ * Verifies a chosen spreadsheet (by ID or full Google Sheets URL), prepares its required tabs
+ * without overwriting data, and returns the resolved metadata.
+ */
+export async function connectExistingSpreadsheet(
+  accessToken: string,
+  idOrUrl: string
+): Promise<SpreadsheetVerificationResult> {
+  const extracted = extractSpreadsheetIdFromInput(idOrUrl);
+  if (!extracted) {
+    return {
+      status: 'not_found',
+      spreadsheetId: '',
+      spreadsheetUrl: '',
+      message: 'Informe um ID válido ou a URL completa da planilha do Google Sheets.',
+    };
+  }
+
+  const check = await verifySpreadsheetLink(accessToken, extracted);
+  if (check.status !== 'linked') {
+    return check;
+  }
+
+  try {
+    await ensureRequiredTabsAndHeaders(accessToken, check.spreadsheetId);
+    await applyProfessionalSheetFormatting(accessToken, check.spreadsheetId).catch(() => {});
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    return {
+      ...check,
+      status: 'no_permission',
+      message:
+        'A planilha foi localizada, mas esta conta Google não tem permissão de edição nela.',
+    };
+  }
+
+  return check;
+}
+
+function parseInstallmentPair(raw: string): { current: number; total: number } {
+  const m = /(\d{1,2})\s*\/\s*(\d{1,2})/.exec(raw || '');
+  if (!m) return { current: 1, total: 1 };
+  const current = Math.max(1, Number.parseInt(m[1], 10));
+  const total = Math.max(current, Math.min(24, Number.parseInt(m[2], 10)));
+  return { current, total };
+}
+
+function parseCardOrPayment(
+  rawTipo: string,
+  rawMeio: string
+): {
+  kind: FinanceTransaction['kind'];
+  sheetType: SheetExpenseType;
+  cardName?: CardName;
+  paymentMethod: PaymentMethod;
+} {
+  const tipo = (rawTipo || '').trim();
+  const meio = (rawMeio || '').trim();
+
+  const matchedCard = CARD_OPTIONS.find(
+    (c) => c.toLowerCase() === meio.toLowerCase() || meio.toLowerCase().includes(c.toLowerCase())
+  );
+
+  if (tipo.toLowerCase().includes('combust')) {
+    const pm: PaymentMethod = matchedCard
+      ? 'Crédito'
+      : meio.toLowerCase().includes('dinheiro')
+        ? 'Dinheiro'
+        : meio.toLowerCase().includes('déb') || meio.toLowerCase().includes('deb')
+          ? 'Débito'
+          : 'Pix';
+    return {
+      kind: 'combustivel',
+      sheetType: 'Combustível',
+      cardName: matchedCard,
+      paymentMethod: pm,
+    };
+  }
+
+  if (tipo.toLowerCase().includes('cart') || matchedCard) {
+    return {
+      kind: 'cartao',
+      sheetType: 'Cartão',
+      cardName: matchedCard || meio || 'Cartão Atacadão',
+      paymentMethod: 'Crédito',
+    };
+  }
+
+  const billMethod: BillPaymentMethod = meio.toLowerCase().includes('boleto')
+    ? 'Boleto'
+    : meio.toLowerCase().includes('dinheiro')
+      ? 'Dinheiro'
+      : meio.toLowerCase().includes('déb') || meio.toLowerCase().includes('deb')
+        ? 'Débito'
+        : 'Pix';
+
+  const sheetType: SheetExpenseType =
+    tipo === 'Boleto' || tipo === 'Fixo' || tipo === 'Variável'
+      ? tipo
+      : billMethod === 'Boleto'
+        ? 'Boleto'
+        : 'Fixo';
+
+  return {
+    kind: 'fixo',
+    sheetType,
+    paymentMethod: billMethod,
+  };
+}
+
+/**
+ * Pulls all 4 tabs from Google Sheets via batchGet.
+ * By default merges non-destructively into LocalFinanceDB; when `options.overwriteLocal` is true,
+ * replaces local transactions/closings/trash with the exact contents of the spreadsheet.
+ */
+export async function pullFromGoogleSheets(
+  accessToken: string,
+  spreadsheetId: string,
+  localDb: LocalFinanceDB,
+  options?: { overwriteLocal?: boolean }
+): Promise<{
+  mergedDb: LocalFinanceDB;
+  importedCounts: {
+    lancamentos: number;
+    fechamentos: number;
+    lixeira: number;
+  };
+}> {
+  const overwriteLocal = Boolean(options?.overwriteLocal);
+  const ranges = [
+    `${SHEET_TABS.FECHAMENTO}!A2:T500`,
+    `${SHEET_TABS.LANCAMENTOS}!A1:P5000`,
+    `${SHEET_TABS.CONFIG}!A2:F1000`,
+    `${SHEET_TABS.LIXEIRA}!A2:K1000`,
+  ];
+  const qs = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join('&');
+  const data = await googleFetch<{
+    valueRanges?: Array<{ values?: string[][] }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${qs}`,
+    accessToken
+  );
+
+  const fechamentoRows = data.valueRanges?.[0]?.values || [];
+  const rawLancamentos = data.valueRanges?.[1]?.values || [];
+  const configRows = data.valueRanges?.[2]?.values || [];
+  const lixeiraRows = data.valueRanges?.[3]?.values || [];
+
+  // Detect whether Lancamentos_Contas uses the new 16-col schema (with Categoria at index 3)
+  const lancamentoHeader = rawLancamentos[0] || [];
+  const hasCategoryCol = (lancamentoHeader[3] || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .includes('categoria');
+  const lancamentoRows = rawLancamentos.slice(1);
+
+  // 1. Merge or Replace Fechamento_Mensal
+  const mergedClosings: Record<string, MonthlyClosingRecord> = overwriteLocal
+    ? {}
+    : { ...localDb.monthlyClosings };
+  let fechamentoCount = 0;
+  for (const row of fechamentoRows) {
+    const comp = (row[0] || '').trim();
+    if (!/^\d{4}-\d{2}$/.test(comp)) continue;
+    fechamentoCount += 1;
+    const grossSales = parseBRL(row[1]);
+    const netReceived = parseBRL(row[2]);
+    const franchiseCostBRL = parseBRL(row[3]);
+    const franchiseCostPct = parseBRL(row[4]);
+    const totalBillsFixed = parseBRL(row[5]);
+    const totalCards = parseBRL(row[6]);
+    const fuelTotal = parseBRL(row[7]);
+    const totalRecoveredByZeu = parseBRL(row[8]);
+    const zeuCommission20 = parseBRL(row[9]);
+    const restock50 = parseBRL(row[10]);
+    const surplus30 = parseBRL(row[11]);
+    const zeuMonitoringAmount = parseBRL(row[12]);
+    const netProfit = parseBRL(row[13]);
+    const evandroProLabore30 = parseBRL(row[14]);
+    const rawStatus = (row[15] || '').trim();
+    const status: ClosingStatus =
+      rawStatus === 'Aberto'
+        ? 'Aberto'
+        : rawStatus === 'Conferido'
+          ? 'Conferido'
+          : 'Fechado';
+    const otherReceiptsTotal = parseBRL(row[18]);
+    const rawSalesComp = (row[19] || '').trim().replace(/^'/, '');
+
+    mergedClosings[comp] = {
+      competencia: comp,
+      salesCompetencia: /^\d{4}-\d{2}$/.test(rawSalesComp)
+        ? rawSalesComp
+        : mergedClosings[comp]?.salesCompetencia,
+      grossSales,
+      netReceived,
+      franchiseCostBRL,
+      franchiseCostPct,
+      expectedRetentionPct: mergedClosings[comp]?.expectedRetentionPct ?? 18,
+      otherReceipts: mergedClosings[comp]?.otherReceipts ?? [],
+      otherReceiptsTotal:
+        otherReceiptsTotal > 0
+          ? Number(otherReceiptsTotal.toFixed(2))
+          : mergedClosings[comp]?.otherReceiptsTotal ?? 0,
+      totalBillsFixed,
+      totalCards,
+      fuelTotal,
+      extraRecoveredByZeu: mergedClosings[comp]?.extraRecoveredByZeu ?? totalRecoveredByZeu,
+      totalRecoveredByZeu,
+      zeuCommission20,
+      restock50,
+      surplus30,
+      zeuMonitoringAmount,
+      netProfit,
+      evandroProLabore30,
+      status,
+      notes: row[16] || undefined,
+      closedAt: row[17] || new Date().toISOString(),
+    };
+  }
+
+  // 2. Merge or Replace Lancamentos_Contas (deduplicated by ID and canonical key)
+  const txById = new Map<string, FinanceTransaction>();
+  const txIdByCanonical = new Map<string, string>();
+  if (!overwriteLocal) {
+    for (const tx of localDb.transactions) {
+      txById.set(tx.id, tx);
+      txIdByCanonical.set(getTransactionCanonicalKey(tx), tx.id);
+    }
+  }
+  let remoteTxCount = 0;
+  const colOff = hasCategoryCol ? 1 : 0;
+
+  for (const row of lancamentoRows) {
+    const dateISO = normalizeToISODate(row[0]);
+    const comp = (row[1] || '').trim() || dateISO.slice(0, 7);
+    const rawCategory = hasCategoryCol ? (row[3] || '').trim() : '';
+    const description = (row[3 + colOff] || '').trim();
+    const expectedAmount = parseBRL(row[6 + colOff]);
+    if (!description || !comp || expectedAmount <= 0) continue;
+
+    remoteTxCount += 1;
+    const id = (row[11 + colOff] || '').trim() || generateId('SH');
+    const groupId = (row[12 + colOff] || '').trim() || id;
+    const parsed = parseCardOrPayment(row[2] || '', row[4 + colOff] || '');
+    const inst = parseInstallmentPair(row[5 + colOff] || '1/1');
+    const paidAmount = parseBRL(row[7 + colOff]);
+    const statusStr = (row[8 + colOff] || '').trim().toLowerCase();
+    const checked = statusStr === 'pago' || statusStr === 'conferido';
+    const resolvedCategory = rawCategory
+      ? normalizeExpenseCategory(rawCategory, inferExpenseCategory(description, parsed.kind))
+      : inferExpenseCategory(description, parsed.kind);
+
+    const canonicalKey = buildCanonicalKey({
+      cardName: parsed.kind === 'cartao' ? parsed.cardName || 'cartao' : parsed.paymentMethod,
+      competencia: comp,
+      description,
+      installmentNumber: inst.current,
+      totalInstallments: inst.total,
+      amount: expectedAmount,
+    });
+
+    const existingIdForKey = txIdByCanonical.get(canonicalKey);
+    const resolvedId = txById.has(id) ? id : existingIdForKey || id;
+    const rawCheckedAt = (row[10 + colOff] || '').trim();
+
+    const tx: FinanceTransaction = {
+      id: resolvedId,
+      groupId,
+      kind: parsed.kind,
+      sheetType: parsed.sheetType,
+      category: resolvedCategory,
+      cardName: parsed.cardName,
+      paymentMethod: parsed.paymentMethod,
+      description,
+      purchaseDate: dateISO || `${comp}-01`,
+      competencia: comp,
+      amount: Number(expectedAmount.toFixed(2)),
+      paidAmount: Number((paidAmount > 0 ? paidAmount : checked ? expectedAmount : 0).toFixed(2)),
+      totalPurchaseAmount: Number((expectedAmount * inst.total).toFixed(2)),
+      installmentNumber: inst.current,
+      totalInstallments: inst.total,
+      isRecurring: (row[13 + colOff] || '').trim().toLowerCase() === 'sim',
+      checked,
+      projectedStatus: statusStr.includes('previsto') ? 'Previsto' : 'Realizado',
+      checkedAt: rawCheckedAt ? normalizeToISODate(rawCheckedAt) || rawCheckedAt : undefined,
+      createdBy: (row[9 + colOff] || '').trim() || undefined,
+      source: 'sheets',
+      fingerprint: canonicalKey,
+    };
+    txById.set(resolvedId, tx);
+    txIdByCanonical.set(canonicalKey, resolvedId);
+  }
+
+  // 3. Merge Config_Usuarios (users, cards, card cycles, Shoppbud trackers, default monthly fixed expenses, quick shortcuts)
+  const remoteUsers: AuthorizedUser[] = [];
+  const remoteCards: CreditCardConfig[] = [];
+  const mergedCardCycles: Record<string, CardCycleSettings> = {
+    ...localDb.cardCycles,
+  };
+  const remoteShoppbud: Record<string, ShoppbudTracker> = overwriteLocal
+    ? {}
+    : { ...(localDb.shoppbudByMonth || {}) };
+  const remoteTemplates: MonthlyPaymentTemplateItem[] = [];
+  const remoteZeuRecoveries: CustomerRecoveryEntry[] = [];
+  const remoteQuickSuggestions: string[] = [];
+
+  for (const row of configRows) {
+    const section = (row[0] || '').trim().toUpperCase();
+    if (section === 'USUARIO') {
+      const email = (row[1] || '').trim().toLowerCase();
+      if (!email.includes('@')) continue;
+      const rawRoleField = (row[2] || '').trim().toLowerCase();
+      const [rolePart, statusPart] = rawRoleField.split('|');
+      const role = rolePart === 'master' ? 'master' : 'secundario';
+      const active = role === 'master' ? true : statusPart !== 'inativo';
+      const name = (row[3] || email).trim();
+      const id = (row[4] || generateId('USR')).trim();
+      remoteUsers.push({
+        id,
+        name,
+        email,
+        role,
+        active,
+        addedAt: (row[5] || new Date().toISOString()).trim(),
+      });
+    } else if (section === 'CARTAO') {
+      const cardName = (row[1] || '').trim();
+      if (!cardName) continue;
+      const fallbackDef =
+        DEFAULT_CARDS.find((c) => c.name.toLowerCase() === cardName.toLowerCase()) ||
+        (localDb.cards || []).find((c) => c.name.toLowerCase() === cardName.toLowerCase());
+      const closingDay = clampDay(row[2], fallbackDef?.closingDay ?? 10);
+      const dueDay = clampDay(row[3], fallbackDef?.dueDay ?? 20);
+      const [rawBrand, rawLimit, rawMode, rawArchived] = (row[4] || '').split('|');
+      const [rawId, rawShortLabel] = (row[5] || '').split('|');
+
+      mergedCardCycles[cardName] = { closingDay, dueDay };
+      const parsedLimit = rawLimit ? parseBRL(rawLimit) : fallbackDef?.limit ?? 3000;
+      remoteCards.push({
+        id: (rawId || fallbackDef?.id || generateId('CARD')).trim(),
+        name: cardName,
+        shortLabel: (rawShortLabel || fallbackDef?.shortLabel || '').trim() || undefined,
+        brand: ((rawBrand || fallbackDef?.brand || 'Mastercard').trim() || 'Mastercard') as CardBrand,
+        closingDay,
+        dueDay,
+        limit: Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 3000,
+        mode:
+          rawMode === 'separado' || (!rawMode && fallbackDef?.mode === 'separado')
+            ? 'separado'
+            : 'consolidado',
+        archived: rawArchived === 'arquivado',
+        color: fallbackDef?.color,
+      });
+    } else if (section === 'TETO_SHOPPBUD') {
+      const comp = (row[1] || '').trim().replace(/^'/, '');
+      if (!/^\d{4}-\d{2}$/.test(comp)) continue;
+      const accumulatedSales = parseBRL(row[2]);
+      const updatedUntilDay = clampDay(row[3], 1);
+      const rawManual = (row[4] || '').trim();
+      const manualBudgetLimit = rawManual !== '' ? parseBRL(rawManual) : null;
+      const rawMargin = (row[5] || '').trim();
+      const safetyMarginPct = rawMargin !== '' ? parseBRL(rawMargin) : 10;
+      remoteShoppbud[comp] = {
+        competencia: comp,
+        accumulatedSales,
+        updatedUntilDay,
+        manualBudgetLimit,
+        safetyMarginPct,
+        updatedAt: new Date().toISOString(),
+      };
+    } else if (section === 'FIXO_PADRAO') {
+      const id = (row[1] || '').trim();
+      const name = normalizeZeuShortcutLabel(row[2] || '');
+      if (!id || !name) continue;
+      const defaultExpected = parseBRL(row[3]);
+      const autoSource = (row[4] || 'manual') as MonthlyPaymentTemplateItem['autoSource'];
+      const category = (row[5] || 'fixo') as MonthlyPaymentTemplateItem['category'];
+      remoteTemplates.push({
+        id,
+        name,
+        defaultExpected: Number(defaultExpected.toFixed(2)),
+        autoSource,
+        category,
+        isZeuProLabore:
+          id === 'tpl-zeu-monitoramento' ||
+          name.toLowerCase().includes('pró-labore zeu') ||
+          name.toLowerCase().includes('monitoramento'),
+      });
+    } else if (section === 'ATALHO_FIXO') {
+      const label = normalizeZeuShortcutLabel(row[1] || '');
+      if (label) remoteQuickSuggestions.push(label);
+    } else if (section === 'ZEU_RECUPERACAO') {
+      const id = (row[1] || '').trim();
+      const [compPart, datePart] = (row[2] || '').split('|');
+      const amount = parseBRL(row[3]);
+      if (!id || amount <= 0) continue;
+      const status = (row[4] || '').trim().toLowerCase() === 'pendente' ? 'pendente' : 'recuperado';
+      const [customerName, note, recoveredAt] = (row[5] || '').split('|');
+      const cleanDate = normalizeToISODate(datePart) || `${(compPart || '2026-01').trim()}-01`;
+      const cleanComp = /^\d{4}-\d{2}$/.test((compPart || '').trim())
+        ? (compPart || '').trim()
+        : cleanDate.slice(0, 7);
+      remoteZeuRecoveries.push({
+        id,
+        competencia: cleanComp,
+        date: cleanDate,
+        amount: Number(amount.toFixed(2)),
+        status,
+        customerName: (customerName || '').trim() || undefined,
+        note: (note || '').trim() || undefined,
+        recoveredAt: (recoveredAt || '').trim() || undefined,
+      });
+    } else if (section === 'OUTRO_RECEBIMENTO') {
+      const comp = (row[1] || '').trim().replace(/^'/, '');
+      const id = (row[2] || '').trim();
+      const label = (row[3] || '').trim();
+      const amount = parseBRL(row[4]);
+      const date = normalizeToISODate(row[5]) || `${comp || '2026-01'}-01`;
+      if (!/^\d{4}-\d{2}$/.test(comp) || !id || !label || amount <= 0) continue;
+      if (mergedClosings[comp]) {
+        const existingList = mergedClosings[comp].otherReceipts || [];
+        if (!existingList.some((x) => x.id === id)) {
+          const nextList: CycleOtherReceipt[] = [
+            ...existingList,
+            { id, label, amount: Number(amount.toFixed(2)), date },
+          ];
+          mergedClosings[comp] = {
+            ...mergedClosings[comp],
+            otherReceipts: nextList,
+            otherReceiptsTotal: Number(
+              nextList.reduce((acc, item) => acc + item.amount, 0).toFixed(2)
+            ),
+          };
+        }
+      }
+    }
+  }
+
+  let mergedUsers = localDb.authorizedUsers;
+  if (remoteUsers.length > 0) {
+    const byEmail = new Map<string, AuthorizedUser>();
+    if (!overwriteLocal) {
+      for (const u of localDb.authorizedUsers) byEmail.set(u.email.toLowerCase(), u);
+    }
+    for (const u of remoteUsers) byEmail.set(u.email.toLowerCase(), u);
+    // Always guarantee master user stays present
+    const masterKey = localDb.masterEmail.trim().toLowerCase();
+    if (!byEmail.has(masterKey)) {
+      const existingMaster = localDb.authorizedUsers.find(
+        (u) => u.email.trim().toLowerCase() === masterKey
+      );
+      if (existingMaster) byEmail.set(masterKey, existingMaster);
+    }
+    mergedUsers = Array.from(byEmail.values());
+  }
+
+  // 4. Merge or Replace Lixeira
+  const trashById = new Map<string, TrashItem>();
+  if (!overwriteLocal) {
+    for (const item of localDb.trash) trashById.set(item.original.id, item);
+  }
+  let remoteTrashCount = 0;
+  for (const row of lixeiraRows) {
+    const origId = (row[2] || '').trim();
+    const desc = (row[6] || '').trim();
+    if (!origId || !desc) continue;
+    remoteTrashCount += 1;
+    const parsed = parseCardOrPayment(row[5] || '', row[7] || '');
+    const inst = parseInstallmentPair(row[8] || '1/1');
+    const amount = parseBRL(row[9]);
+    trashById.set(origId, {
+      id: `TR-${origId}`,
+      deletedAt: (row[0] || new Date().toISOString()).trim(),
+      deletedBy: (row[1] || '').trim(),
+      original: {
+        id: origId,
+        groupId: origId,
+        kind: parsed.kind,
+        sheetType: parsed.sheetType,
+        category: inferExpenseCategory(desc, parsed.kind),
+        cardName: parsed.cardName,
+        paymentMethod: parsed.paymentMethod,
+        description: desc,
+        purchaseDate: normalizeToISODate(row[3]) || `${row[4] || '2026-01'}-01`,
+        competencia: (row[4] || '').trim(),
+        amount,
+        paidAmount: 0,
+        totalPurchaseAmount: Number((amount * inst.total).toFixed(2)),
+        installmentNumber: inst.current,
+        totalInstallments: inst.total,
+        isRecurring: false,
+        checked: false,
+        source: 'sheets',
+      },
+    });
+  }
+
+  // Merge Zeu recovery/pending portfolio cleanly
+  const zeuById = new Map<string, CustomerRecoveryEntry>();
+  if (!overwriteLocal) {
+    for (const r of localDb.zeuRecoveries) zeuById.set(r.id, r);
+  }
+  for (const r of remoteZeuRecoveries) zeuById.set(r.id, r);
+
+  const mergedCards =
+    remoteCards.length > 0 ? remoteCards : getAllCards(localDb);
+  const finalCardCycles = {
+    ...mergedCardCycles,
+    ...buildCardCyclesFromCards(mergedCards),
+  };
+
+  const mergedDb: LocalFinanceDB = {
+    ...localDb,
+    authorizedUsers: mergedUsers,
+    cards: mergedCards,
+    cardCycles: finalCardCycles,
+    shoppbudByMonth: remoteShoppbud,
+    monthlyPaymentTemplates:
+      remoteTemplates.length > 0 ? remoteTemplates : localDb.monthlyPaymentTemplates,
+    quickSuggestions:
+      remoteQuickSuggestions.length > 0
+        ? normalizeQuickSuggestionsList(remoteQuickSuggestions)
+        : normalizeQuickSuggestionsList(localDb.quickSuggestions),
+    zeuRecoveries:
+      remoteZeuRecoveries.length > 0 || overwriteLocal
+        ? Array.from(zeuById.values())
+        : localDb.zeuRecoveries,
+    transactions: Array.from(txById.values()),
+    trash: Array.from(trashById.values()),
+    monthlyClosings: mergedClosings,
+    sheetsMeta: {
+      ...localDb.sheetsMeta,
+      spreadsheetId,
+      lastSyncedAt: new Date().toISOString(),
+    },
+  };
+
+  return {
+    mergedDb,
+    importedCounts: {
+      lancamentos: remoteTxCount,
+      fechamentos: fechamentoCount,
+      lixeira: remoteTrashCount,
+    },
+  };
+}
+
+function buildFechamentoSheetRows(
+  monthlyClosings: Record<string, MonthlyClosingRecord>
+): Array<Array<string | number>> {
+  return Object.values(monthlyClosings)
+    .sort((a, b) => a.competencia.localeCompare(b.competencia))
+    .map((c) => [
+      `'${c.competencia}`,
+      c.grossSales,
+      c.netReceived,
+      c.franchiseCostBRL,
+      c.franchiseCostPct,
+      c.totalBillsFixed,
+      c.totalCards,
+      c.fuelTotal,
+      c.totalRecoveredByZeu,
+      c.zeuCommission20,
+      c.restock50,
+      c.surplus30,
+      c.zeuMonitoringAmount,
+      c.netProfit,
+      c.evandroProLabore30,
+      c.status,
+      c.notes || '',
+      c.closedAt,
+      c.otherReceiptsTotal ?? 0,
+      c.salesCompetencia ? `'${c.salesCompetencia}` : '',
+    ]);
+}
+
+/**
+ * Non-blocking background sync strictly for the `Fechamento_Mensal` tab.
+ * Updates closing records while preserving auto-filter and BRL/% formatting without touching other tabs.
+ */
+export async function syncFechamentoMensalBackground(
+  accessToken: string,
+  spreadsheetId: string,
+  monthlyClosings: Record<string, MonthlyClosingRecord>
+): Promise<void> {
+  const fechamentoRows = buildFechamentoSheetRows(monthlyClosings);
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ranges: [`${SHEET_TABS.FECHAMENTO}!A1:T5000`],
+      }),
+    }
+  );
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          {
+            range: `${SHEET_TABS.FECHAMENTO}!A1`,
+            values: [FECHAMENTO_HEADERS, ...fechamentoRows],
+          },
+        ],
+      }),
+    }
+  );
+
+  // Re-apply professional formatting (keeps auto-filter on Mês and BRL/% formatting intact)
+  await applyProfessionalSheetFormatting(accessToken, spreadsheetId).catch(() => {});
+}
+
+function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | number>> {
+  const otherReceiptConfigRows: Array<Array<string | number>> = [];
+  for (const closing of Object.values(db.monthlyClosings)) {
+    for (const item of closing.otherReceipts || []) {
+      otherReceiptConfigRows.push([
+        'OUTRO_RECEBIMENTO',
+        `'${closing.competencia}`,
+        item.id,
+        item.label,
+        item.amount,
+        item.date,
+      ]);
+    }
+  }
+
+  return [
+    ...db.authorizedUsers.map((u) => [
+      'USUARIO',
+      u.email.trim().toLowerCase(),
+      u.role === 'master'
+        ? 'Master'
+        : u.active === false
+          ? 'Secundario|Inativo'
+          : 'Secundario',
+      u.name,
+      u.id,
+      u.addedAt,
+    ]),
+    ...getAllCards(db).map((card) => [
+      'CARTAO',
+      card.name,
+      card.closingDay,
+      card.dueDay,
+      `${card.brand}|${card.limit}|${card.mode}|${card.archived ? 'arquivado' : 'ativo'}`,
+      `${card.id}|${card.shortLabel || ''}`,
+    ]),
+    ...Object.values(db.shoppbudByMonth || {}).map((sp) => [
+      'TETO_SHOPPBUD',
+      `'${sp.competencia}`,
+      sp.accumulatedSales,
+      sp.updatedUntilDay,
+      sp.manualBudgetLimit !== null && sp.manualBudgetLimit !== undefined
+        ? sp.manualBudgetLimit
+        : '',
+      sp.safetyMarginPct ?? 10,
+    ]),
+    ...db.monthlyPaymentTemplates.map((t) => [
+      'FIXO_PADRAO',
+      t.id,
+      normalizeZeuShortcutLabel(t.name),
+      t.defaultExpected,
+      t.autoSource,
+      t.category,
+    ]),
+    ...normalizeQuickSuggestionsList(db.quickSuggestions).map((label, idx) => [
+      'ATALHO_FIXO',
+      label,
+      idx + 1,
+      '',
+      '',
+      '',
+    ]),
+    ...db.zeuRecoveries.map((r) => [
+      'ZEU_RECUPERACAO',
+      r.id,
+      `${r.competencia}|${r.date}`,
+      r.amount,
+      r.status === 'pendente' ? 'pendente' : 'recuperado',
+      `${(r.customerName || '').replace(/\|/g, ' ')}|${(r.note || '').replace(/\|/g, ' ')}|${r.recoveredAt || ''}`,
+    ]),
+    ...otherReceiptConfigRows,
+  ];
+}
+
+/**
+ * Non-blocking background sync strictly for the `Config_Usuarios` tab.
+ * Persists authorized Gmails (Master/Secundário/Inativo), card cycles, fixed templates and Zeu shortcut immediately.
+ */
+export async function syncConfigUsuariosBackground(
+  accessToken: string,
+  spreadsheetId: string,
+  db: LocalFinanceDB
+): Promise<void> {
+  const configRows = buildConfigUsuariosRows(db);
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ranges: [`${SHEET_TABS.CONFIG}!A1:F2000`],
+      }),
+    }
+  );
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          {
+            range: `${SHEET_TABS.CONFIG}!A1`,
+            values: [CONFIG_HEADERS, ...configRows],
+          },
+        ],
+      }),
+    }
+  );
+}
+
+/**
+ * Queries the official spreadsheet `Controle Financeiro Minimercado InHouse` (including files shared with the user)
+ * and reads `Config_Usuarios` so newly authorized Secundário Gmails are recognized on any device.
+ */
+export async function fetchAuthorizedUsersFromSheets(
+  accessToken: string,
+  preferredSpreadsheetId?: string
+): Promise<{ spreadsheetId: string; users: AuthorizedUser[] } | null> {
+  let targetId = (preferredSpreadsheetId || '').trim();
+
+  if (!targetId) {
+    const safeName = SPREADSHEET_NAME.replace(/'/g, "\\'");
+    const q = encodeURIComponent(
+      `name='${safeName}' and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false`
+    );
+    const search = await googleFetch<{
+      files?: Array<{ id: string; name: string }>;
+    }>(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&orderBy=modifiedTime%20desc&pageSize=5&spaces=drive`,
+      accessToken
+    );
+    targetId = search.files?.[0]?.id || '';
+  }
+
+  if (!targetId) return null;
+
+  const data = await googleFetch<{
+    values?: string[][];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(targetId)}/values/${encodeURIComponent(`${SHEET_TABS.CONFIG}!A2:F1000`)}`,
+    accessToken
+  );
+
+  const rows = data.values || [];
+  const users: AuthorizedUser[] = [];
+  for (const row of rows) {
+    if ((row[0] || '').trim().toUpperCase() !== 'USUARIO') continue;
+    const email = (row[1] || '').trim().toLowerCase();
+    if (!email.includes('@')) continue;
+    const rawRoleField = (row[2] || '').trim().toLowerCase();
+    const [rolePart, statusPart] = rawRoleField.split('|');
+    const role = rolePart === 'master' ? 'master' : 'secundario';
+    const active = role === 'master' ? true : statusPart !== 'inativo';
+    users.push({
+      id: (row[4] || generateId('USR')).trim(),
+      name: (row[3] || email).trim(),
+      email,
+      role,
+      active,
+      addedAt: (row[5] || new Date().toISOString()).trim(),
+    });
+  }
+
+  return { spreadsheetId: targetId, users };
+}
+
+/**
+ * Pushes LocalFinanceDB cleanly to all 4 tabs of the Google Spreadsheet and applies professional formatting.
+ * MUST ONLY be invoked after explicit user confirmation!
+ */
+export async function pushToGoogleSheets(
+  accessToken: string,
+  spreadsheetId: string,
+  db: LocalFinanceDB
+): Promise<void> {
+  // Build Fechamento_Mensal rows (prefix YYYY-MM with ' so USER_ENTERED keeps it as literal text)
+  const fechamentoRows = buildFechamentoSheetRows(db.monthlyClosings);
+
+  // Build Lancamentos_Contas rows (16 cols with Categoria; prefix Mês & Parcela with ' so Sheets doesn't convert "1/3" to a date)
+  const lancamentoRows = [...db.transactions]
+    .sort((a, b) => a.competencia.localeCompare(b.competencia) || a.purchaseDate.localeCompare(b.purchaseDate))
+    .map((t) => [
+      t.purchaseDate,
+      `'${t.competencia}`,
+      inferSheetExpenseType(t),
+      getTransactionCategory(t),
+      t.description,
+      t.kind === 'cartao'
+        ? t.cardName || 'Cartão Atacadão'
+        : t.cardName
+          ? `${t.paymentMethod} (${t.cardName})`
+          : t.paymentMethod,
+      `'${t.installmentNumber}/${t.totalInstallments}`,
+      t.amount,
+      t.checked ? t.paidAmount || t.amount : 0,
+      t.checked ? 'Pago' : t.projectedStatus === 'Previsto' ? 'Previsto' : 'Pendente',
+      t.createdBy || '',
+      t.checkedAt ? t.checkedAt.slice(0, 10) : '',
+      t.id,
+      t.groupId,
+      t.isRecurring ? 'Sim' : 'Não',
+      t.source,
+    ]);
+
+  // Build Config_Usuarios rows
+  const configRows = buildConfigUsuariosRows(db);
+
+  // Build Lixeira rows
+  const lixeiraRows = db.trash.map((item) => [
+    item.deletedAt,
+    item.deletedBy,
+    item.original.id,
+    item.original.purchaseDate,
+    `'${item.original.competencia}`,
+    inferSheetExpenseType(item.original),
+    item.original.description,
+    item.original.kind === 'cartao'
+      ? item.original.cardName || 'Cartão Atacadão'
+      : item.original.paymentMethod,
+    `'${item.original.installmentNumber}/${item.original.totalInstallments}`,
+    item.original.amount,
+    item.original.source,
+  ]);
+
+  // Clear existing data rows (keeping tabs intact) then write clean batches
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ranges: [
+          `${SHEET_TABS.FECHAMENTO}!A1:T5000`,
+          `${SHEET_TABS.LANCAMENTOS}!A1:P10000`,
+          `${SHEET_TABS.CONFIG}!A1:F2000`,
+          `${SHEET_TABS.LIXEIRA}!A1:K5000`,
+        ],
+      }),
+    }
+  );
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          { range: `${SHEET_TABS.FECHAMENTO}!A1`, values: [FECHAMENTO_HEADERS, ...fechamentoRows] },
+          { range: `${SHEET_TABS.LANCAMENTOS}!A1`, values: [LANCAMENTOS_HEADERS, ...lancamentoRows] },
+          { range: `${SHEET_TABS.CONFIG}!A1`, values: [CONFIG_HEADERS, ...configRows] },
+          { range: `${SHEET_TABS.LIXEIRA}!A1`, values: [LIXEIRA_HEADERS, ...lixeiraRows] },
+        ],
+      }),
+    }
+  );
+
+  await applyProfessionalSheetFormatting(accessToken, spreadsheetId).catch(() => {});
+}
+
+/**
+ * Read-only comparison between the local App cache and the live Google Spreadsheet ("Verificar divergências").
+ * Never mutates either the App or the Spreadsheet.
+ */
+export async function compareAppWithGoogleSheets(
+  accessToken: string,
+  spreadsheetId: string,
+  localDb: LocalFinanceDB,
+  spreadsheetName?: string
+): Promise<SheetComparisonReport> {
+  const { mergedDb: remoteSnapshot } = await pullFromGoogleSheets(
+    accessToken,
+    spreadsheetId,
+    localDb,
+    { overwriteLocal: true }
+  );
+
+  const appTxs = localDb.transactions;
+  const sheetTxs = remoteSnapshot.transactions;
+
+  const sheetById = new Map<string, FinanceTransaction>();
+  const sheetByCanonical = new Map<string, FinanceTransaction>();
+  const sheetByLooseKey = new Map<string, FinanceTransaction>();
+
+  const buildLooseKey = (tx: FinanceTransaction) =>
+    `${(tx.cardName || tx.paymentMethod).toLowerCase()}|${normalizeDescriptionForKey(tx.description)}|${tx.installmentNumber}/${tx.totalInstallments}`;
+
+  for (const tx of sheetTxs) {
+    sheetById.set(tx.id, tx);
+    sheetByCanonical.set(getTransactionCanonicalKey(tx), tx);
+    sheetByLooseKey.set(buildLooseKey(tx), tx);
+  }
+
+  const matchedSheetIds = new Set<string>();
+  const onlyInApp: FinanceTransaction[] = [];
+  const conflictingItems: SheetConflictItem[] = [];
+
+  for (const appTx of appTxs) {
+    const canon = getTransactionCanonicalKey(appTx);
+    let sheetMatch = sheetById.get(appTx.id) || sheetByCanonical.get(canon);
+    if (!sheetMatch) {
+      const loose = sheetByLooseKey.get(buildLooseKey(appTx));
+      if (loose && !matchedSheetIds.has(loose.id)) {
+        sheetMatch = loose;
+      }
+    }
+
+    if (!sheetMatch) {
+      onlyInApp.push(appTx);
+      continue;
+    }
+
+    matchedSheetIds.add(sheetMatch.id);
+    const diffs: string[] = [];
+    if (Math.abs(appTx.amount - sheetMatch.amount) > 0.01) {
+      diffs.push(
+        `Valor: App R$ ${appTx.amount.toFixed(2).replace('.', ',')} × Planilha R$ ${sheetMatch.amount.toFixed(2).replace('.', ',')}`
+      );
+    }
+    if (appTx.checked !== sheetMatch.checked) {
+      diffs.push(
+        `Status: App ${appTx.checked ? 'Pago' : 'Pendente'} × Planilha ${sheetMatch.checked ? 'Pago' : 'Pendente'}`
+      );
+    }
+    if (appTx.competencia !== sheetMatch.competencia) {
+      diffs.push(`Mês: App ${appTx.competencia} × Planilha ${sheetMatch.competencia}`);
+    }
+    if (diffs.length > 0) {
+      conflictingItems.push({
+        id: appTx.id,
+        appTx,
+        sheetTx: sheetMatch,
+        differences: diffs,
+      });
+    }
+  }
+
+  const onlyInSheet: FinanceTransaction[] = sheetTxs.filter(
+    (sTx) => !matchedSheetIds.has(sTx.id)
+  );
+
+  // Detect internal duplicate candidates across months in local app
+  const byComp = new Map<string, FinanceTransaction[]>();
+  for (const tx of appTxs) {
+    const arr = byComp.get(tx.competencia) || [];
+    arr.push(tx);
+    byComp.set(tx.competencia, arr);
+  }
+  const duplicateAppItems: SheetDuplicateItem[] = [];
+  for (const monthList of byComp.values()) {
+    const dupMap = findMonthDuplicateMap(monthList);
+    const seenKeys = new Map<string, string>();
+    for (const tx of monthList) {
+      const key = `${(tx.cardName || tx.paymentMethod).toLowerCase()}|${normalizeDescriptionForKey(tx.description)}|${Math.round(tx.amount * 100)}|${tx.installmentNumber}/${tx.totalInstallments}`;
+      if (seenKeys.has(key)) {
+        duplicateAppItems.push({
+          tx,
+          duplicateOfId: seenKeys.get(key)!,
+          reason: dupMap.get(tx.id)?.summary || 'Lançamento repetido no mesmo mês',
+        });
+      } else {
+        seenKeys.set(key, tx.id);
+      }
+    }
+  }
+
+  const appTxTotal = Number(appTxs.reduce((acc, t) => acc + t.amount, 0).toFixed(2));
+  const sheetTxTotal = Number(sheetTxs.reduce((acc, t) => acc + t.amount, 0).toFixed(2));
+
+  return {
+    comparedAt: new Date().toISOString(),
+    spreadsheetName: spreadsheetName || localDb.sheetsMeta.spreadsheetName || SPREADSHEET_NAME,
+    appTxCount: appTxs.length,
+    sheetTxCount: sheetTxs.length,
+    appTxTotal,
+    sheetTxTotal,
+    onlyInAppCount: onlyInApp.length,
+    onlyInSheetCount: onlyInSheet.length,
+    conflictsCount: conflictingItems.length,
+    duplicateInAppCount: duplicateAppItems.length,
+    appClosingsCount: Object.keys(localDb.monthlyClosings).length,
+    sheetClosingsCount: Object.keys(remoteSnapshot.monthlyClosings).length,
+    onlyInAppSamples: onlyInApp
+      .slice(0, 5)
+      .map((t) => `${t.competencia} · ${t.description} (R$ ${t.amount.toFixed(2).replace('.', ',')})`),
+    onlyInSheetSamples: onlyInSheet
+      .slice(0, 5)
+      .map((t) => `${t.competencia} · ${t.description} (R$ ${t.amount.toFixed(2).replace('.', ',')})`),
+    onlyInAppItems: onlyInApp,
+    onlyInSheetItems: onlyInSheet,
+    conflictingItems,
+    duplicateAppItems,
+  };
+}

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+    <title>Gestão Minimercado InHouse</title>
+    <meta
+      name="description"
+      content="Aplicativo mobile-first para gestão de faturas Cartão Atacadão, Banco Inter e Cartão Evandro, combustível, pagamentos do mês e fechamento financeiro do Minimercado InHouse."
+    />
+    <meta property="og:title" content="Gestão Minimercado InHouse" />
+    <meta
+      property="og:description"
+      content="Controle simples de faturas, combustível, pagamentos mensais e fechamento do Minimercado InHouse."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('inhouse_theme_v1');
+          var prefersDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          if (saved === 'dark' || (!saved && prefersDark)) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="w-full max-w-full bg-[#F4F6F8] text-[#0F172A] antialiased dark:bg-[#0B0F17] dark:text-[#F8FAFC]">
+    <div id="root" class="w-full max-w-full"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,394 @@
+export const MAIN_CARD_OPTIONS = ['Cartão Atacadão', 'Banco Inter'] as const;
+export const CARD_OPTIONS = ['Cartão Atacadão', 'Banco Inter', 'Cartão Evandro'] as const;
+export type CardName = string;
+
+export const IMPORT_CARD_OPTIONS = ['Cartão Atacadão', 'Banco Inter', 'Cartão Evandro'] as const;
+export type ImportCardName = string;
+
+export const CARD_BRAND_OPTIONS = [
+  'Mastercard',
+  'Visa',
+  'Elo',
+  'Hipercard',
+  'Amex',
+  'Outra',
+] as const;
+export type CardBrand = (typeof CARD_BRAND_OPTIONS)[number];
+
+export type CardBillingMode = 'consolidado' | 'separado';
+
+export interface CreditCardConfig {
+  id: string;
+  name: string;
+  shortLabel?: string;
+  brand: CardBrand;
+  closingDay: number; // 1..31
+  dueDay: number; // 1..31
+  limit: number; // Limite (R$)
+  mode: CardBillingMode; // Consolidado nos cartões principais ou Subtotal separado (ex.: Cartão Evandro)
+  archived?: boolean;
+  color?: string;
+}
+
+export type BillPaymentMethod = 'Boleto' | 'Pix' | 'Débito' | 'Dinheiro';
+export type FuelPaymentMethod = 'Pix' | 'Dinheiro' | 'Débito' | 'Cartão';
+export type PaymentMethod = 'Crédito' | BillPaymentMethod;
+
+export type SheetExpenseType = 'Cartão' | 'Boleto' | 'Fixo' | 'Combustível' | 'Variável';
+export type EvandroCardSubType = 'combustivel' | 'esporadica';
+export type ZeuRecoveryStatus = 'recuperado' | 'pendente';
+
+export const EXPENSE_CATEGORIES = [
+  'Atacado/Estoque',
+  'Bebidas',
+  'Embalagens/Limpeza',
+  'Combustível',
+  'Energia/Água/Internet',
+  'Manutenção',
+  'Tarifas/Anuidade',
+  'Outros',
+] as const;
+export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+
+export type MainTab = 'resumo' | 'graficos' | 'lancar' | 'conferencia' | 'fechamento';
+export type DisplayMode = 'auto' | 'compact' | 'wide';
+
+export type ConferenceFilter = string;
+
+// Two clear permission roles: Master (Admin / Zeu) and Secundario (Operacional / Evandro & others)
+export type UserRole = 'master' | 'secundario';
+
+export interface AuthUserSession {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string | null;
+  authMethod: 'gis' | 'firebase';
+  signedInAt: string;
+}
+
+export interface AuthorizedUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  active?: boolean; // defaults to true; allows Master to deactivate/reactivate without losing audit trail
+  addedAt: string;
+}
+
+export interface CardCycleSettings {
+  closingDay: number; // 1..31
+  dueDay: number; // 1..31
+}
+
+export interface RevenueEntry {
+  id: string;
+  label: string;
+  amount: number;
+  date: string; // YYYY-MM-DD
+}
+
+export interface FinanceTransaction {
+  id: string;
+  groupId: string;
+  kind: 'cartao' | 'combustivel' | 'fixo';
+  sheetType?: SheetExpenseType;
+  category?: ExpenseCategory;
+  cardName?: CardName;
+  paymentMethod: PaymentMethod;
+  description: string;
+  note?: string;
+  purchaseDate: string; // YYYY-MM-DD
+  competencia: string; // YYYY-MM
+  amount: number; // Valor Previsto (2-decimal BRL)
+  paidAmount?: number; // Valor Pago
+  totalPurchaseAmount: number;
+  installmentNumber: number; // 1..24
+  totalInstallments: number; // 1..24
+  isRecurring: boolean;
+  recurringRuleId?: string;
+  checked: boolean; // Pago / Conferido
+  checkedAt?: string; // YYYY-MM-DD or ISO payment date
+  urgentRestock?: boolean; // Reposição urgente / Ruptura
+  projectedStatus?: 'Previsto' | 'Realizado'; // Parcelas futuras k+1..n projetadas
+  createdBy?: string; // Gmail of who inserted
+  source: 'manual' | 'import' | 'recurring' | 'sheets';
+  fingerprint?: string;
+}
+
+export interface TrashItem {
+  id: string;
+  deletedAt: string;
+  deletedBy: string;
+  original: FinanceTransaction;
+}
+
+export interface RecurringExpenseRule {
+  id: string;
+  description: string;
+  paymentMethod: BillPaymentMethod;
+  amount: number;
+  dayOfMonth: number; // 1..31
+  startCompetencia: string; // YYYY-MM
+  active: boolean;
+  skippedCompetencias?: string[];
+}
+
+export type MonthlyPaymentAutoSource =
+  | 'manual'
+  | 'cartao_atacadao'
+  | 'cartao_inter'
+  | 'cartao_evandro'
+  | 'custom_card'
+  | 'combustivel';
+
+export interface MonthlyPaymentTemplateItem {
+  id: string;
+  name: string;
+  defaultExpected: number;
+  autoSource: MonthlyPaymentAutoSource;
+  cardName?: string;
+  isZeuProLabore?: boolean;
+  category: 'cartao' | 'combustivel' | 'fixo';
+}
+
+export interface MonthlyPaymentOverride {
+  templateId: string;
+  name?: string;
+  expectedAmount?: number;
+  paidAmount?: number;
+  paid: boolean;
+  paidAt?: string;
+}
+
+export interface CustomerRecoveryEntry {
+  id: string;
+  competencia: string; // YYYY-MM
+  date: string; // YYYY-MM-DD
+  amount: number;
+  status?: ZeuRecoveryStatus; // defaults to 'recuperado'
+  customerName?: string;
+  note?: string;
+  recoveredAt?: string; // YYYY-MM-DD when settled
+}
+
+export type ClosingStatus = 'Aberto' | 'Conferido' | 'Fechado';
+
+export interface CycleOtherReceipt {
+  id: string;
+  label: string;
+  amount: number;
+  date: string; // YYYY-MM-DD
+}
+
+export interface ShoppbudTracker {
+  competencia: string; // YYYY-MM (closing cycle competencia)
+  accumulatedSales: number; // Vendas acumuladas no Shoppbud (R$)
+  updatedUntilDay: number; // Atualizado até o dia (1..31)
+  manualBudgetLimit?: number | null; // Teto manual de compras do mês (null/undefined = usar sugestão automática)
+  safetyMarginPct?: number; // Margem de segurança (%) padrão 10
+  updatedAt: string;
+}
+
+export interface MonthlyClosingRecord {
+  competencia: string; // Mês de vencimento/fechamento (ex.: 2026-12)
+  salesCompetencia?: string; // Mês de referência das vendas (ex.: 2026-11)
+  grossSales: number; // Vendas Brutas
+  netReceived: number; // Líquido Recebido no extrato (Transferência InHouse)
+  franchiseCostBRL: number; // Custo Franquia R$ (Bruto - Líquido)
+  franchiseCostPct: number; // Custo Franquia %
+  expectedRetentionPct?: number; // Referência de retenção esperada (%)
+  otherReceipts?: CycleOtherReceipt[]; // Outros recebimentos / transferências de cartões / acertos
+  otherReceiptsTotal?: number; // Soma de otherReceipts (mantido separado do repasse principal)
+  extraRecoveredByZeu: number;
+  totalRecoveredByZeu: number;
+  zeuCommission20: number;
+  restock50: number;
+  surplus30: number;
+  zeuMonitoringAmount: number; // Pró-labore Zeu Fixo
+  totalBillsFixed: number;
+  totalCards: number;
+  evandroCardFuel?: number;
+  evandroCardSporadic?: number;
+  fuelTotal: number;
+  netProfit: number; // Lucro Líquido
+  evandroProLabore30: number; // Pró-labore Evandro 30%
+  status: ClosingStatus;
+  notes?: string;
+  closedAt: string;
+}
+
+export interface SheetConflictItem {
+  id: string;
+  appTx: FinanceTransaction;
+  sheetTx: FinanceTransaction;
+  differences: string[];
+}
+
+export interface SheetDuplicateItem {
+  tx: FinanceTransaction;
+  duplicateOfId: string;
+  reason: string;
+}
+
+export interface SheetComparisonReport {
+  comparedAt: string;
+  spreadsheetName: string;
+  appTxCount: number;
+  sheetTxCount: number;
+  appTxTotal: number;
+  sheetTxTotal: number;
+  onlyInAppCount: number;
+  onlyInSheetCount: number;
+  conflictsCount: number;
+  duplicateInAppCount: number;
+  appClosingsCount: number;
+  sheetClosingsCount: number;
+  onlyInAppSamples: string[];
+  onlyInSheetSamples: string[];
+  onlyInAppItems: FinanceTransaction[];
+  onlyInSheetItems: FinanceTransaction[];
+  conflictingItems: SheetConflictItem[];
+  duplicateAppItems: SheetDuplicateItem[];
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  userEmail: string;
+  action: string;
+  detail: string;
+}
+
+export interface PendingSyncChange {
+  id: string;
+  timestamp: string;
+  kind: 'tx' | 'payment' | 'closing' | 'cards' | 'users' | 'shoppbud' | 'other';
+  summary: string;
+}
+
+export type SpreadsheetLinkStatus = 'linked' | 'not_found' | 'no_permission' | 'unverified';
+
+export interface SheetsSyncMetadata {
+  folderId?: string;
+  spreadsheetId?: string;
+  spreadsheetName?: string;
+  spreadsheetUrl?: string;
+  lastSyncedAt?: string;
+  linkStatus?: SpreadsheetLinkStatus;
+  lastCheckedAt?: string;
+  lastCheckMessage?: string;
+}
+
+export interface LocalFinanceDB {
+  version: number;
+  masterEmail: string;
+  authorizedUsers: AuthorizedUser[];
+  cards: CreditCardConfig[];
+  cardCycles: Record<string, CardCycleSettings>;
+  transactions: FinanceTransaction[];
+  trash: TrashItem[];
+  recurringRules: RecurringExpenseRule[];
+  monthlyRevenues: Record<string, RevenueEntry[]>;
+  monthlyPaymentTemplates: MonthlyPaymentTemplateItem[];
+  monthlyPaymentStates: Record<string, Record<string, MonthlyPaymentOverride>>;
+  zeuRecoveries: CustomerRecoveryEntry[];
+  monthlyClosings: Record<string, MonthlyClosingRecord>;
+  shoppbudByMonth: Record<string, ShoppbudTracker>;
+  auditLog: AuditLogEntry[];
+  pendingSyncQueue: PendingSyncChange[];
+  quickSuggestions: string[];
+  cardQuickSuggestions: string[];
+  hasSeenGuideByEmail: Record<string, boolean>;
+  sheetsMeta: SheetsSyncMetadata;
+}
+
+export type InvoiceItemCategory =
+  | 'compra'
+  | 'credito_pagamento'
+  | 'tarifa_anuidade'
+  | 'encargo';
+
+export type DuplicateReason =
+  | 'exact'
+  | 'fuzzy'
+  | 'batch'
+  | 'projected_conflict'
+  | 'period_conflict';
+
+export interface NextInvoiceReferenceItem {
+  cardMask?: string;
+  description: string;
+  normalizedDescription: string;
+  purchaseDate: string;
+  installmentNumber: number;
+  totalInstallments: number;
+  amount: number;
+  rawLine: string;
+}
+
+export interface ParsedInvoiceItem {
+  tempId: string;
+  selected: boolean;
+  cardName: ImportCardName;
+  cardMask?: string; // e.g. 5497****2042 (Banco Inter)
+  category: InvoiceItemCategory;
+  expenseCategory: ExpenseCategory;
+  description: string;
+  normalizedDescription: string;
+  purchaseDate: string; // YYYY-MM-DD
+  invoiceCompetencia: string; // YYYY-MM
+  installmentAmount: number;
+  currentInstallment: number;
+  totalInstallments: number;
+  isLastInstallment: boolean;
+  canonicalKey: string;
+  isDuplicate: boolean;
+  duplicateReason?: DuplicateReason;
+  duplicateMatchSummary?: string;
+  futureInstallmentsToCreate: number; // New remaining installments (k+1..n) NOT already in DB
+  existingFutureCount: number; // Future installments already present in DB
+  nextInvoiceConfirmed: boolean; // Cross-checked against "Próxima fatura" section
+  rawLine: string;
+}
+
+export interface InvoiceParseResult {
+  items: ParsedInvoiceItem[];
+  nextInvoiceReference: NextInvoiceReferenceItem[];
+  statementTotalBRL: number | null;
+  sectionUsed: string | null;
+  discardedLinesCount: number;
+}
+
+export const PALETTE = {
+  light: {
+    bg: '#F4F6F8',
+    card: '#FFFFFF',
+    border: '#E2E8F0',
+    text: '#0F172A',
+    muted: '#475569',
+    accent: '#0057B8',
+    positive: '#047857',
+    warning: '#B45309',
+    negative: '#B91C1C',
+    inter: '#EA580C',
+    atacadao: '#059669',
+    evandro: '#0284C7',
+    fixos: '#6D28D9',
+  },
+  dark: {
+    bg: '#0B0F17',
+    card: '#141B29',
+    border: '#243044',
+    text: '#F8FAFC',
+    muted: '#94A3B8',
+    accent: '#3B82F6',
+    positive: '#10B981',
+    warning: '#F59E0B',
+    negative: '#EF4444',
+    inter: '#FB923C',
+    atacadao: '#34D399',
+    evandro: '#38BDF8',
+    fixos: '#A78BFA',
+  },
+} as const;
