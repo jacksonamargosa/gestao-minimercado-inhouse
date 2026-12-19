@@ -247,11 +247,26 @@ export interface RecurringExpenseRule {
   paymentMethod: BillPaymentMethod;
   category?: ExpenseCategory;
   subcategory?: string;
+  note?: string;
   amount: number;
   dayOfMonth: number; // 1..31
   startCompetencia: string; // YYYY-MM
+  endCompetencia?: string; // YYYY-MM (inclusive, used when splitting future edits)
   active: boolean;
   skippedCompetencias?: string[];
+}
+
+export type BillEditScope = 'single' | 'future' | 'all';
+
+export interface BillOrPixEditPayload {
+  description: string;
+  boletoPixType: 'Boleto' | 'Pix';
+  amount: number;
+  dueDate: string; // YYYY-MM-DD
+  category: ExpenseCategory;
+  subcategory: string;
+  note?: string;
+  isRecurring: boolean;
 }
 
 export type MonthlyPaymentAutoSource =

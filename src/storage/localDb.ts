@@ -3,6 +3,8 @@ import {
   EXPENSE_CATEGORIES,
   type AuditLogEntry,
   type AuthorizedUser,
+  type BillEditScope,
+  type BillOrPixEditPayload,
   type BillPaymentMethod,
   type CardCycleSettings,
   type CardName,
@@ -1369,6 +1371,7 @@ export function createBillOrPixTransactions(params: {
       paymentMethod: params.paymentMethod,
       category: resolvedCategory,
       subcategory: resolvedSubcategory,
+      note: params.note?.trim() || undefined,
       amount: Number(params.amount.toFixed(2)),
       dayOfMonth: clampDay(dayOfMonth, 10),
       startCompetencia,
@@ -1584,6 +1587,7 @@ export function getEffectiveTransactionsForCompetencia(
   for (const rule of db.recurringRules) {
     if (!rule.active) continue;
     if (competencia < rule.startCompetencia) continue;
+    if (rule.endCompetencia && competencia > rule.endCompetencia) continue;
     if (rule.skippedCompetencias?.includes(competencia)) continue;
     if (existingRuleIds.has(rule.id)) continue;
 
@@ -1600,6 +1604,7 @@ export function getEffectiveTransactionsForCompetencia(
       boletoPixType: rule.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix',
       dueDate: txDate,
       description: rule.description,
+      note: rule.note,
       purchaseDate: txDate,
       competencia,
       amount: rule.amount,
@@ -1615,6 +1620,602 @@ export function getEffectiveTransactionsForCompetencia(
   }
 
   return [...direct, ...virtualRecurring];
+}
+
+export function isBillPartOfSeries(db: LocalFinanceDB, tx: FinanceTransaction): boolean {
+  if (tx.isRecurring || Boolean(tx.recurringRuleId)) return true;
+  if ((tx.totalInstallments || 1) > 1) return true;
+  if (tx.groupId) {
+    const siblings = db.transactions.filter((item) => item.groupId === tx.groupId);
+    if (siblings.length > 1) return true;
+  }
+  return false;
+}
+
+export function getLockedCyclesForBillEdit(
+  db: LocalFinanceDB,
+  tx: FinanceTransaction,
+  scope: BillEditScope,
+  targetDueDate?: string
+): string[] {
+  const affected = new Set<string>();
+  if (tx.competencia) affected.add(tx.competencia);
+
+  const normalizedDate = targetDueDate ? normalizeToISODate(targetDueDate) : '';
+  const targetComp = normalizedDate ? normalizedDate.slice(0, 7) : tx.competencia;
+  if (scope === 'single' && targetComp) {
+    affected.add(targetComp);
+  }
+
+  const rule = tx.recurringRuleId
+    ? db.recurringRules.find((r) => r.id === tx.recurringRuleId)
+    : undefined;
+
+  if (scope === 'future' || scope === 'all') {
+    for (const item of db.transactions) {
+      const sameSeries = tx.recurringRuleId
+        ? item.recurringRuleId === tx.recurringRuleId ||
+          (Boolean(tx.groupId) && item.groupId === tx.groupId)
+        : Boolean(tx.groupId) && item.groupId === tx.groupId;
+      if (!sameSeries) continue;
+      if (scope === 'future' && item.competencia < tx.competencia) continue;
+      affected.add(item.competencia);
+    }
+
+    if (rule) {
+      const candidateLockedComps = new Set<string>([
+        ...Object.keys(db.lockedCycles || {}),
+        ...Object.entries(db.monthlyClosings || {})
+          .filter(([, rec]) => Boolean(rec?.cycleLocked))
+          .map(([comp]) => comp),
+      ]);
+      for (const comp of candidateLockedComps) {
+        if (!isCycleLocked(db, comp)) continue;
+        if (comp < rule.startCompetencia) continue;
+        if (rule.endCompetencia && comp > rule.endCompetencia) continue;
+        if (rule.skippedCompetencias?.includes(comp)) continue;
+        if (scope === 'future' && comp < tx.competencia) continue;
+        affected.add(comp);
+      }
+    }
+  }
+
+  return Array.from(affected)
+    .filter((comp) => isCycleLocked(db, comp))
+    .sort((a, b) => a.localeCompare(b));
+}
+
+export interface BillOrPixEditResult {
+  nextDb: LocalFinanceDB;
+  updatedCount: number;
+  ruleChanged: boolean;
+  blockedCycles: string[];
+}
+
+export function applyBillOrPixEdit(
+  db: LocalFinanceDB,
+  originalTx: FinanceTransaction,
+  updates: BillOrPixEditPayload,
+  scope: BillEditScope,
+  actorEmail?: string
+): BillOrPixEditResult {
+  const normalizedDate =
+    normalizeToISODate(updates.dueDate) ||
+    normalizeToISODate(originalTx.dueDate || originalTx.purchaseDate) ||
+    getTodayISO();
+  const blockedCycles = getLockedCyclesForBillEdit(db, originalTx, scope, normalizedDate);
+  if (blockedCycles.length > 0) {
+    return {
+      nextDb: db,
+      updatedCount: 0,
+      ruleChanged: false,
+      blockedCycles,
+    };
+  }
+
+  const cleanDescription = updates.description.trim();
+  const safeAmount = Number(Math.max(0.01, updates.amount).toFixed(2));
+  const cleanNote = updates.note?.trim() || undefined;
+  const paymentMethod: BillPaymentMethod = updates.boletoPixType === 'Boleto' ? 'Boleto' : 'Pix';
+  const targetCompetencia = normalizedDate.slice(0, 7);
+  const targetDay = clampDay(Number.parseInt(normalizedDate.slice(8, 10), 10) || 10, 10);
+  const baseSheetType: SheetExpenseType =
+    paymentMethod === 'Boleto' ? 'Boleto' : updates.isRecurring ? 'Fixo' : 'Variável';
+
+  const buildUpdatedTx = (
+    base: FinanceTransaction,
+    opts: {
+      id?: string;
+      competencia: string;
+      dueDate: string;
+      isRecurring: boolean;
+      recurringRuleId?: string;
+      groupId?: string;
+      source?: FinanceTransaction['source'];
+    }
+  ): FinanceTransaction => {
+    const nextGroupId = opts.groupId ?? base.groupId;
+    const nextSheetType: SheetExpenseType =
+      paymentMethod === 'Boleto' ? 'Boleto' : opts.isRecurring ? 'Fixo' : 'Variável';
+    const nextTotalPurchase =
+      (base.totalInstallments || 1) > 1
+        ? Number((safeAmount * base.totalInstallments).toFixed(2))
+        : safeAmount;
+    return {
+      ...base,
+      id: opts.id ?? base.id,
+      groupId: nextGroupId,
+      sheetType: nextSheetType,
+      category: updates.category,
+      subcategory: updates.subcategory,
+      paymentMethod,
+      boletoPixType: updates.boletoPixType,
+      dueDate: opts.dueDate,
+      purchaseDate: opts.dueDate,
+      competencia: opts.competencia,
+      description: cleanDescription,
+      note: cleanNote,
+      amount: safeAmount,
+      paidAmount: base.checked ? safeAmount : 0,
+      totalPurchaseAmount: nextTotalPurchase,
+      isRecurring: opts.isRecurring,
+      recurringRuleId: opts.recurringRuleId,
+      source: opts.source ?? base.source,
+      createdBy: base.createdBy || actorEmail,
+      fingerprint: buildCanonicalKey({
+        cardName: paymentMethod,
+        competencia: opts.competencia,
+        description: cleanDescription,
+        installmentNumber: base.installmentNumber || 1,
+        totalInstallments: base.totalInstallments || 1,
+        amount: safeAmount,
+      }),
+    };
+  };
+
+  let nextTransactions = [...db.transactions];
+  let nextRules = [...db.recurringRules];
+  let updatedCount = 0;
+  let ruleChanged = false;
+  const isVirtual = originalTx.id.startsWith('VIRTUAL-');
+
+  if (scope === 'single') {
+    const movedMonth = targetCompetencia !== originalTx.competencia;
+    const hadRuleId = originalTx.recurringRuleId;
+
+    if (hadRuleId) {
+      const detachFromRule = !updates.isRecurring || movedMonth;
+      if (detachFromRule) {
+        nextRules = nextRules.map((rule) =>
+          rule.id === hadRuleId
+            ? {
+                ...rule,
+                skippedCompetencias: Array.from(
+                  new Set([...(rule.skippedCompetencias || []), originalTx.competencia])
+                ),
+              }
+            : rule
+        );
+        ruleChanged = true;
+      }
+
+      const updatedSingle = buildUpdatedTx(originalTx, {
+        id: isVirtual ? generateId('FIX') : originalTx.id,
+        competencia: targetCompetencia,
+        dueDate: normalizedDate,
+        isRecurring: detachFromRule ? false : updates.isRecurring,
+        recurringRuleId: detachFromRule ? undefined : hadRuleId,
+        source: detachFromRule ? 'manual' : 'recurring',
+      });
+
+      if (isVirtual) {
+        nextTransactions.push(updatedSingle);
+      } else {
+        nextTransactions = nextTransactions.map((item) =>
+          item.id === originalTx.id ? updatedSingle : item
+        );
+      }
+      updatedCount = 1;
+    } else if (updates.isRecurring) {
+      const newRuleId = generateId('REC');
+      const newRule: RecurringExpenseRule = {
+        id: newRuleId,
+        description: cleanDescription,
+        paymentMethod,
+        category: updates.category,
+        subcategory: updates.subcategory,
+        note: cleanNote,
+        amount: safeAmount,
+        dayOfMonth: targetDay,
+        startCompetencia: targetCompetencia,
+        active: true,
+        skippedCompetencias: [],
+      };
+      nextRules.push(newRule);
+      ruleChanged = true;
+
+      const updatedSingle = buildUpdatedTx(originalTx, {
+        id: isVirtual ? generateId('FIX') : originalTx.id,
+        competencia: targetCompetencia,
+        dueDate: normalizedDate,
+        isRecurring: true,
+        recurringRuleId: newRuleId,
+        groupId: newRuleId,
+        source: 'recurring',
+      });
+      if (isVirtual) {
+        nextTransactions.push(updatedSingle);
+      } else {
+        nextTransactions = nextTransactions.map((item) =>
+          item.id === originalTx.id ? updatedSingle : item
+        );
+      }
+      updatedCount = 1;
+    } else {
+      const updatedSingle = buildUpdatedTx(originalTx, {
+        competencia: targetCompetencia,
+        dueDate: normalizedDate,
+        isRecurring: false,
+        recurringRuleId: undefined,
+      });
+      nextTransactions = nextTransactions.map((item) =>
+        item.id === originalTx.id ? updatedSingle : item
+      );
+      updatedCount = 1;
+    }
+  } else if (scope === 'future') {
+    const anchorComp = originalTx.competencia;
+    const prevComp = addMonthsToCompetencia(anchorComp, -1);
+
+    if (originalTx.recurringRuleId) {
+      const existingRule = nextRules.find((r) => r.id === originalTx.recurringRuleId);
+
+      if (updates.isRecurring) {
+        let targetRuleId = originalTx.recurringRuleId;
+
+        if (existingRule && existingRule.startCompetencia < anchorComp) {
+          const newRuleId = generateId('REC');
+          const inheritedSkips = (existingRule.skippedCompetencias || []).filter(
+            (c) => c >= anchorComp
+          );
+          const historicalSkips = (existingRule.skippedCompetencias || []).filter(
+            (c) => c < anchorComp
+          );
+          const newRule: RecurringExpenseRule = {
+            id: newRuleId,
+            description: cleanDescription,
+            paymentMethod,
+            category: updates.category,
+            subcategory: updates.subcategory,
+            note: cleanNote,
+            amount: safeAmount,
+            dayOfMonth: targetDay,
+            startCompetencia: anchorComp,
+            endCompetencia: existingRule.endCompetencia,
+            active: true,
+            skippedCompetencias: inheritedSkips,
+          };
+          nextRules = nextRules.map((r) =>
+            r.id === existingRule.id
+              ? {
+                  ...r,
+                  endCompetencia: prevComp,
+                  skippedCompetencias: historicalSkips,
+                }
+              : r
+          );
+          nextRules.push(newRule);
+          targetRuleId = newRuleId;
+          ruleChanged = true;
+        } else if (existingRule) {
+          nextRules = nextRules.map((r) =>
+            r.id === existingRule.id
+              ? {
+                  ...r,
+                  description: cleanDescription,
+                  paymentMethod,
+                  category: updates.category,
+                  subcategory: updates.subcategory,
+                  note: cleanNote,
+                  amount: safeAmount,
+                  dayOfMonth: targetDay,
+                  active: true,
+                }
+              : r
+          );
+          ruleChanged = true;
+        } else {
+          const newRule: RecurringExpenseRule = {
+            id: targetRuleId,
+            description: cleanDescription,
+            paymentMethod,
+            category: updates.category,
+            subcategory: updates.subcategory,
+            note: cleanNote,
+            amount: safeAmount,
+            dayOfMonth: targetDay,
+            startCompetencia: anchorComp,
+            active: true,
+            skippedCompetencias: [],
+          };
+          nextRules.push(newRule);
+          ruleChanged = true;
+        }
+
+        nextTransactions = nextTransactions.map((item) => {
+          if (item.recurringRuleId === originalTx.recurringRuleId && item.competencia >= anchorComp) {
+            updatedCount += 1;
+            const d = clampDateInCompetencia(item.competencia, targetDay);
+            return buildUpdatedTx(item, {
+              competencia: item.competencia,
+              dueDate: d,
+              isRecurring: true,
+              recurringRuleId: targetRuleId,
+              groupId: targetRuleId,
+              source: 'recurring',
+            });
+          }
+          return item;
+        });
+
+        if (isVirtual) {
+          const d = clampDateInCompetencia(anchorComp, targetDay);
+          nextTransactions.push(
+            buildUpdatedTx(originalTx, {
+              id: generateId('FIX'),
+              competencia: anchorComp,
+              dueDate: d,
+              isRecurring: true,
+              recurringRuleId: targetRuleId,
+              groupId: targetRuleId,
+              source: 'recurring',
+            })
+          );
+          updatedCount += 1;
+        }
+      } else {
+        // User unchecked "Recorrente mensal" from this month onward
+        if (existingRule) {
+          nextRules = nextRules.map((r) =>
+            r.id === existingRule.id
+              ? existingRule.startCompetencia < anchorComp
+                ? { ...r, endCompetencia: prevComp }
+                : { ...r, active: false }
+              : r
+          );
+          ruleChanged = true;
+        }
+
+        nextTransactions = nextTransactions.map((item) => {
+          if (item.recurringRuleId === originalTx.recurringRuleId && item.competencia >= anchorComp) {
+            updatedCount += 1;
+            const d = clampDateInCompetencia(item.competencia, targetDay);
+            return buildUpdatedTx(item, {
+              competencia: item.competencia,
+              dueDate: d,
+              isRecurring: false,
+              recurringRuleId: undefined,
+              source: 'manual',
+            });
+          }
+          return item;
+        });
+
+        if (isVirtual) {
+          const d = clampDateInCompetencia(anchorComp, targetDay);
+          nextTransactions.push(
+            buildUpdatedTx(originalTx, {
+              id: generateId('FIX'),
+              competencia: anchorComp,
+              dueDate: d,
+              isRecurring: false,
+              recurringRuleId: undefined,
+              source: 'manual',
+            })
+          );
+          updatedCount += 1;
+        }
+      }
+    } else {
+      // Non-recurring series matched by groupId (this month and future)
+      let createdRuleId: string | undefined;
+      if (updates.isRecurring) {
+        createdRuleId = generateId('REC');
+        nextRules.push({
+          id: createdRuleId,
+          description: cleanDescription,
+          paymentMethod,
+          category: updates.category,
+          subcategory: updates.subcategory,
+          note: cleanNote,
+          amount: safeAmount,
+          dayOfMonth: targetDay,
+          startCompetencia: anchorComp,
+          active: true,
+          skippedCompetencias: [],
+        });
+        ruleChanged = true;
+      }
+
+      nextTransactions = nextTransactions.map((item) => {
+        if (item.groupId === originalTx.groupId && item.competencia >= anchorComp) {
+          updatedCount += 1;
+          const d = clampDateInCompetencia(item.competencia, targetDay);
+          return buildUpdatedTx(item, {
+            competencia: item.competencia,
+            dueDate: d,
+            isRecurring: Boolean(createdRuleId),
+            recurringRuleId: createdRuleId,
+            groupId: createdRuleId ?? item.groupId,
+            source: createdRuleId ? 'recurring' : item.source,
+          });
+        }
+        return item;
+      });
+    }
+  } else {
+    // scope === 'all' (Todos os meses: histórico e futuros)
+    if (originalTx.recurringRuleId) {
+      const existingRule = nextRules.find((r) => r.id === originalTx.recurringRuleId);
+      if (updates.isRecurring) {
+        if (existingRule) {
+          nextRules = nextRules.map((r) =>
+            r.id === existingRule.id
+              ? {
+                  ...r,
+                  description: cleanDescription,
+                  paymentMethod,
+                  category: updates.category,
+                  subcategory: updates.subcategory,
+                  note: cleanNote,
+                  amount: safeAmount,
+                  dayOfMonth: targetDay,
+                  active: true,
+                }
+              : r
+          );
+          ruleChanged = true;
+        } else {
+          nextRules.push({
+            id: originalTx.recurringRuleId,
+            description: cleanDescription,
+            paymentMethod,
+            category: updates.category,
+            subcategory: updates.subcategory,
+            note: cleanNote,
+            amount: safeAmount,
+            dayOfMonth: targetDay,
+            startCompetencia: originalTx.competencia,
+            active: true,
+            skippedCompetencias: [],
+          });
+          ruleChanged = true;
+        }
+
+        nextTransactions = nextTransactions.map((item) => {
+          if (item.recurringRuleId === originalTx.recurringRuleId) {
+            updatedCount += 1;
+            const d = clampDateInCompetencia(item.competencia, targetDay);
+            return buildUpdatedTx(item, {
+              competencia: item.competencia,
+              dueDate: d,
+              isRecurring: true,
+              recurringRuleId: originalTx.recurringRuleId,
+              source: 'recurring',
+            });
+          }
+          return item;
+        });
+
+        if (isVirtual) {
+          const d = clampDateInCompetencia(originalTx.competencia, targetDay);
+          nextTransactions.push(
+            buildUpdatedTx(originalTx, {
+              id: generateId('FIX'),
+              competencia: originalTx.competencia,
+              dueDate: d,
+              isRecurring: true,
+              recurringRuleId: originalTx.recurringRuleId,
+              source: 'recurring',
+            })
+          );
+          updatedCount += 1;
+        }
+      } else {
+        if (existingRule) {
+          nextRules = nextRules.map((r) =>
+            r.id === existingRule.id ? { ...r, active: false } : r
+          );
+          ruleChanged = true;
+        }
+
+        nextTransactions = nextTransactions.map((item) => {
+          if (item.recurringRuleId === originalTx.recurringRuleId) {
+            updatedCount += 1;
+            const d = clampDateInCompetencia(item.competencia, targetDay);
+            return buildUpdatedTx(item, {
+              competencia: item.competencia,
+              dueDate: d,
+              isRecurring: false,
+              recurringRuleId: undefined,
+              source: 'manual',
+            });
+          }
+          return item;
+        });
+
+        if (isVirtual) {
+          const d = clampDateInCompetencia(originalTx.competencia, targetDay);
+          nextTransactions.push(
+            buildUpdatedTx(originalTx, {
+              id: generateId('FIX'),
+              competencia: originalTx.competencia,
+              dueDate: d,
+              isRecurring: false,
+              recurringRuleId: undefined,
+              source: 'manual',
+            })
+          );
+          updatedCount += 1;
+        }
+      }
+    } else {
+      // Non-recurring series matched by groupId (all months)
+      const seriesItems = nextTransactions.filter((item) => item.groupId === originalTx.groupId);
+      const minComp =
+        seriesItems.map((i) => i.competencia).sort((a, b) => a.localeCompare(b))[0] ||
+        originalTx.competencia;
+
+      let createdRuleId: string | undefined;
+      if (updates.isRecurring) {
+        createdRuleId = generateId('REC');
+        nextRules.push({
+          id: createdRuleId,
+          description: cleanDescription,
+          paymentMethod,
+          category: updates.category,
+          subcategory: updates.subcategory,
+          note: cleanNote,
+          amount: safeAmount,
+          dayOfMonth: targetDay,
+          startCompetencia: minComp,
+          active: true,
+          skippedCompetencias: [],
+        });
+        ruleChanged = true;
+      }
+
+      nextTransactions = nextTransactions.map((item) => {
+        if (item.groupId === originalTx.groupId) {
+          updatedCount += 1;
+          const d = clampDateInCompetencia(item.competencia, targetDay);
+          return buildUpdatedTx(item, {
+            competencia: item.competencia,
+            dueDate: d,
+            isRecurring: Boolean(createdRuleId),
+            recurringRuleId: createdRuleId,
+            groupId: createdRuleId ?? item.groupId,
+            source: createdRuleId ? 'recurring' : item.source,
+          });
+        }
+        return item;
+      });
+    }
+  }
+
+  // Keep reference to baseSheetType unused lint-free (handled inside buildUpdatedTx)
+  void baseSheetType;
+
+  return {
+    nextDb: {
+      ...db,
+      transactions: nextTransactions,
+      recurringRules: nextRules,
+    },
+    updatedCount: Math.max(1, updatedCount),
+    ruleChanged,
+    blockedCycles: [],
+  };
 }
 
 export interface ResolvedMonthlyPaymentRow {

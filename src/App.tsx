@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import type {
   AuthUserSession,
+  BillEditScope,
+  BillOrPixEditPayload,
   CashflowCheckpoint,
   CategoryConfig,
   CreditCardConfig,
@@ -43,7 +45,7 @@ import type {
   UserRole,
 } from './types/finance';
 import { useTheme } from './hooks/useTheme';
-import { generateId, getCurrentCompetencia } from './utils/format';
+import { formatCompetenciaLong, generateId, getCurrentCompetencia } from './utils/format';
 import {
   clearCachedAccessToken,
   getCachedAccessToken,
@@ -68,6 +70,7 @@ import {
 } from './services/googleSheetsSync';
 import {
   appendAuditLog,
+  applyBillOrPixEdit,
   buildCardCyclesFromCards,
   createInitialDB,
   DB_STORAGE_KEY,
@@ -1762,6 +1765,55 @@ export default function App() {
     });
   };
 
+  const handleEditBillOrPix = (
+    tx: FinanceTransaction,
+    updates: BillOrPixEditPayload,
+    scope: BillEditScope
+  ) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const result = applyBillOrPixEdit(dbRef.current, tx, updates, scope, actor);
+    if (result.blockedCycles.length > 0) {
+      const lockedNames = result.blockedCycles.map((c) => formatCompetenciaLong(c)).join(', ');
+      notify(
+        `Ciclo(s) fechado(s): ${lockedNames}. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de alterar.`,
+        'warning'
+      );
+      return;
+    }
+
+    const scopeLabel =
+      scope === 'future'
+        ? 'Deste mês em diante'
+        : scope === 'all'
+          ? 'Todos os meses'
+          : 'Apenas este mês';
+
+    let nextDb = appendAuditLog(
+      result.nextDb,
+      actor,
+      `Editou Boleto/Pix (${scopeLabel})`,
+      `${updates.description} — R$ ${updates.amount.toFixed(2)}`
+    );
+    nextDb = enqueuePendingSync(nextDb, 'tx', `${updates.description} (${scopeLabel})`);
+    if (result.ruleChanged) {
+      nextDb = enqueuePendingSync(nextDb, 'other', `Recorrência: ${updates.description}`);
+    }
+
+    setDb(nextDb);
+    if (isOnline && result.ruleChanged) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+
+    notify(
+      scope === 'single'
+        ? `"${updates.description}" atualizado para este mês e enfileirado para sincronização.`
+        : scope === 'future'
+          ? `"${updates.description}" atualizado deste mês em diante (${result.updatedCount} registro(s)) e enfileirado para sincronização.`
+          : `"${updates.description}" atualizado em todos os meses (${result.updatedCount} registro(s)) e enfileirado para sincronização.`
+    );
+  };
+
   const handleDeleteTransaction = (tx: FinanceTransaction, scope: 'single' | 'future') => {
     if (isCycleLocked(dbRef.current, tx.competencia)) {
       notify(
@@ -2490,6 +2542,7 @@ export default function App() {
             hideValues={hideValues}
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
+            onEditTransaction={handleEditBillOrPix}
             onDeleteTransaction={handleDeleteTransaction}
             onNotify={notify}
           />

@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Clock,
   Lock,
+  Pencil,
   Plus,
   Receipt,
   Repeat,
@@ -16,6 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  type BillEditScope,
+  type BillOrPixEditPayload,
+  type ExpenseCategory,
   type FinanceTransaction,
   type LocalFinanceDB,
   type RecurringExpenseRule,
@@ -25,9 +29,11 @@ import {
   computeCycleBillsBreakdown,
   createBillOrPixTransactions,
   getCategories,
+  getLockedCyclesForBillEdit,
   getTransactionCategory,
   getTransactionSubcategory,
   inferCategoryAndSubcategory,
+  isBillPartOfSeries,
   isCycleLocked,
 } from '../storage/localDb';
 import {
@@ -51,6 +57,11 @@ interface BoletosPixTabProps {
     successMessage?: string
   ) => void;
   onToggleChecked: (tx: FinanceTransaction) => void;
+  onEditTransaction: (
+    tx: FinanceTransaction,
+    updates: BillOrPixEditPayload,
+    scope: BillEditScope
+  ) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -65,6 +76,7 @@ export function BoletosPixTab({
   hideValues,
   onRequestAddTransactions,
   onToggleChecked,
+  onEditTransaction,
   onDeleteTransaction,
   onNotify,
 }: BoletosPixTabProps) {
@@ -88,6 +100,18 @@ export function BoletosPixTab({
   const [subFilter, setSubFilter] = useState<StatusSubFilter>('todos');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
+
+  // Edit modal state
+  const [editingTx, setEditingTx] = useState<FinanceTransaction | null>(null);
+  const [editDescription, setEditDescription] = useState('');
+  const [editType, setEditType] = useState<'Boleto' | 'Pix'>('Boleto');
+  const [editAmountInput, setEditAmountInput] = useState('');
+  const [editDueDate, setEditDueDate] = useState('');
+  const [editCategory, setEditCategory] = useState<ExpenseCategory>('Outros');
+  const [editSubcategory, setEditSubcategory] = useState('Outros');
+  const [editNote, setEditNote] = useState('');
+  const [editIsRecurring, setEditIsRecurring] = useState(false);
+  const [editScope, setEditScope] = useState<BillEditScope | null>(null);
 
   const inferredTaxonomy = useMemo(
     () => inferCategoryAndSubcategory(description, 'fixo', undefined, categories),
@@ -226,6 +250,113 @@ export function BoletosPixTab({
     setIsRecurring(false);
     setCategoryOverride('');
     setSubcategoryOverride('');
+  };
+
+  const editingIsSeries = useMemo(
+    () => (editingTx ? isBillPartOfSeries(db, editingTx) : false),
+    [db, editingTx]
+  );
+
+  const editActiveCatObj = useMemo(
+    () => categories.find((c) => c.name === editCategory) || categories[0],
+    [categories, editCategory]
+  );
+
+  const effectiveEditScope: BillEditScope | null = editingIsSeries ? editScope : 'single';
+
+  const lockedCyclesForEdit = useMemo(() => {
+    if (!editingTx) return [];
+    if (!effectiveEditScope) {
+      return isCycleLocked(db, editingTx.competencia) ? [editingTx.competencia] : [];
+    }
+    return getLockedCyclesForBillEdit(db, editingTx, effectiveEditScope, editDueDate);
+  }, [db, editingTx, effectiveEditScope, editDueDate]);
+
+  const openEditModal = (tx: FinanceTransaction) => {
+    if (cycleLocked || isCycleLocked(db, tx.competencia)) {
+      onNotify(
+        `O ciclo ${formatCompetenciaLong(tx.competencia)} está fechado. Use "Reabrir para ajuste" na aba Fechamento (com motivo) antes de editar.`,
+        'warning'
+      );
+      return;
+    }
+    const resolvedType: 'Boleto' | 'Pix' =
+      tx.boletoPixType === 'Boleto' || tx.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix';
+    const resolvedCat = getTransactionCategory(tx);
+    const catObj = categories.find((c) => c.name === resolvedCat) || categories[0];
+    const resolvedSub = getTransactionSubcategory(tx);
+    const safeSub =
+      catObj?.subcategories.includes(resolvedSub)
+        ? resolvedSub
+        : catObj?.subcategories[0] || resolvedSub || 'Outros';
+
+    setEditingTx(tx);
+    setEditDescription(tx.description);
+    setEditType(resolvedType);
+    setEditAmountInput(tx.amount.toFixed(2).replace('.', ','));
+    setEditDueDate(tx.dueDate || tx.purchaseDate || `${tx.competencia}-10`);
+    setEditCategory((catObj?.name || resolvedCat) as ExpenseCategory);
+    setEditSubcategory(safeSub);
+    setEditNote(tx.note || '');
+    setEditIsRecurring(Boolean(tx.isRecurring));
+    setEditScope(isBillPartOfSeries(db, tx) ? null : 'single');
+  };
+
+  const closeEditModal = () => {
+    setEditingTx(null);
+    setEditScope(null);
+  };
+
+  const handleSubmitEdit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingTx) return;
+    if (editingIsSeries && !editScope) {
+      onNotify('Escolha o escopo da alteração antes de salvar.', 'warning');
+      return;
+    }
+    const chosenScope: BillEditScope = editingIsSeries ? (editScope as BillEditScope) : 'single';
+    const val = parseBRL(editAmountInput);
+    const desc = editDescription.trim();
+    if (!desc || val <= 0) {
+      onNotify('Informe descrição e valor válido.', 'warning');
+      return;
+    }
+    if (editType === 'Boleto' && !editDueDate.trim()) {
+      onNotify('A data de vencimento é obrigatória para Boletos.', 'warning');
+      return;
+    }
+
+    const effectiveDate = editDueDate.trim() || editingTx.dueDate || editingTx.purchaseDate;
+    const locked = getLockedCyclesForBillEdit(db, editingTx, chosenScope, effectiveDate);
+    if (locked.length > 0) {
+      const formatted = locked.map((c) => formatCompetenciaLong(c)).join(', ');
+      onNotify(
+        `Ciclo(s) fechado(s) impedem esta alteração: ${formatted}. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
+
+    const finalSubcategory =
+      editActiveCatObj?.subcategories.includes(editSubcategory)
+        ? editSubcategory
+        : editActiveCatObj?.subcategories[0] || 'Outros';
+
+    onEditTransaction(
+      editingTx,
+      {
+        description: desc,
+        boletoPixType: editType,
+        amount: val,
+        dueDate: effectiveDate,
+        category: (editActiveCatObj?.name || editCategory) as ExpenseCategory,
+        subcategory: finalSubcategory,
+        note: editNote.trim() || undefined,
+        isRecurring: editIsRecurring,
+      },
+      chosenScope
+    );
+    closeEditModal();
   };
 
   return (
@@ -673,10 +804,11 @@ export function BoletosPixTab({
                       </p>
                       <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                         {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
+                        {tx.note ? ` · ${tx.note}` : ''}
                       </p>
                     </div>
 
-                    <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                    <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
                       <span className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
                         {formatMoney(tx.amount, hideValues)}
                       </span>
@@ -692,6 +824,21 @@ export function BoletosPixTab({
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>{tx.checked ? 'Pago' : 'Marcar como Pago'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cycleLocked}
+                        onClick={() => openEditModal(tx)}
+                        title={
+                          cycleLocked
+                            ? 'Ciclo fechado — use "Reabrir para ajuste" no Fechamento para editar'
+                            : `Editar ${tx.description}`
+                        }
+                        aria-label={`Editar ${tx.description}`}
+                        className="min-h-[38px] px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border border-[#E2E8F0] dark:border-[#243044] text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Editar</span>
                       </button>
                       {!cycleLocked && (
                         <button
@@ -771,6 +918,294 @@ export function BoletosPixTab({
                 Cancelar
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Modal (Boletos e Pix) */}
+      {editingTx && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Editar Boleto ou Pix"
+          onClick={closeEditModal}
+        >
+          <div
+            className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                  <Pencil className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
+                  <span>Editar Boleto / Pix</span>
+                </h3>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  Ciclo atual: {formatCompetenciaLong(editingTx.competencia)}
+                  {editingIsSeries ? ' · Item recorrente / em série' : ' · Lançamento avulso'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeEditModal}
+                aria-label="Fechar modal de edição"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitEdit} className="space-y-3">
+              {/* Tipo: Boleto / Pix */}
+              <div className="grid grid-cols-2 gap-2">
+                {(['Boleto', 'Pix'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setEditType(t)}
+                    className={`min-h-[42px] rounded-xl text-xs font-bold border transition-colors ${
+                      editType === t
+                        ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] border-transparent'
+                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+
+              {/* Descrição */}
+              <div>
+                <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                  Descrição
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  placeholder="Ex.: Energia, Aluguel, Contador, Fornecedor..."
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </div>
+
+              {/* Valor + Vencimento */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    Valor (R$)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    required
+                    value={editAmountInput}
+                    onChange={(e) => setEditAmountInput(e.target.value)}
+                    placeholder="0,00"
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    Vencimento {editType === 'Boleto' ? '*' : '(opcional)'}
+                  </label>
+                  <input
+                    type="date"
+                    required={editType === 'Boleto'}
+                    value={editDueDate}
+                    onChange={(e) => setEditDueDate(e.target.value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </div>
+              </div>
+
+              {/* Categoria + Subcategoria */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    Categoria
+                  </label>
+                  <select
+                    value={editActiveCatObj?.name || editCategory}
+                    onChange={(e) => {
+                      const nextCatName = e.target.value as ExpenseCategory;
+                      setEditCategory(nextCatName);
+                      const nextCatObj = categories.find((c) => c.name === nextCatName);
+                      if (nextCatObj && nextCatObj.subcategories.length > 0) {
+                        setEditSubcategory(nextCatObj.subcategories[0]);
+                      }
+                    }}
+                    className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.name}>
+                        {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                    Subcategoria
+                  </label>
+                  <select
+                    value={
+                      editActiveCatObj?.subcategories.includes(editSubcategory)
+                        ? editSubcategory
+                        : editActiveCatObj?.subcategories[0] || 'Outros'
+                    }
+                    onChange={(e) => setEditSubcategory(e.target.value)}
+                    className="w-full min-h-[44px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {(editActiveCatObj?.subcategories || ['Outros']).map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Observação */}
+              <div>
+                <label className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
+                  Observação (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  placeholder="Código de barras, chave Pix ou referência"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </div>
+
+              {/* Recorrente mensal */}
+              <label className="flex items-center gap-2.5 p-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editIsRecurring}
+                  onChange={(e) => setEditIsRecurring(e.target.checked)}
+                  className="w-4 h-4 accent-[#047857]"
+                />
+                <span className="text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                  <Repeat className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981]" />
+                  Recorrente mensal
+                </span>
+              </label>
+
+              {/* Mandatory Scope Selector for recurring or series items */}
+              {editingIsSeries && (
+                <div className="p-3.5 rounded-xl border border-[#0284C7]/35 bg-[#0284C7]/5 space-y-2.5">
+                  <div>
+                    <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Escopo da alteração (obrigatório)
+                    </p>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                      Este item é recorrente ou faz parte de uma série. Escolha onde aplicar a
+                      alteração antes de salvar:
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    {(
+                      [
+                        {
+                          value: 'single' as const,
+                          label: 'Apenas este mês',
+                          desc: `Altera somente ${formatCompetenciaLong(editingTx.competencia)} sem mexer nos demais meses.`,
+                        },
+                        {
+                          value: 'future' as const,
+                          label: 'Deste mês em diante (replicar nos próximos meses)',
+                          desc: `Mantém o histórico anterior intacto e replica a partir de ${formatCompetenciaLong(editingTx.competencia)}.`,
+                        },
+                        {
+                          value: 'all' as const,
+                          label: 'Todos os meses (histórico e futuros)',
+                          desc: 'Atualiza todas as ocorrências desta recorrência/série (passadas e futuras).',
+                        },
+                      ]
+                    ).map((option) => {
+                      const active = editScope === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          onClick={() => setEditScope(option.value)}
+                          className={`w-full text-left p-2.5 rounded-xl border transition-colors flex items-start gap-2.5 ${
+                            active
+                              ? 'border-[#047857] dark:border-[#10B981] bg-[#047857]/10 dark:bg-[#10B981]/15'
+                              : 'border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] hover:border-[#047857]/40'
+                          }`}
+                        >
+                          <span
+                            className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                              active
+                                ? 'border-[#047857] dark:border-[#10B981]'
+                                : 'border-[#94A3B8]'
+                            }`}
+                          >
+                            {active && (
+                              <span className="w-2 h-2 rounded-full bg-[#047857] dark:bg-[#10B981]" />
+                            )}
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                              {option.label}
+                            </span>
+                            <span className="block text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                              {option.desc}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(editScope === 'future' || editScope === 'all') && (
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                      Nos demais meses afetados, o dia do vencimento informado será replicado
+                      mantendo a competência de cada mês.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Closed-Cycle Lock Warning */}
+              {lockedCyclesForEdit.length > 0 && (
+                <div className="p-3 rounded-xl border border-[#B91C1C]/35 bg-[#B91C1C]/8 flex items-start gap-2 text-xs text-[#B91C1C] dark:text-[#F87171]">
+                  <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-bold">Alteração bloqueada por ciclo fechado</p>
+                    <p>
+                      Ciclo(s) fechado(s):{' '}
+                      <strong>
+                        {lockedCyclesForEdit.map((c) => formatCompetenciaLong(c)).join(', ')}
+                      </strong>
+                      . Reabra o ciclo com motivo em <strong>Fechamento → Reabrir para ajuste</strong>{' '}
+                      antes de salvar.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+                <button
+                  type="button"
+                  onClick={closeEditModal}
+                  className="min-h-[42px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={(editingIsSeries && !editScope) || lockedCyclesForEdit.length > 0}
+                  className="min-h-[42px] px-5 rounded-xl bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  Salvar alterações
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

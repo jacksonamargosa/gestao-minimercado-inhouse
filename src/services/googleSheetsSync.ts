@@ -19,6 +19,7 @@ import {
   type MonthlyClosingRecord,
   type MonthlyPaymentTemplateItem,
   type PaymentMethod,
+  type RecurringExpenseRule,
   type SheetComparisonReport,
   type SheetConflictItem,
   type SheetDuplicateItem,
@@ -1208,6 +1209,7 @@ export async function pullFromGoogleSheets(
   const remoteLockedCycles: Record<string, { lockedAt: string; lockedBy: string }> = overwriteLocal
     ? {}
     : { ...(localDb.lockedCycles || {}) };
+  const remoteRecurringRules: RecurringExpenseRule[] = [];
 
   for (const row of configRows) {
     const section = (row[0] || '').trim().toUpperCase();
@@ -1425,6 +1427,18 @@ export async function pullFromGoogleSheets(
         lockedAt: (row[2] || new Date().toISOString()).trim(),
         lockedBy: (row[3] || '').trim() || localDb.masterEmail,
       };
+    } else if (section === 'RECORRENCIA') {
+      const ruleId = (row[1] || '').trim();
+      const jsonPayload = (row[4] || '').trim();
+      if (!ruleId || !jsonPayload) continue;
+      try {
+        const parsedRule = JSON.parse(jsonPayload) as RecurringExpenseRule;
+        if (parsedRule && parsedRule.id && parsedRule.description) {
+          remoteRecurringRules.push(parsedRule);
+        }
+      } catch {
+        // Ignore malformed recurring rule JSON
+      }
     }
   }
 
@@ -1513,6 +1527,12 @@ export async function pullFromGoogleSheets(
   }
   for (const trf of remoteInterTransfers) trfById.set(trf.id, trf);
 
+  const recurringById = new Map<string, RecurringExpenseRule>();
+  if (!overwriteLocal) {
+    for (const rule of localDb.recurringRules || []) recurringById.set(rule.id, rule);
+  }
+  for (const rule of remoteRecurringRules) recurringById.set(rule.id, rule);
+
   const mergedDb: LocalFinanceDB = {
     ...localDb,
     authorizedUsers: mergedUsers,
@@ -1525,6 +1545,10 @@ export async function pullFromGoogleSheets(
     interTransfers: Array.from(trfById.values()).sort((a, b) => b.date.localeCompare(a.date)),
     reportSnapshots: remoteReportSnapshots,
     lockedCycles: remoteLockedCycles,
+    recurringRules:
+      remoteRecurringRules.length > 0 || overwriteLocal
+        ? Array.from(recurringById.values())
+        : localDb.recurringRules,
     shoppbudByMonth: remoteShoppbud,
     monthlyPaymentTemplates:
       remoteTemplates.length > 0 ? remoteTemplates : localDb.monthlyPaymentTemplates,
@@ -1738,6 +1762,14 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
       lock.lockedBy,
       '',
       '',
+    ]),
+    ...(db.recurringRules || []).map((rule) => [
+      'RECORRENCIA',
+      rule.id,
+      rule.description,
+      rule.active ? 'ativo' : 'inativo',
+      JSON.stringify(rule),
+      rule.startCompetencia,
     ]),
   ];
 }
