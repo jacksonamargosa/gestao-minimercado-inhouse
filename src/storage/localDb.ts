@@ -14,8 +14,13 @@ import {
   type DuplicateConflictPair,
   type DuplicateReason,
   type EvandroCardSubType,
+  type EvandroReportCyclePoint,
+  type EvandroReportSnapshot,
   type ExpenseCategory,
   type FinanceTransaction,
+  type InterTransferDuplicatePair,
+  type InterTransferEntry,
+  type InterTransferOrigin,
   type InvoiceItemCategory,
   type LocalFinanceDB,
   type MonthlyClosingRecord,
@@ -31,6 +36,10 @@ import {
 import {
   addMonthsToCompetencia,
   clampDateInCompetencia,
+  formatBRL,
+  formatCompetenciaLong,
+  formatCompetenciaShort,
+  formatISOToBR,
   generateId,
   getCurrentCompetencia,
   getTodayISO,
@@ -158,7 +167,7 @@ export const DEFAULT_CATEGORIES: CategoryConfig[] = [
   {
     id: 'cat-retiradas',
     name: 'Retiradas e Acertos',
-    subcategories: ['Pró-labore / Lucro (70/30)', 'Acerto Evandro', 'Recuperação Zeu'],
+    subcategories: ['Pró-labore / Lucro (70/30)', 'Acerto Evandro', 'Comissão Zeu'],
     consumesRestockCeiling: false,
     isSystem: true,
   },
@@ -319,6 +328,8 @@ export function createInitialDB(): LocalFinanceDB {
       subcategories: [...c.subcategories],
     })),
     checkpoints: [],
+    interTransfers: [],
+    reportSnapshots: {},
     lockedCycles: {},
     transactions: [],
     trash: [],
@@ -478,16 +489,30 @@ export function loadLocalDB(): LocalFinanceDB {
 
     const normalizedCategories: CategoryConfig[] =
       Array.isArray(parsed.categories) && parsed.categories.length > 0
-        ? parsed.categories.map((cat) => ({
-            id: cat.id || generateId('CAT'),
-            name: (cat.name || '').trim() || 'Outros',
-            subcategories: Array.isArray(cat.subcategories)
+        ? parsed.categories.map((cat) => {
+            const rawSubs = Array.isArray(cat.subcategories)
               ? cat.subcategories.map((s) => String(s).trim()).filter(Boolean)
-              : [],
-            consumesRestockCeiling: Boolean(cat.consumesRestockCeiling),
-            isSystem: Boolean(cat.isSystem),
-            note: cat.note,
-          }))
+              : [];
+            const isRetiradas =
+              (cat.name || '').trim().toLowerCase() === 'retiradas e acertos';
+            const mappedSubs = isRetiradas
+              ? Array.from(
+                  new Set(
+                    rawSubs.map((s) =>
+                      s.toLowerCase() === 'recuperação zeu' ? 'Comissão Zeu' : s
+                    )
+                  )
+                )
+              : rawSubs;
+            return {
+              id: cat.id || generateId('CAT'),
+              name: (cat.name || '').trim() || 'Outros',
+              subcategories: mappedSubs,
+              consumesRestockCeiling: Boolean(cat.consumesRestockCeiling),
+              isSystem: Boolean(cat.isSystem),
+              note: cat.note,
+            };
+          })
         : DEFAULT_CATEGORIES.map((c) => ({ ...c, subcategories: [...c.subcategories] }));
 
     const normalizedCheckpoints: CashflowCheckpoint[] = Array.isArray(parsed.checkpoints)
@@ -498,9 +523,10 @@ export function loadLocalDB(): LocalFinanceDB {
             const avail = Math.max(0, Number(cp.availableShoppbud) || 0);
             const pagbank = Math.max(0, Number(cp.pagbankBalance) || 0);
             const totalNetCycle = Number((avail + pagbank).toFixed(2));
-            const retentionAmount = Number(Math.max(0, gross - totalNetCycle).toFixed(2));
+            // Pure Shoppbud retention: 1 - (availableShoppbud / grossSalesShoppbud), never mixing PagBank or Zeu
+            const retentionAmount = Number(Math.max(0, gross - avail).toFixed(2));
             const retentionPct =
-              gross > 0 ? Number(((1 - totalNetCycle / gross) * 100).toFixed(2)) : 0;
+              gross > 0 ? Number(((1 - avail / gross) * 100).toFixed(2)) : 0;
             return {
               id: cp.id || generateId('CHK'),
               competencia: cp.competencia,
@@ -516,6 +542,31 @@ export function loadLocalDB(): LocalFinanceDB {
           })
       : [];
 
+    const normalizedInterTransfers: InterTransferEntry[] = Array.isArray(parsed.interTransfers)
+      ? parsed.interTransfers
+          .filter((t) => t && typeof t.competencia === 'string' && Number(t.grossAmount) > 0)
+          .map((t) => ({
+            id: t.id || generateId('TRF'),
+            competencia: t.competencia,
+            date: normalizeToISODate(t.date) || `${t.competencia}-01`,
+            origin:
+              t.origin === 'PagBank -> Inter' ||
+              t.origin === 'Shoppbud -> Inter' ||
+              t.origin === 'Zeu -> Inter'
+                ? t.origin
+                : 'PagBank -> Inter',
+            grossAmount: Number(Math.max(0, Number(t.grossAmount) || 0).toFixed(2)),
+            note: t.note?.trim() || undefined,
+            createdBy: t.createdBy,
+            updatedAt: t.updatedAt,
+          }))
+      : [];
+
+    const normalizedReportSnapshots: Record<string, EvandroReportSnapshot> =
+      parsed.reportSnapshots && typeof parsed.reportSnapshots === 'object'
+        ? { ...parsed.reportSnapshots }
+        : {};
+
     const normalizedLockedCycles: Record<string, { lockedAt: string; lockedBy: string }> =
       parsed.lockedCycles && typeof parsed.lockedCycles === 'object' ? { ...parsed.lockedCycles } : {};
     for (const [comp, rec] of Object.entries(normalizedClosings)) {
@@ -529,9 +580,13 @@ export function loadLocalDB(): LocalFinanceDB {
 
     const rawTransactions = Array.isArray(parsed.transactions) ? parsed.transactions : [];
     const normalizedTransactions: FinanceTransaction[] = rawTransactions.map((tx) => {
+      const normalizedSub =
+        tx.subcategory?.trim().toLowerCase() === 'recuperação zeu'
+          ? 'Comissão Zeu'
+          : tx.subcategory;
       const mapped = mapLegacyCategoryToTaxonomy(
         tx.category,
-        tx.subcategory,
+        normalizedSub,
         tx.description,
         tx.kind,
         normalizedCategories
@@ -554,13 +609,15 @@ export function loadLocalDB(): LocalFinanceDB {
     });
 
     return {
-      version: 6,
+      version: 7,
       masterEmail,
       authorizedUsers: normalizedUsers,
       cards: normalizedCards,
       cardCycles: syncedCycles,
       categories: normalizedCategories,
       checkpoints: normalizedCheckpoints,
+      interTransfers: normalizedInterTransfers,
+      reportSnapshots: normalizedReportSnapshots,
       lockedCycles: normalizedLockedCycles,
       transactions: normalizedTransactions,
       trash: Array.isArray(parsed.trash) ? parsed.trash : [],
@@ -939,11 +996,11 @@ export function inferCategoryAndSubcategory(
   if (/pro[\s-]?labore|lucro|70\/30|retirada/.test(norm)) {
     return pick('Retiradas e Acertos', 'Pró-labore / Lucro (70/30)');
   }
-  if (/acerto\s+evandro|evandro\s+acerto/.test(norm)) {
+  if (/acerto\s+evandro|evandro\s+acerto|adiantamento\s+evandro/.test(norm)) {
     return pick('Retiradas e Acertos', 'Acerto Evandro');
   }
-  if (/recuperacao\s+zeu|\bzeu\b/.test(norm)) {
-    return pick('Retiradas e Acertos', 'Recuperação Zeu');
+  if (/comissao\s+zeu|recuperacao\s+zeu|\bzeu\b/.test(norm)) {
+    return pick('Retiradas e Acertos', 'Comissão Zeu');
   }
 
   // Impostos, Taxas e Bancos
@@ -2268,9 +2325,10 @@ export function createCashflowCheckpoint(params: {
   const avail = Math.max(0, Number(params.availableShoppbud) || 0);
   const pagbank = Math.max(0, Number(params.pagbankBalance) || 0);
   const totalNetCycle = Number((avail + pagbank).toFixed(2));
-  const retentionAmount = Number(Math.max(0, gross - totalNetCycle).toFixed(2));
+  // CRITICAL: Retenção Shoppbud (%) = 1 - (Disponível Shoppbud / Venda Bruta Shoppbud), sem misturar PagBank nem Zeu!
+  const retentionAmount = Number(Math.max(0, gross - avail).toFixed(2));
   const retentionPct =
-    gross > 0 ? Number(((1 - totalNetCycle / gross) * 100).toFixed(2)) : 0;
+    gross > 0 ? Number(((1 - avail / gross) * 100).toFixed(2)) : 0;
 
   return {
     id: generateId('CHK'),
@@ -2283,6 +2341,525 @@ export function createCashflowCheckpoint(params: {
     retentionAmount,
     retentionPct,
     recordedBy: params.recordedBy,
+  };
+}
+
+// ============================================================
+// BANCO INTER TRANSFERS LEDGER, SHOPPBUD DROP ALERT & EVOLUTION
+// ============================================================
+
+export function getInterTransfersForCompetencia(
+  db: LocalFinanceDB,
+  competencia: string
+): InterTransferEntry[] {
+  return (db.interTransfers || [])
+    .filter((t) => t.competencia === competencia)
+    .sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+}
+
+export function createInterTransferEntry(params: {
+  id?: string;
+  competencia: string;
+  date: string;
+  origin: InterTransferOrigin;
+  grossAmount: number;
+  note?: string;
+  createdBy?: string;
+}): InterTransferEntry {
+  const cleanDate = normalizeToISODate(params.date) || `${params.competencia}-01`;
+  return {
+    id: params.id || generateId('TRF'),
+    competencia: params.competencia,
+    date: cleanDate,
+    origin: params.origin,
+    grossAmount: Number(Math.max(0, Number(params.grossAmount) || 0).toFixed(2)),
+    note: params.note?.trim() || undefined,
+    createdBy: params.createdBy,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export interface ShoppbudDropAlert {
+  droppedFrom: number;
+  droppedTo: number;
+  dropAmount: number;
+  previousAt: string;
+  currentAt: string;
+}
+
+export interface InterCashSummary {
+  competencia: string;
+  transfers: InterTransferEntry[];
+  pagbankToInter: number;
+  shoppbudToInter: number;
+  zeuGrossToInter: number;
+  zeuRestock50: number;
+  zeuCommission20: number;
+  zeuSurplus30: number;
+  zeuNetCompany80: number;
+  interGrossDeposited: number;
+  interTotalAvailable: number; // PagBank->Inter + Shoppbud->Inter + Zeu 80% empresa (50% reposição + 30% líquido)
+  shoppbudPendingWithdrawal: number; // Disponível no Shoppbud ainda não sacado para o Inter
+  pagbankPendingTransfer: number; // Saldo PagBank ainda não transferido para o Inter
+  totalCycleCashAvailable: number; // Inter + pendências a sacar/transferir
+  grossSalesShoppbud: number;
+  shoppbudReferenceNet: number; // Resgate Shoppbud->Inter (quando já sacado) ou Disponível Shoppbud
+  shoppbudRetentionBRL: number;
+  shoppbudRetentionPct: number; // 1 - (Disponível ou Resgate Shoppbud / Venda Bruta Shoppbud) — NUNCA mistura PagBank/Zeu
+  shoppbudDropAlert: ShoppbudDropAlert | null;
+}
+
+export function computeInterCashSummary(
+  db: LocalFinanceDB,
+  competencia: string
+): InterCashSummary {
+  const transfers = getInterTransfersForCompetencia(db, competencia);
+  const latestCheckpoint = getLatestCheckpointForCompetencia(db, competencia);
+  const savedClosing = db.monthlyClosings?.[competencia];
+
+  let pagbankToInter = 0;
+  let shoppbudToInter = 0;
+  let zeuGrossToInter = 0;
+
+  for (const t of transfers) {
+    if (t.origin === 'PagBank -> Inter') pagbankToInter += t.grossAmount;
+    else if (t.origin === 'Shoppbud -> Inter') shoppbudToInter += t.grossAmount;
+    else if (t.origin === 'Zeu -> Inter') zeuGrossToInter += t.grossAmount;
+  }
+
+  pagbankToInter = Number(pagbankToInter.toFixed(2));
+  shoppbudToInter = Number(shoppbudToInter.toFixed(2));
+  zeuGrossToInter = Number(zeuGrossToInter.toFixed(2));
+
+  const zeuSplit = computeZeuRecoverySplit(zeuGrossToInter);
+  const zeuNetCompany80 = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
+
+  const interGrossDeposited = Number(
+    (pagbankToInter + shoppbudToInter + zeuGrossToInter).toFixed(2)
+  );
+  const interTotalAvailable = Number(
+    (pagbankToInter + shoppbudToInter + zeuNetCompany80).toFixed(2)
+  );
+
+  const grossSalesShoppbud = Number(
+    (latestCheckpoint?.grossSalesShoppbud ?? savedClosing?.grossSales ?? 0).toFixed(2)
+  );
+  const checkpointShoppbudAvail = Number(
+    (latestCheckpoint?.availableShoppbud ?? savedClosing?.shoppbudAvailable ?? 0).toFixed(2)
+  );
+  const checkpointPagbank = Number(
+    (latestCheckpoint?.pagbankBalance ?? savedClosing?.pagbankBalance ?? 0).toFixed(2)
+  );
+
+  const shoppbudPendingWithdrawal =
+    shoppbudToInter > 0 ? 0 : checkpointShoppbudAvail;
+  const pagbankPendingTransfer =
+    pagbankToInter > 0 ? 0 : checkpointPagbank;
+
+  const totalCycleCashAvailable = Number(
+    (interTotalAvailable + shoppbudPendingWithdrawal + pagbankPendingTransfer).toFixed(2)
+  );
+
+  // Pure Shoppbud retention: 1 - (Disponível ou Resgate Shoppbud / Venda Bruta Shoppbud)
+  const shoppbudReferenceNet =
+    shoppbudToInter > 0 ? shoppbudToInter : checkpointShoppbudAvail;
+  const shoppbudRetentionBRL = Number(
+    Math.max(0, grossSalesShoppbud - shoppbudReferenceNet).toFixed(2)
+  );
+  const shoppbudRetentionPct =
+    grossSalesShoppbud > 0
+      ? Number(((1 - shoppbudReferenceNet / grossSalesShoppbud) * 100).toFixed(2))
+      : 0;
+
+  // Detect unexpected drop in "Disponível para saque (Shoppbud)" without a day-01 Shoppbud -> Inter withdrawal
+  const chronoCheckpoints = getCheckpointsForCompetencia(db, competencia).slice().reverse();
+  let shoppbudDropAlert: ShoppbudDropAlert | null = null;
+  if (chronoCheckpoints.length >= 2) {
+    const hasDay1ShoppbudWithdrawal = transfers.some((t) => {
+      if (t.origin !== 'Shoppbud -> Inter') return false;
+      const day = Number.parseInt(t.date.slice(8, 10), 10);
+      return day === 1;
+    });
+    for (let i = chronoCheckpoints.length - 1; i >= 1; i -= 1) {
+      const curr = chronoCheckpoints[i];
+      const prev = chronoCheckpoints[i - 1];
+      if (curr.availableShoppbud < prev.availableShoppbud - 0.01) {
+        const dropAmount = Number((prev.availableShoppbud - curr.availableShoppbud).toFixed(2));
+        const hasMatchingWithdrawalBetween = transfers.some(
+          (t) =>
+            t.origin === 'Shoppbud -> Inter' &&
+            t.date >= prev.recordedAt.slice(0, 10) &&
+            t.grossAmount >= dropAmount * 0.8
+        );
+        if (!hasDay1ShoppbudWithdrawal && !hasMatchingWithdrawalBetween) {
+          shoppbudDropAlert = {
+            droppedFrom: prev.availableShoppbud,
+            droppedTo: curr.availableShoppbud,
+            dropAmount,
+            previousAt: prev.recordedAt,
+            currentAt: curr.recordedAt,
+          };
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    competencia,
+    transfers,
+    pagbankToInter,
+    shoppbudToInter,
+    zeuGrossToInter,
+    zeuRestock50: zeuSplit.restock50,
+    zeuCommission20: zeuSplit.zeuCommission20,
+    zeuSurplus30: zeuSplit.surplus30,
+    zeuNetCompany80,
+    interGrossDeposited,
+    interTotalAvailable,
+    shoppbudPendingWithdrawal,
+    pagbankPendingTransfer,
+    totalCycleCashAvailable,
+    grossSalesShoppbud,
+    shoppbudReferenceNet,
+    shoppbudRetentionBRL,
+    shoppbudRetentionPct,
+    shoppbudDropAlert,
+  };
+}
+
+/**
+ * Anti-duplicity check for Inter transfer entries (PagBank -> Inter, Shoppbud -> Inter, Zeu -> Inter).
+ * Compares date (±1 day), value (±R$ 0,05), origin, and normalized note/competencia.
+ */
+export function findPotentialTransferDuplicates(
+  existingTransfers: InterTransferEntry[],
+  incoming: InterTransferEntry
+): InterTransferDuplicatePair[] {
+  const conflicts: InterTransferDuplicatePair[] = [];
+  const incCents = Math.abs(Math.round(incoming.grossAmount * 100));
+  const incNote = normalizeDescriptionForKey(incoming.note || '');
+
+  for (const existing of existingTransfers) {
+    if (existing.id === incoming.id) continue;
+    if (existing.origin !== incoming.origin) continue;
+
+    const exCents = Math.abs(Math.round(existing.grossAmount * 100));
+    const centsDiff = Math.abs(incCents - exCents);
+    if (centsDiff > 5) continue;
+
+    const dayDiff = isoDateDiffDays(incoming.date, existing.date);
+    if (dayDiff > 1) continue;
+
+    const exNote = normalizeDescriptionForKey(existing.note || '');
+    const noteSimilar =
+      (!incNote && !exNote) ||
+      descriptionsLookEquivalent(incNote, exNote) ||
+      existing.competencia === incoming.competencia;
+
+    if (!noteSimilar) continue;
+
+    const reasons: string[] = [];
+    if (dayDiff === 0) reasons.push('Mesma data');
+    else reasons.push('Data com diferença de ±1 dia');
+
+    if (centsDiff === 0) reasons.push('Valor idêntico');
+    else reasons.push('Valor aproximado (±R$ 0,05)');
+
+    reasons.push(`Origem: ${existing.origin}`);
+    if (incNote && exNote && descriptionsLookEquivalent(incNote, exNote)) {
+      reasons.push('Observação equivalente');
+    }
+
+    conflicts.push({
+      id: `${incoming.id}__${existing.id}`,
+      incoming,
+      existing,
+      reasons,
+    });
+    break;
+  }
+
+  return conflicts;
+}
+
+export function computeEvandroAdvancesForCompetencia(
+  db: LocalFinanceDB,
+  competencia: string
+): number {
+  const txs = getEffectiveTransactionsForCompetencia(db, competencia);
+  const sum = txs
+    .filter((tx) => {
+      const sub = getTransactionSubcategory(tx).trim().toLowerCase();
+      const cat = getTransactionCategory(tx).trim().toLowerCase();
+      if (sub === 'acerto evandro') return true;
+      if (cat === 'retiradas e acertos' && /evandro|adiantamento/i.test(tx.description)) {
+        return true;
+      }
+      return false;
+    })
+    .reduce((acc, tx) => acc + tx.amount, 0);
+  return Number(sum.toFixed(2));
+}
+
+export function computeMasterEvolutionSeries(
+  db: LocalFinanceDB,
+  upToCompetencia: string,
+  count = 6
+): EvandroReportCyclePoint[] {
+  // Collect known historical cycles <= upToCompetencia + ensure recent window
+  const compSet = new Set<string>();
+  for (const k of Object.keys(db.monthlyClosings || {})) {
+    if (/^\d{4}-\d{2}$/.test(k) && k <= upToCompetencia) compSet.add(k);
+  }
+  for (const cp of db.checkpoints || []) {
+    if (/^\d{4}-\d{2}$/.test(cp.competencia) && cp.competencia <= upToCompetencia) {
+      compSet.add(cp.competencia);
+    }
+  }
+  for (const trf of db.interTransfers || []) {
+    if (/^\d{4}-\d{2}$/.test(trf.competencia) && trf.competencia <= upToCompetencia) {
+      compSet.add(trf.competencia);
+    }
+  }
+  compSet.add(upToCompetencia);
+
+  // If fewer than count, pad backwards chronologically so the chart always has clean history slots
+  const sorted = Array.from(compSet).sort((a, b) => a.localeCompare(b));
+  while (sorted.length < Math.min(count, 3)) {
+    const earliest = sorted[0] || upToCompetencia;
+    sorted.unshift(addMonthsToCompetencia(earliest, -1));
+  }
+
+  const sliced = sorted.slice(-count);
+
+  return sliced.map((comp) => {
+    const saved = db.monthlyClosings?.[comp];
+    const inter = computeInterCashSummary(db, comp);
+    const totals = computeMonthTotals(db, comp);
+    const locked = isCycleLocked(db, comp);
+
+    const grossSales = saved?.grossSales || inter.grossSalesShoppbud || 0;
+    const shoppbudRetentionPct =
+      grossSales > 0
+        ? inter.grossSalesShoppbud > 0
+          ? inter.shoppbudRetentionPct
+          : saved?.shoppbudAvailable !== undefined
+            ? Number(((1 - saved.shoppbudAvailable / grossSales) * 100).toFixed(2))
+            : saved?.franchiseCostPct ?? 0
+        : 0;
+
+    let netProfit: number;
+    if (saved) {
+      netProfit = saved.netProfit;
+    } else {
+      const zeuGross = Math.max(inter.zeuGrossToInter, totals.zeuRecoveredMonthTotal);
+      const zeuSplit = computeZeuRecoverySplit(zeuGross);
+      const shoppbudIn = inter.shoppbudToInter > 0 ? inter.shoppbudToInter : inter.shoppbudPendingWithdrawal;
+      const pagbankIn = inter.pagbankToInter > 0 ? inter.pagbankToInter : inter.pagbankPendingTransfer;
+      const entriesNet = shoppbudIn + pagbankIn + zeuSplit.restock50 + zeuSplit.surplus30;
+      netProfit = Number((entriesNet - totals.totalContasPagar).toFixed(2));
+    }
+
+    const pos = Math.max(0, netProfit);
+    const masterShare70 = saved?.masterShare70 ?? Number((pos * 0.7).toFixed(2));
+    const evandroShare30 = saved ? (netProfit > 0 ? saved.evandroProLabore30 : 0) : Number((pos * 0.3).toFixed(2));
+
+    return {
+      competencia: comp,
+      label: formatCompetenciaShort(comp),
+      grossSales: Number(grossSales.toFixed(2)),
+      shoppbudRetentionPct,
+      netProfit: Number(netProfit.toFixed(2)),
+      masterShare70: Number(masterShare70.toFixed(2)),
+      evandroShare30: Number(evandroShare30.toFixed(2)),
+      status: locked ? 'Consolidado' : 'Prévia',
+    };
+  });
+}
+
+export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'whatsappText'>): string {
+  const periodTitle = formatCompetenciaLong(snap.competencia);
+  const emittedBR = formatISOToBR(snap.emittedAt.slice(0, 10));
+  const hasProfit = snap.netProfit > 0;
+
+  const lines: string[] = [
+    `📊 *Prestação de Contas — InHouse Palm Ville*`,
+    `🗓️ Ciclo: *${periodTitle}* (${snap.status})`,
+    `📅 Emissão: ${emittedBR}`,
+    ``,
+    `💰 *Resumo Financeiro*`,
+    `• Venda bruta (Shoppbud): *${formatBRL(snap.grossSalesShoppbud)}*`,
+    `• Retenção Shoppbud: ${snap.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`,
+    `• Entradas no Inter (Shoppbud + PagBank): *${formatBRL(snap.interShoppbudPlusPagbank)}*`,
+    `  ◦ Shoppbud → Inter: ${formatBRL(snap.shoppbudEntry)}`,
+    `  ◦ PagBank → Inter: ${formatBRL(snap.pagbankEntry)}`,
+  ];
+
+  if (snap.zeuGross > 0) {
+    lines.push(
+      `• Bloco Zeu (Bruto ${formatBRL(snap.zeuGross)}):`,
+      `  ◦ 50% Reposição (empresa): ${formatBRL(snap.zeuRestock50)}`,
+      `  ◦ 20% Comissão Zeu: ${formatBRL(snap.zeuCommission20)}`,
+      `  ◦ 30% Líquido p/ resultado: ${formatBRL(snap.zeuSurplus30)}`
+    );
+  } else {
+    lines.push(`• Bloco Zeu: R$ 0,00`);
+  }
+
+  lines.push(
+    `• Compromissos / Despesas do ciclo: *${formatBRL(snap.totalCommitments)}* (Pago: ${formatBRL(snap.totalPaid)} | Pendente: ${formatBRL(snap.totalPending)})`,
+    `• *Resultado líquido do ciclo:* *${formatBRL(snap.netProfit)}*`,
+    ``,
+    `🤝 *Divisão 70/30 e Pró-labore*`
+  );
+
+  if (!hasProfit) {
+    lines.push(
+      `• ⚠️ *Sem lucro no mês — pró-labore R$ 0,00*`,
+      `• 70% InHouse Palm Ville: R$ 0,00`,
+      `• 30% Evandro: R$ 0,00`
+    );
+  } else {
+    lines.push(
+      `• 70% InHouse Palm Ville: *${formatBRL(snap.masterShare70)}*`,
+      `• 30% Evandro (Pró-labore): *${formatBRL(snap.evandroShare30)}*`
+    );
+  }
+
+  if (snap.evandroAdvances > 0) {
+    lines.push(`• (−) Adiantamentos / acertos já pagos: ${formatBRL(snap.evandroAdvances)}`);
+  }
+  lines.push(`• ✅ *Valor final a receber (Evandro):* *${formatBRL(snap.evandroFinalToReceive)}*`);
+
+  lines.push(
+    ``,
+    `🛒 *Operacional*`,
+    `• Teto de Compras (Reposição): ${formatBRL(snap.restockUsed)} usado de ${formatBRL(snap.restockCeilingActive)} (${snap.restockPctUsed}% · Disponível: ${formatBRL(snap.restockAvailable)})`,
+    `• Cartão Evandro: *${formatBRL(snap.evandroCardTotal)}* (Combustível e Deslocamento: ${formatBRL(snap.evandroCardFuel)} | Outras compras: ${formatBRL(snap.evandroCardSporadic)})`
+  );
+
+  return lines.join('\n');
+}
+
+export function buildEvandroAccountabilitySnapshot(
+  db: LocalFinanceDB,
+  competencia: string,
+  overrides?: {
+    grossSalesShoppbud?: number;
+    shoppbudEntry?: number;
+    pagbankEntry?: number;
+    zeuGross?: number;
+    evandroAdvances?: number;
+    includeEvolution3Cycles?: boolean;
+    emittedBy?: string;
+  }
+): EvandroReportSnapshot {
+  const inter = computeInterCashSummary(db, competencia);
+  const totals = computeMonthTotals(db, competencia);
+  const restock = computeRestockCeilingSummary(db, competencia);
+  const savedClosing = db.monthlyClosings?.[competencia];
+  const locked = isCycleLocked(db, competencia);
+
+  const grossSalesShoppbud = Number(
+    (overrides?.grossSalesShoppbud ?? inter.grossSalesShoppbud ?? savedClosing?.grossSales ?? 0).toFixed(2)
+  );
+  const shoppbudEntry = Number(
+    (
+      overrides?.shoppbudEntry ??
+      (inter.shoppbudToInter > 0
+        ? inter.shoppbudToInter
+        : inter.shoppbudPendingWithdrawal)
+    ).toFixed(2)
+  );
+  const pagbankEntry = Number(
+    (
+      overrides?.pagbankEntry ??
+      (inter.pagbankToInter > 0
+        ? inter.pagbankToInter
+        : inter.pagbankPendingTransfer)
+    ).toFixed(2)
+  );
+  const interShoppbudPlusPagbank = Number((shoppbudEntry + pagbankEntry).toFixed(2));
+
+  // Pure Shoppbud retention: 1 - (Shoppbud entry / Venda Bruta Shoppbud)
+  const shoppbudRetentionPct =
+    grossSalesShoppbud > 0
+      ? Number(((1 - shoppbudEntry / grossSalesShoppbud) * 100).toFixed(2))
+      : 0;
+
+  const zeuGross = Number(
+    (
+      overrides?.zeuGross ??
+      Math.max(
+        inter.zeuGrossToInter,
+        savedClosing?.totalRecoveredByZeu || 0,
+        totals.zeuRecoveredMonthTotal
+      )
+    ).toFixed(2)
+  );
+  const zeuSplit = computeZeuRecoverySplit(zeuGross);
+
+  const totalCommitments = totals.totalContasPagar;
+  const totalPaid = totals.totalPago;
+  const totalPending = totals.faltaPagar;
+
+  // Company inflows: Shoppbud + PagBank + Zeu (50% Reposição + 30% Líquido)
+  const totalCompanyInflows = Number(
+    (interShoppbudPlusPagbank + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2)
+  );
+  const netProfit = Number((totalCompanyInflows - totalCommitments).toFixed(2));
+  const hasProfit = netProfit > 0;
+  const masterShare70 = hasProfit ? Number((netProfit * 0.7).toFixed(2)) : 0;
+  const evandroShare30 = hasProfit ? Number((netProfit * 0.3).toFixed(2)) : 0;
+
+  const autoAdvances = computeEvandroAdvancesForCompetencia(db, competencia);
+  const evandroAdvances = Number(
+    Math.max(
+      0,
+      overrides?.evandroAdvances ??
+        (savedClosing?.evandroAdvances !== undefined ? savedClosing.evandroAdvances : autoAdvances)
+    ).toFixed(2)
+  );
+  const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
+
+  const last3Cycles = computeMasterEvolutionSeries(db, competencia, 3);
+  const baseSnapshot: Omit<EvandroReportSnapshot, 'whatsappText'> = {
+    competencia,
+    status: locked ? 'Consolidado' : 'Prévia',
+    emittedAt: new Date().toISOString(),
+    emittedBy: overrides?.emittedBy,
+    grossSalesShoppbud,
+    shoppbudRetentionPct,
+    shoppbudEntry,
+    pagbankEntry,
+    interShoppbudPlusPagbank,
+    zeuGross,
+    zeuRestock50: zeuSplit.restock50,
+    zeuCommission20: zeuSplit.zeuCommission20,
+    zeuSurplus30: zeuSplit.surplus30,
+    totalCommitments,
+    totalPaid,
+    totalPending,
+    netProfit,
+    masterShare70,
+    evandroShare30,
+    evandroAdvances,
+    evandroFinalToReceive,
+    restockCeilingActive: restock.tetoAtivo,
+    restockUsed: restock.consumidoReposicao,
+    restockAvailable: restock.disponivelReposicao,
+    restockPctUsed: restock.percentUsed,
+    evandroCardTotal: totals.evandroCardTotal,
+    evandroCardFuel: totals.evandroFuelTotal,
+    evandroCardSporadic: totals.evandroSporadicTotal,
+    includeEvolution3Cycles: Boolean(overrides?.includeEvolution3Cycles),
+    last3Cycles,
+  };
+
+  return {
+    ...baseSnapshot,
+    whatsappText: formatEvandroWhatsAppReport(baseSnapshot),
   };
 }
 
@@ -2311,9 +2888,9 @@ export function isCycleCloseWindowOpen(competencia: string, todayISO = getTodayI
 export interface RestockCeilingSummary {
   competencia: string;
   latestCheckpoint: CashflowCheckpoint | null;
-  totalLiquidoCiclo: number; // Disponível Shoppbud + Saldo PagBank (ou projeção/receita)
-  retencaoEfetivaPct: number;
-  retencaoEfetivaBRL: number;
+  totalLiquidoCiclo: number; // Caixa total disponível do ciclo (Inter + pendências a sacar/transferir)
+  retencaoEfetivaPct: number; // Retenção Shoppbud pura (%) — sem PagBank/Zeu
+  retencaoEfetivaBRL: number; // Retenção Shoppbud pura (R$)
   compromissosNaoReposicao: number; // Parcelas antigas + Boletos/Pix/Fixos + Combustível/outros
   totalParcelasBoletosFixos: number; // Total compromissos do ciclo (p/ Gráfico 1)
   tetoSugerido: number;
@@ -2325,7 +2902,7 @@ export interface RestockCeilingSummary {
   isWarning80: boolean;
   isExceeded: boolean;
   faltaPagarNoCiclo: number; // Gráfico 2: o que falta pagar no ciclo
-  caixaDisponivelReceber: number; // Gráfico 2: caixa disponível p/ receber/resgatar
+  caixaDisponivelReceber: number; // Gráfico 2: caixa disponível no Inter + pendente a resgatar
   coberturaPct: number;
 }
 
@@ -2335,24 +2912,34 @@ export function computeRestockCeilingSummary(
 ): RestockCeilingSummary {
   const categories = getCategories(db);
   const latestCheckpoint = getLatestCheckpointForCompetencia(db, competencia);
+  const interSummary = computeInterCashSummary(db, competencia);
   const monthTotals = computeMonthTotals(db, competencia);
   const shoppbud = computeShoppbudProjection(db, competencia);
   const tracker = db.shoppbudByMonth?.[competencia];
   const txs = getEffectiveTransactionsForCompetencia(db, competencia);
 
-  const totalLiquidoCiclo = latestCheckpoint
-    ? latestCheckpoint.totalNetCycle
-    : shoppbud.baseNetForCeiling > 0
-      ? shoppbud.baseNetForCeiling
-      : monthTotals.cashAvailableForCycle;
+  const totalLiquidoCiclo =
+    interSummary.totalCycleCashAvailable > 0
+      ? interSummary.totalCycleCashAvailable
+      : latestCheckpoint
+        ? latestCheckpoint.totalNetCycle
+        : shoppbud.baseNetForCeiling > 0
+          ? shoppbud.baseNetForCeiling
+          : monthTotals.cashAvailableForCycle;
 
-  const retencaoEfetivaPct = latestCheckpoint
-    ? latestCheckpoint.retentionPct
-    : shoppbud.historicalRetentionPct;
+  const retencaoEfetivaPct =
+    interSummary.grossSalesShoppbud > 0
+      ? interSummary.shoppbudRetentionPct
+      : latestCheckpoint
+        ? latestCheckpoint.retentionPct
+        : shoppbud.historicalRetentionPct;
 
-  const retencaoEfetivaBRL = latestCheckpoint
-    ? latestCheckpoint.retentionAmount
-    : 0;
+  const retencaoEfetivaBRL =
+    interSummary.grossSalesShoppbud > 0
+      ? interSummary.shoppbudRetentionBRL
+      : latestCheckpoint
+        ? latestCheckpoint.retentionAmount
+        : 0;
 
   // SOMENTE a categoria "Compras de Reposição" consome o teto de reposição!
   let consumidoReposicao = 0;

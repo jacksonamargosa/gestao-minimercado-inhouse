@@ -73,9 +73,79 @@ export interface CashflowCheckpoint {
   availableShoppbud: number; // Disponível para saque (Shoppbud)
   pagbankBalance: number; // Saldo PagBank (Pix + cartão PWA)
   totalNetCycle: number; // availableShoppbud + pagbankBalance
-  retentionAmount: number; // max(0, grossSalesShoppbud - totalNetCycle)
-  retentionPct: number; // (1 - totalNetCycle / grossSalesShoppbud) * 100
+  retentionAmount: number; // Retenção Shoppbud R$ = max(0, grossSalesShoppbud - availableShoppbud)
+  retentionPct: number; // Retenção Shoppbud % = (1 - availableShoppbud / grossSalesShoppbud) * 100 (sem PagBank/Zeu)
   recordedBy?: string;
+}
+
+export const INTER_TRANSFER_ORIGINS = [
+  'PagBank -> Inter',
+  'Shoppbud -> Inter',
+  'Zeu -> Inter',
+] as const;
+export type InterTransferOrigin = (typeof INTER_TRANSFER_ORIGINS)[number];
+
+export interface InterTransferEntry {
+  id: string;
+  competencia: string; // YYYY-MM (ciclo de competência)
+  date: string; // YYYY-MM-DD
+  origin: InterTransferOrigin;
+  grossAmount: number; // Valor bruto da transferência
+  note?: string;
+  createdBy?: string;
+  updatedAt?: string;
+}
+
+export interface InterTransferDuplicatePair {
+  id: string;
+  incoming: InterTransferEntry;
+  existing: InterTransferEntry;
+  reasons: string[];
+}
+
+export interface EvandroReportCyclePoint {
+  competencia: string;
+  label: string;
+  grossSales: number;
+  shoppbudRetentionPct: number;
+  netProfit: number;
+  masterShare70: number;
+  evandroShare30: number;
+  status: 'Prévia' | 'Consolidado';
+}
+
+export interface EvandroReportSnapshot {
+  competencia: string;
+  status: 'Prévia' | 'Consolidado';
+  emittedAt: string;
+  emittedBy?: string;
+  grossSalesShoppbud: number;
+  shoppbudRetentionPct: number;
+  shoppbudEntry: number;
+  pagbankEntry: number;
+  interShoppbudPlusPagbank: number;
+  zeuGross: number;
+  zeuRestock50: number;
+  zeuCommission20: number;
+  zeuSurplus30: number;
+  totalCommitments: number;
+  totalPaid: number;
+  totalPending: number;
+  netProfit: number;
+  masterShare70: number;
+  evandroShare30: number;
+  evandroAdvances: number;
+  evandroFinalToReceive: number;
+  restockCeilingActive: number;
+  restockUsed: number;
+  restockAvailable: number;
+  restockPctUsed: number;
+  evandroCardTotal: number;
+  evandroCardFuel: number;
+  evandroCardSporadic: number;
+  includeEvolution3Cycles: boolean;
+  last3Cycles: EvandroReportCyclePoint[];
+  whatsappText: string;
 }
 
 export type DueDateAlertStatus =
@@ -263,8 +333,13 @@ export interface MonthlyClosingRecord {
   netProfit: number; // Lucro Líquido
   masterShare70?: number; // 70% Loja / Master
   evandroProLabore30: number; // Pró-labore Evandro 30%
+  evandroAdvances?: number; // Adiantamentos / acertos já pagos ao Evandro no ciclo
+  evandroFinalToReceive?: number; // Valor final a receber pelo Evandro (>= 0)
   shoppbudAvailable?: number; // Disponível Shoppbud no fechamento
   pagbankBalance?: number; // Saldo PagBank no fechamento
+  interShoppbudTotal?: number; // Total transferido Shoppbud -> Inter
+  interPagBankTotal?: number; // Total transferido PagBank -> Inter
+  interZeuGrossTotal?: number; // Total bruto transferido Zeu -> Inter
   cycleLocked?: boolean; // Trava do ciclo (a partir do dia 30/dia 1º)
   lockedAt?: string;
   lockedBy?: string;
@@ -327,6 +402,8 @@ export interface PendingSyncChange {
     | 'shoppbud'
     | 'categories'
     | 'checkpoint'
+    | 'transfer'
+    | 'report'
     | 'other';
   summary: string;
 }
@@ -352,6 +429,8 @@ export interface LocalFinanceDB {
   cardCycles: Record<string, CardCycleSettings>;
   categories: CategoryConfig[];
   checkpoints: CashflowCheckpoint[];
+  interTransfers: InterTransferEntry[];
+  reportSnapshots: Record<string, EvandroReportSnapshot>;
   lockedCycles: Record<string, { lockedAt: string; lockedBy: string }>;
   transactions: FinanceTransaction[];
   trash: TrashItem[];

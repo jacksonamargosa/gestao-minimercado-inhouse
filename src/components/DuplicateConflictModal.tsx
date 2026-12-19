@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { AlertTriangle, Check, Copy, X } from 'lucide-react';
-import type { DuplicateConflictPair } from '../types/finance';
+import type { DuplicateConflictPair, InterTransferDuplicatePair } from '../types/finance';
 import { getPaymentChannelLabel, getTransactionCategory } from '../storage/localDb';
 import { formatCompetenciaShort, formatISOToBR, formatMoney } from '../utils/format';
 
@@ -275,6 +275,138 @@ export function DuplicateConflictModal({
               </button>
             </div>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface TransferDuplicateModalProps {
+  open: boolean;
+  conflict: InterTransferDuplicatePair | null;
+  hideValues: boolean;
+  onClose: () => void;
+  onResolve: (keepBoth: boolean) => void;
+}
+
+export function TransferDuplicateModal({
+  open,
+  conflict,
+  hideValues,
+  onClose,
+  onResolve,
+}: TransferDuplicateModalProps) {
+  if (!open || !conflict) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[76] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/65 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="transfer-dup-title"
+      onClick={onClose}
+    >
+      <div
+        className="w-full sm:max-w-xl max-h-[90vh] flex flex-col bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#243044] flex items-start justify-between gap-3 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#B45309]/15 dark:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#F59E0B] flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2
+                id="transfer-dup-title"
+                className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+              >
+                Possível entrada duplicada no Banco Inter
+              </h2>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5 leading-relaxed">
+                A gravação foi pausada para conferência. Compare os dados lado a lado antes de
+                salvar.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+            aria-label="Fechar"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3 overflow-y-auto">
+          <p className="text-xs font-bold text-[#B45309] dark:text-[#F59E0B]">
+            {conflict.reasons.join(' · ')}
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="rounded-xl bg-[#F4F6F8]/60 dark:bg-[#0B0F17]/60 border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-1.5">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#047857] dark:text-[#10B981]">
+                Já registrado
+              </p>
+              <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                {conflict.existing.origin}
+              </p>
+              <p className="text-lg font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(conflict.existing.grossAmount, hideValues)}
+              </p>
+              <div className="text-xs text-[#475569] dark:text-[#94A3B8] space-y-0.5 pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
+                <p>
+                  Data:{' '}
+                  <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatISOToBR(conflict.existing.date)}
+                  </strong>{' '}
+                  · Ciclo {formatCompetenciaShort(conflict.existing.competencia)}
+                </p>
+                <p>Observação: {conflict.existing.note || 'Sem observação'}</p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/40 dark:border-[#3B82F6]/40 p-3.5 space-y-1.5">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#0057B8] dark:text-[#3B82F6]">
+                Novo registro
+              </p>
+              <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                {conflict.incoming.origin}
+              </p>
+              <p className="text-lg font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                {formatMoney(conflict.incoming.grossAmount, hideValues)}
+              </p>
+              <div className="text-xs text-[#475569] dark:text-[#94A3B8] space-y-0.5 pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
+                <p>
+                  Data:{' '}
+                  <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatISOToBR(conflict.incoming.date)}
+                  </strong>{' '}
+                  · Ciclo {formatCompetenciaShort(conflict.incoming.competencia)}
+                </p>
+                <p>Observação: {conflict.incoming.note || 'Sem observação'}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="px-5 py-4 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => onResolve(false)}
+            className="min-h-[48px] px-4 rounded-xl bg-[#0F172A] hover:bg-[#1E293B] dark:bg-[#F8FAFC] dark:hover:bg-[#E2E8F0] text-white dark:text-[#0F172A] text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+          >
+            <X className="w-4 h-4" />
+            <span>Ignorar duplicado</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onResolve(true)}
+            className="min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+          >
+            <Copy className="w-4 h-4" />
+            <span>Manter ambos</span>
+          </button>
         </div>
       </div>
     </div>

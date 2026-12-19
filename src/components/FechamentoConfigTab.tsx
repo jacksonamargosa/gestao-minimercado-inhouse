@@ -15,10 +15,14 @@ import {
 } from 'lucide-react';
 import type {
   CategoryConfig,
+  EvandroReportSnapshot,
   LocalFinanceDB,
   MonthlyClosingRecord,
 } from '../types/finance';
 import {
+  buildEvandroAccountabilitySnapshot,
+  computeEvandroAdvancesForCompetencia,
+  computeInterCashSummary,
   computeMonthTotals,
   computeZeuRecoverySplit,
   createDatedBackupSnapshot,
@@ -37,6 +41,7 @@ import {
   parseBRL,
 } from '../utils/format';
 import { CategoryManagerSection } from './CategoryManagerSection';
+import { EvandroAccountabilityReport } from './EvandroAccountabilityReport';
 
 interface FechamentoConfigTabProps {
   db: LocalFinanceDB;
@@ -46,6 +51,7 @@ interface FechamentoConfigTabProps {
   hideValues: boolean;
   isSyncing: boolean;
   onSaveClosing: (record: MonthlyClosingRecord) => void;
+  onSaveReportSnapshot: (snapshot: EvandroReportSnapshot) => void;
   onToggleCycleLock: (competencia: string, lock: boolean) => void;
   onTrashDuplicate: (txId: string) => void;
   onSaveCategories: (categories: CategoryConfig[]) => void;
@@ -81,6 +87,7 @@ export function FechamentoConfigTab({
   hideValues,
   isSyncing,
   onSaveClosing,
+  onSaveReportSnapshot,
   onToggleCycleLock,
   onTrashDuplicate,
   onSaveCategories,
@@ -93,11 +100,20 @@ export function FechamentoConfigTab({
     () => computeMonthTotals(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
+  const interSummary = useMemo(
+    () => computeInterCashSummary(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
   const latestCheckpoint = useMemo(
     () => getLatestCheckpointForCompetencia(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
+  const autoAdvances = useMemo(
+    () => computeEvandroAdvancesForCompetencia(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
   const savedClosing = db.monthlyClosings[selectedCompetencia];
+  const savedReportSnapshot = db.reportSnapshots?.[selectedCompetencia];
   const cycleLocked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
     [db, selectedCompetencia]
@@ -121,55 +137,100 @@ export function FechamentoConfigTab({
   const [shoppbudAvailInput, setShoppbudAvailInput] = useState('');
   const [pagbankInput, setPagbankInput] = useState('');
   const [extraZeuInput, setExtraZeuInput] = useState('');
+  const [advancesInput, setAdvancesInput] = useState('');
   const [notesInput, setNotesInput] = useState('');
+  const [includeEvolution3Cycles, setIncludeEvolution3Cycles] = useState(false);
 
   useEffect(() => {
     const gross =
       latestCheckpoint?.grossSalesShoppbud ??
       savedClosing?.grossSales ??
       0;
-    const avail =
-      latestCheckpoint?.availableShoppbud ??
-      savedClosing?.shoppbudAvailable ??
-      savedClosing?.netReceived ??
-      totals.faturamento ??
-      0;
-    const pagbank =
-      latestCheckpoint?.pagbankBalance ??
-      savedClosing?.pagbankBalance ??
-      0;
+    const shoppbudVal =
+      interSummary.shoppbudToInter > 0
+        ? interSummary.shoppbudToInter
+        : latestCheckpoint?.availableShoppbud ??
+          savedClosing?.shoppbudAvailable ??
+          savedClosing?.netReceived ??
+          totals.faturamento ??
+          0;
+    const pagbankVal =
+      interSummary.pagbankToInter > 0
+        ? interSummary.pagbankToInter
+        : latestCheckpoint?.pagbankBalance ??
+          savedClosing?.pagbankBalance ??
+          0;
+    const zeuVal = Math.max(
+      interSummary.zeuGrossToInter,
+      savedClosing?.totalRecoveredByZeu ?? savedClosing?.extraRecoveredByZeu ?? 0,
+      totals.zeuRecoveredMonthTotal
+    );
+    const advVal =
+      savedClosing?.evandroAdvances !== undefined ? savedClosing.evandroAdvances : autoAdvances;
 
     setGrossInput(gross > 0 ? gross.toFixed(2).replace('.', ',') : '');
-    setShoppbudAvailInput(avail > 0 ? avail.toFixed(2).replace('.', ',') : '');
-    setPagbankInput(pagbank > 0 ? pagbank.toFixed(2).replace('.', ',') : '');
-    setExtraZeuInput(
-      savedClosing?.extraRecoveredByZeu
-        ? savedClosing.extraRecoveredByZeu.toFixed(2).replace('.', ',')
-        : ''
-    );
+    setShoppbudAvailInput(shoppbudVal > 0 ? shoppbudVal.toFixed(2).replace('.', ',') : '');
+    setPagbankInput(pagbankVal > 0 ? pagbankVal.toFixed(2).replace('.', ',') : '');
+    setExtraZeuInput(zeuVal > 0 ? zeuVal.toFixed(2).replace('.', ',') : '');
+    setAdvancesInput(advVal > 0 ? advVal.toFixed(2).replace('.', ',') : '');
     setNotesInput(savedClosing?.notes || '');
-  }, [selectedCompetencia, latestCheckpoint, savedClosing, totals.faturamento]);
+  }, [
+    selectedCompetencia,
+    latestCheckpoint,
+    savedClosing,
+    totals.faturamento,
+    totals.zeuRecoveredMonthTotal,
+    interSummary.shoppbudToInter,
+    interSummary.pagbankToInter,
+    interSummary.zeuGrossToInter,
+    autoAdvances,
+  ]);
 
   const grossSales = parseBRL(grossInput);
-  const shoppbudAvail = parseBRL(shoppbudAvailInput);
-  const pagbankBalance = parseBRL(pagbankInput);
-  const netReceived = Number((shoppbudAvail + pagbankBalance).toFixed(2));
-  const retentionBRL = Number(Math.max(0, grossSales - netReceived).toFixed(2));
-  const retentionPct =
-    grossSales > 0 ? Number(((1 - netReceived / grossSales) * 100).toFixed(2)) : 0;
+  const shoppbudEntry = parseBRL(shoppbudAvailInput);
+  const pagbankEntry = parseBRL(pagbankInput);
+  const netReceived = Number((shoppbudEntry + pagbankEntry).toFixed(2));
+  // Pure Shoppbud retention: 1 - (Shoppbud / Venda Bruta Shoppbud) — NEVER mixes PagBank or Zeu!
+  const shoppbudRetentionBRL = Number(Math.max(0, grossSales - shoppbudEntry).toFixed(2));
+  const shoppbudRetentionPct =
+    grossSales > 0 ? Number(((1 - shoppbudEntry / grossSales) * 100).toFixed(2)) : 0;
 
-  const extraZeu = parseBRL(extraZeuInput);
-  const zeuSplit = computeZeuRecoverySplit(
-    Math.max(extraZeu, totals.zeuRecoveredMonthTotal)
-  );
+  const zeuGrossVal = parseBRL(extraZeuInput);
+  const zeuSplit = computeZeuRecoverySplit(zeuGrossVal);
   const zeuNetCash = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
 
   const totalDespesasCiclo = totals.totalContasPagar;
   const totalEntradasLiquidas = Number((netReceived + zeuNetCash).toFixed(2));
   const netProfit = Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
-  const positiveProfit = Math.max(0, netProfit);
-  const masterShare70 = Number((positiveProfit * 0.7).toFixed(2));
-  const evandroShare30 = Number((positiveProfit * 0.3).toFixed(2));
+  const hasProfit = netProfit > 0;
+  const masterShare70 = hasProfit ? Number((netProfit * 0.7).toFixed(2)) : 0;
+  const evandroShare30 = hasProfit ? Number((netProfit * 0.3).toFixed(2)) : 0;
+  const evandroAdvances = Math.max(0, parseBRL(advancesInput));
+  const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
+
+  const liveReportSnapshot = useMemo(
+    () =>
+      buildEvandroAccountabilitySnapshot(db, selectedCompetencia, {
+        grossSalesShoppbud: grossSales,
+        shoppbudEntry,
+        pagbankEntry,
+        zeuGross: zeuGrossVal,
+        evandroAdvances,
+        includeEvolution3Cycles,
+        emittedBy: currentUserEmail,
+      }),
+    [
+      db,
+      selectedCompetencia,
+      grossSales,
+      shoppbudEntry,
+      pagbankEntry,
+      zeuGrossVal,
+      evandroAdvances,
+      includeEvolution3Cycles,
+      currentUserEmail,
+    ]
+  );
 
   const handleSaveAndLock = (lockAfterSave: boolean) => {
     if (lockAfterSave && cycleDuplicatePairs.length > 0) {
@@ -186,14 +247,17 @@ export function FechamentoConfigTab({
       salesCompetencia: addMonthsToCompetencia(selectedCompetencia, -1),
       grossSales: Number(grossSales.toFixed(2)),
       netReceived,
-      shoppbudAvailable: Number(shoppbudAvail.toFixed(2)),
-      pagbankBalance: Number(pagbankBalance.toFixed(2)),
-      franchiseCostBRL: retentionBRL,
-      franchiseCostPct: retentionPct,
+      shoppbudAvailable: Number(shoppbudEntry.toFixed(2)),
+      pagbankBalance: Number(pagbankEntry.toFixed(2)),
+      interShoppbudTotal: interSummary.shoppbudToInter,
+      interPagBankTotal: interSummary.pagbankToInter,
+      interZeuGrossTotal: interSummary.zeuGrossToInter,
+      franchiseCostBRL: shoppbudRetentionBRL,
+      franchiseCostPct: shoppbudRetentionPct,
       expectedRetentionPct: savedClosing?.expectedRetentionPct ?? 18,
       otherReceipts: savedClosing?.otherReceipts || [],
       otherReceiptsTotal: savedClosing?.otherReceiptsTotal || 0,
-      extraRecoveredByZeu: Number(extraZeu.toFixed(2)),
+      extraRecoveredByZeu: Number(zeuGrossVal.toFixed(2)),
       totalRecoveredByZeu: zeuSplit.totalRecovered,
       zeuCommission20: zeuSplit.zeuCommission20,
       restock50: zeuSplit.restock50,
@@ -207,6 +271,8 @@ export function FechamentoConfigTab({
       netProfit,
       masterShare70,
       evandroProLabore30: evandroShare30,
+      evandroAdvances: Number(evandroAdvances.toFixed(2)),
+      evandroFinalToReceive,
       cycleLocked: lockAfterSave ? true : cycleLocked,
       lockedAt: lockAfterSave ? nowIso : savedClosing?.lockedAt,
       lockedBy: lockAfterSave ? currentUserEmail : savedClosing?.lockedBy,
@@ -216,6 +282,10 @@ export function FechamentoConfigTab({
     };
 
     onSaveClosing(record);
+    onSaveReportSnapshot({
+      ...liveReportSnapshot,
+      status: lockAfterSave || cycleLocked ? 'Consolidado' : 'Prévia',
+    });
     if (lockAfterSave) {
       onToggleCycleLock(selectedCompetencia, true);
     }
@@ -230,7 +300,7 @@ export function FechamentoConfigTab({
   return (
     <div className="space-y-4">
       {/* Header + Month Selector */}
-      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center justify-between sm:justify-start gap-2">
           <button
             type="button"
@@ -246,7 +316,7 @@ export function FechamentoConfigTab({
               <span>Fechamento — {formatCompetenciaLong(selectedCompetencia)}</span>
             </h1>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Consolidação do ciclo, regra 70/30, trava do ciclo, categorias e backup
+              Consolidação do ciclo, regra 70/30, Prestação de Contas Evandro, categorias e backup
             </p>
           </div>
           <button
@@ -281,7 +351,7 @@ export function FechamentoConfigTab({
 
       {/* Anti-Duplicity Audit Before Closing */}
       {cycleDuplicatePairs.length > 0 && (
-        <section className="rounded-2xl border-2 border-[#B45309]/50 dark:border-[#F59E0B]/50 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 p-4 space-y-3">
+        <section className="print:hidden rounded-2xl border-2 border-[#B45309]/50 dark:border-[#F59E0B]/50 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 p-4 space-y-3">
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="w-5 h-5 text-[#B45309] dark:text-[#F59E0B] shrink-0 mt-0.5" />
             <div>
@@ -307,8 +377,8 @@ export function FechamentoConfigTab({
                   </p>
                   <p className="text-[#475569] dark:text-[#94A3B8]">
                     {formatISOToBR(pair.incomingTx.purchaseDate)} ·{' '}
-                    {getPaymentChannelLabel(pair.incomingTx)} · Similar a "{pair.existingTx.description}" (
-                    {formatISOToBR(pair.existingTx.purchaseDate)})
+                    {getPaymentChannelLabel(pair.incomingTx)} · Similar a "
+                    {pair.existingTx.description}" ({formatISOToBR(pair.existingTx.purchaseDate)})
                   </p>
                 </div>
                 <button
@@ -326,11 +396,11 @@ export function FechamentoConfigTab({
       )}
 
       {/* Cycle Consolidation + 70/30 Division */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      <div className="print:hidden grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Entradas do Ciclo & Retenção Efetiva
+              Entradas no Inter & Retenção Shoppbud
             </h2>
             {cycleLocked ? (
               <span className="inline-flex items-center gap-1 text-xs font-bold text-[#047857] dark:text-[#10B981]">
@@ -364,7 +434,7 @@ export function FechamentoConfigTab({
 
             <label className="space-y-1">
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Disponível Shoppbud
+                Shoppbud → Inter (ou disp.)
               </span>
               <input
                 type="text"
@@ -379,7 +449,7 @@ export function FechamentoConfigTab({
 
             <label className="space-y-1">
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Saldo PagBank (Pix + PWA)
+                PagBank → Inter
               </span>
               <input
                 type="text"
@@ -393,10 +463,10 @@ export function FechamentoConfigTab({
             </label>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <label className="space-y-1">
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Recuperação Zeu (opcional — 20% / 50% / 30%)
+                Zeu → Inter Bruto (50/20/30)
               </span>
               <input
                 type="text"
@@ -411,6 +481,21 @@ export function FechamentoConfigTab({
 
             <label className="space-y-1">
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Adiantamentos / Acertos Evandro
+              </span>
+              <input
+                type="text"
+                inputMode="decimal"
+                disabled={cycleLocked}
+                value={advancesInput}
+                onChange={(e) => setAdvancesInput(e.target.value)}
+                placeholder="R$ 0,00"
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
                 Observações do fechamento
               </span>
               <input
@@ -418,7 +503,7 @@ export function FechamentoConfigTab({
                 disabled={cycleLocked}
                 value={notesInput}
                 onChange={(e) => setNotesInput(e.target.value)}
-                placeholder="Ex.: Conferido com extrato PagBank"
+                placeholder="Ex.: Conferido com extrato Inter"
                 className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
               />
             </label>
@@ -426,15 +511,15 @@ export function FechamentoConfigTab({
 
           <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Total Líquido</p>
+              <p className="text-[#475569] dark:text-[#94A3B8]">Inter (Shop. + PagB.)</p>
               <p className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
                 {formatMoney(netReceived, hideValues)}
               </p>
             </div>
             <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Retenção Efetiva</p>
+              <p className="text-[#475569] dark:text-[#94A3B8]">Ret. Shoppbud (pura)</p>
               <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {hideValues ? '••%' : `${retentionPct.toFixed(1).replace('.', ',')}%`}
+                {hideValues ? '••%' : `${shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
               </p>
             </div>
             <div>
@@ -464,7 +549,9 @@ export function FechamentoConfigTab({
 
           <div className="space-y-2 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-[#475569] dark:text-[#94A3B8]">Entradas líquidas no ciclo</span>
+              <span className="text-[#475569] dark:text-[#94A3B8]">
+                Entradas líquidas (Inter + Zeu 80%)
+              </span>
               <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
                 {formatMoney(totalEntradasLiquidas, hideValues)}
               </span>
@@ -477,11 +564,11 @@ export function FechamentoConfigTab({
             </div>
             <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between">
               <span className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Lucro Líquido do Ciclo
+                Resultado Líquido do Ciclo
               </span>
               <span
                 className={`text-xl font-extrabold num-value ${
-                  netProfit >= 0
+                  hasProfit
                     ? 'text-[#047857] dark:text-[#10B981]'
                     : 'text-[#B91C1C] dark:text-[#EF4444]'
                 }`}
@@ -491,11 +578,18 @@ export function FechamentoConfigTab({
             </div>
           </div>
 
+          {!hasProfit && (
+            <div className="p-2.5 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D] text-xs font-bold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Sem lucro no mês — pró-labore R$ 0,00</span>
+            </div>
+          )}
+
           {/* 70 / 30 Split Cards */}
           <div className="grid grid-cols-2 gap-2.5">
             <div className="rounded-xl bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3">
               <p className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                70% Loja / Master
+                70% InHouse Palm Ville
               </p>
               <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                 {formatMoney(masterShare70, hideValues)}
@@ -503,7 +597,7 @@ export function FechamentoConfigTab({
             </div>
             <div className="rounded-xl bg-[#047857]/8 dark:bg-[#10B981]/12 border border-[#047857]/25 dark:border-[#10B981]/30 p-3">
               <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981]">
-                30% Evandro (Pró-labore)
+                30% Evandro (Final {formatMoney(evandroFinalToReceive, hideValues)})
               </p>
               <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                 {formatMoney(evandroShare30, hideValues)}
@@ -556,8 +650,19 @@ export function FechamentoConfigTab({
         </section>
       </div>
 
+      {/* Relatório de Prestação de Contas — Evandro (WhatsApp e PDF A4) */}
+      <EvandroAccountabilityReport
+        snapshot={liveReportSnapshot}
+        savedSnapshot={savedReportSnapshot}
+        includeEvolution3Cycles={includeEvolution3Cycles}
+        onToggleEvolution3Cycles={setIncludeEvolution3Cycles}
+        hideValues={hideValues}
+        onSaveSnapshot={onSaveReportSnapshot}
+        onNotify={onNotify}
+      />
+
       {/* Inline Categorias & Migração Segura (Master-only) */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5">
+      <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5">
         <CategoryManagerSection
           db={db}
           hideValues={hideValues}

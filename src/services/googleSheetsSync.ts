@@ -11,7 +11,10 @@ import {
   type CreditCardConfig,
   type CustomerRecoveryEntry,
   type CycleOtherReceipt,
+  type EvandroReportSnapshot,
   type FinanceTransaction,
+  type InterTransferEntry,
+  type InterTransferOrigin,
   type LocalFinanceDB,
   type MonthlyClosingRecord,
   type MonthlyPaymentTemplateItem,
@@ -1187,6 +1190,10 @@ export async function pullFromGoogleSheets(
   const remoteQuickSuggestions: string[] = [];
   const remoteCategories: CategoryConfig[] = [];
   const remoteCheckpoints: CashflowCheckpoint[] = [];
+  const remoteInterTransfers: InterTransferEntry[] = [];
+  const remoteReportSnapshots: Record<string, EvandroReportSnapshot> = overwriteLocal
+    ? {}
+    : { ...(localDb.reportSnapshots || {}) };
   const remoteLockedCycles: Record<string, { lockedAt: string; lockedBy: string }> = overwriteLocal
     ? {}
     : { ...(localDb.lockedCycles || {}) };
@@ -1348,9 +1355,10 @@ export async function pullFromGoogleSheets(
       const [pagbankRaw, recordedByRaw] = (row[5] || '').split('|');
       const pagbank = parseBRL(pagbankRaw);
       const totalNetCycle = Number((avail + pagbank).toFixed(2));
-      const retentionAmount = Number(Math.max(0, gross - totalNetCycle).toFixed(2));
+      // Pure Shoppbud retention: 1 - (availableShoppbud / grossSalesShoppbud)
+      const retentionAmount = Number(Math.max(0, gross - avail).toFixed(2));
       const retentionPct =
-        gross > 0 ? Number(((1 - totalNetCycle / gross) * 100).toFixed(2)) : 0;
+        gross > 0 ? Number(((1 - avail / gross) * 100).toFixed(2)) : 0;
       remoteCheckpoints.push({
         id,
         competencia: comp,
@@ -1363,6 +1371,42 @@ export async function pullFromGoogleSheets(
         retentionPct,
         recordedBy: (recordedByRaw || '').trim() || undefined,
       });
+    } else if (section === 'ENTRADA_INTER') {
+      const id = (row[1] || '').trim() || generateId('TRF');
+      const [compPart, datePart] = (row[2] || '').replace(/^'/, '').split('|');
+      const comp = (compPart || '').trim();
+      const rawOrigin = (row[3] || '').trim();
+      const grossAmount = parseBRL(row[4]);
+      if (!/^\d{4}-\d{2}$/.test(comp) || grossAmount <= 0) continue;
+      const origin: InterTransferOrigin =
+        rawOrigin === 'Shoppbud -> Inter' ||
+        rawOrigin === 'Zeu -> Inter' ||
+        rawOrigin === 'PagBank -> Inter'
+          ? rawOrigin
+          : 'PagBank -> Inter';
+      const [notePart, createdByPart, updatedAtPart] = (row[5] || '').split('|');
+      remoteInterTransfers.push({
+        id,
+        competencia: comp,
+        date: normalizeToISODate(datePart) || `${comp}-01`,
+        origin,
+        grossAmount: Number(grossAmount.toFixed(2)),
+        note: (notePart || '').trim() || undefined,
+        createdBy: (createdByPart || '').trim() || undefined,
+        updatedAt: (updatedAtPart || '').trim() || undefined,
+      });
+    } else if (section === 'RELATORIO_EVANDRO') {
+      const comp = (row[1] || '').trim().replace(/^'/, '');
+      const jsonPayload = (row[4] || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(comp) || !jsonPayload) continue;
+      try {
+        const parsedSnap = JSON.parse(jsonPayload) as EvandroReportSnapshot;
+        if (parsedSnap && parsedSnap.competencia === comp) {
+          remoteReportSnapshots[comp] = parsedSnap;
+        }
+      } catch {
+        // Ignore malformed snapshot JSON
+      }
     } else if (section === 'CICLO_TRAVADO') {
       const comp = (row[1] || '').trim().replace(/^'/, '');
       if (!/^\d{4}-\d{2}$/.test(comp)) continue;
@@ -1452,6 +1496,12 @@ export async function pullFromGoogleSheets(
   }
   for (const cp of remoteCheckpoints) cpById.set(cp.id, cp);
 
+  const trfById = new Map<string, InterTransferEntry>();
+  if (!overwriteLocal) {
+    for (const trf of localDb.interTransfers || []) trfById.set(trf.id, trf);
+  }
+  for (const trf of remoteInterTransfers) trfById.set(trf.id, trf);
+
   const mergedDb: LocalFinanceDB = {
     ...localDb,
     authorizedUsers: mergedUsers,
@@ -1461,6 +1511,8 @@ export async function pullFromGoogleSheets(
     checkpoints: Array.from(cpById.values()).sort((a, b) =>
       b.recordedAt.localeCompare(a.recordedAt)
     ),
+    interTransfers: Array.from(trfById.values()).sort((a, b) => b.date.localeCompare(a.date)),
+    reportSnapshots: remoteReportSnapshots,
     lockedCycles: remoteLockedCycles,
     shoppbudByMonth: remoteShoppbud,
     monthlyPaymentTemplates:
@@ -1651,6 +1703,22 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
       cp.grossSalesShoppbud,
       cp.availableShoppbud,
       `${cp.pagbankBalance}|${cp.recordedBy || ''}`,
+    ]),
+    ...(db.interTransfers || []).map((trf) => [
+      'ENTRADA_INTER',
+      trf.id,
+      `'${trf.competencia}|${trf.date}`,
+      trf.origin,
+      trf.grossAmount,
+      `${(trf.note || '').replace(/\|/g, ' ')}|${trf.createdBy || ''}|${trf.updatedAt || ''}`,
+    ]),
+    ...Object.values(db.reportSnapshots || {}).map((snap) => [
+      'RELATORIO_EVANDRO',
+      `'${snap.competencia}`,
+      snap.status,
+      snap.emittedAt,
+      JSON.stringify(snap),
+      snap.emittedBy || '',
     ]),
     ...Object.entries(db.lockedCycles || {}).map(([comp, lock]) => [
       'CICLO_TRAVADO',

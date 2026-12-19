@@ -25,7 +25,10 @@ import type {
   CreditCardConfig,
   DisplayMode,
   DuplicateConflictPair,
+  EvandroReportSnapshot,
   FinanceTransaction,
+  InterTransferDuplicatePair,
+  InterTransferEntry,
   LocalFinanceDB,
   MainTab,
   MonthlyClosingRecord,
@@ -69,6 +72,7 @@ import {
   DB_STORAGE_KEY,
   enqueuePendingSync,
   findPotentialDuplicates,
+  findPotentialTransferDuplicates,
   loadLocalDB,
   migrateCategoryRecords,
   saveLocalDB,
@@ -78,7 +82,7 @@ import { FluxoCaixaTab } from './components/FluxoCaixaTab';
 import { FaturasCartoesTab } from './components/FaturasCartoesTab';
 import { BoletosPixTab } from './components/BoletosPixTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
-import { DuplicateConflictModal } from './components/DuplicateConflictModal';
+import { DuplicateConflictModal, TransferDuplicateModal } from './components/DuplicateConflictModal';
 import { GuideModal } from './components/GuideModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SyncConfirmModal } from './components/SyncConfirmModal';
@@ -223,6 +227,8 @@ export default function App() {
   const [pendingDuplicateBatch, setPendingDuplicateBatch] = useState<PendingDuplicateBatch | null>(
     null
   );
+  const [pendingTransferConflict, setPendingTransferConflict] =
+    useState<InterTransferDuplicatePair | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [isFirstGuideVisit, setIsFirstGuideVisit] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -516,6 +522,7 @@ export default function App() {
     setMobileMenuOpen(false);
     setSyncModalOpen(false);
     setPendingDuplicateBatch(null);
+    setPendingTransferConflict(null);
     setActiveTab('fluxo');
   };
 
@@ -1362,6 +1369,123 @@ export default function App() {
     }
   };
 
+  const commitAddInterTransfer = (entry: InterTransferEntry) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          interTransfers: [entry, ...(dbRef.current.interTransfers || [])],
+        },
+        actor,
+        'Entrada no Banco Inter registrada',
+        `${entry.origin} · R$ ${entry.grossAmount.toFixed(2)} (${entry.competencia})`
+      ),
+      'transfer',
+      `${entry.origin} ${entry.competencia}`
+    );
+    setDb(nextDb);
+    notify(`Entrada "${entry.origin}" registrada no Banco Inter.`);
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleRequestAddInterTransfer = (entry: InterTransferEntry) => {
+    if (accessStatus.role !== 'master') return;
+    const conflicts = findPotentialTransferDuplicates(dbRef.current.interTransfers || [], entry);
+    if (conflicts.length > 0) {
+      setPendingTransferConflict(conflicts[0]);
+      return;
+    }
+    commitAddInterTransfer(entry);
+  };
+
+  const handleResolveTransferDuplicate = (keepBoth: boolean) => {
+    const conflict = pendingTransferConflict;
+    setPendingTransferConflict(null);
+    if (!conflict) return;
+    if (!keepBoth) {
+      notify('Entrada duplicada ignorada. Nenhum registro gravado.', 'warning');
+      return;
+    }
+    commitAddInterTransfer(conflict.incoming);
+  };
+
+  const handleUpdateInterTransfer = (entry: InterTransferEntry) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          interTransfers: (dbRef.current.interTransfers || []).map((t) =>
+            t.id === entry.id ? entry : t
+          ),
+        },
+        actor,
+        'Entrada no Banco Inter atualizada',
+        `${entry.origin} · R$ ${entry.grossAmount.toFixed(2)} (${entry.competencia})`
+      ),
+      'transfer',
+      `Edição ${entry.origin}`
+    );
+    setDb(nextDb);
+    notify('Entrada no Banco Inter atualizada.');
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleDeleteInterTransfer = (transferId: string) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          interTransfers: (dbRef.current.interTransfers || []).filter((t) => t.id !== transferId),
+        },
+        actor,
+        'Entrada no Banco Inter removida',
+        transferId
+      ),
+      'transfer',
+      'Entrada removida'
+    );
+    setDb(nextDb);
+    notify('Entrada removida do extrato do Inter.');
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleSaveReportSnapshot = (snapshot: EvandroReportSnapshot) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nextDb = enqueuePendingSync(
+      appendAuditLog(
+        {
+          ...dbRef.current,
+          reportSnapshots: {
+            ...(dbRef.current.reportSnapshots || {}),
+            [snapshot.competencia]: snapshot,
+          },
+        },
+        actor,
+        'Snapshot Prestação de Contas Evandro salvo',
+        `${snapshot.competencia} (${snapshot.status})`
+      ),
+      'report',
+      `Relatório Evandro ${snapshot.competencia}`
+    );
+    setDb(nextDb);
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
   const handleToggleCycleLock = (competencia: string, lock: boolean) => {
     if (accessStatus.role !== 'master') return;
     const actor = session?.email || 'master';
@@ -1774,6 +1898,13 @@ export default function App() {
             ? parsed.categories
             : prev.categories,
         checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : prev.checkpoints,
+        interTransfers: Array.isArray(parsed.interTransfers)
+          ? parsed.interTransfers
+          : prev.interTransfers,
+        reportSnapshots:
+          parsed.reportSnapshots && typeof parsed.reportSnapshots === 'object'
+            ? parsed.reportSnapshots
+            : prev.reportSnapshots,
         lockedCycles: parsed.lockedCycles || prev.lockedCycles,
         quickSuggestions:
           Array.isArray(parsed.quickSuggestions) && parsed.quickSuggestions.length > 0
@@ -1861,7 +1992,7 @@ export default function App() {
   return (
     <div className="min-h-screen w-full max-w-full bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#0F172A] dark:text-[#F8FAFC] flex flex-col">
       {/* FIXED Top Header — Never has overflow-hidden ancestors */}
-      <header className="fixed top-0 inset-x-0 z-40 bg-white/95 dark:bg-[#141B29]/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-[#243044]">
+      <header className="print:hidden fixed top-0 inset-x-0 z-40 bg-white/95 dark:bg-[#141B29]/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-[#243044]">
         {/* Mobile Compact Header (< md, or forced when displayMode === 'compact'): ONLY "InHouse" + Sync dot (+ discreet pending count) + ? + Gear */}
         <div
           className={`${
@@ -2077,7 +2208,7 @@ export default function App() {
       >
         {/* Subtle Banner when Master is actively previewing Usuário (Evandro) mode */}
         {accessStatus.role === 'master' && previewAsSecundario && (
-          <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-[#0284C7]/10 dark:bg-[#38BDF8]/12 border border-[#0284C7]/25 dark:border-[#38BDF8]/25 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="print:hidden mb-4 px-3.5 py-2.5 rounded-xl bg-[#0284C7]/10 dark:bg-[#38BDF8]/12 border border-[#0284C7]/25 dark:border-[#38BDF8]/25 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-[#0284C7] dark:text-[#38BDF8]">
               Visualizando como Usuário / Evandro (apenas Teto de Reposição e lançamentos operacionais)
             </span>
@@ -2092,7 +2223,7 @@ export default function App() {
         )}
 
         {justResetCache && (
-          <div className="mb-4 p-4 rounded-2xl bg-white dark:bg-[#141B29] border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="print:hidden mb-4 p-4 rounded-2xl bg-white dark:bg-[#141B29] border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-0.5">
               <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                 Cache local zerado com sucesso
@@ -2130,7 +2261,7 @@ export default function App() {
         {toast && (
           <div
             role="status"
-            className={`mb-4 px-4 py-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-between gap-3 ${
+            className={`print:hidden mb-4 px-4 py-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-between gap-3 ${
               toastTone === 'warning'
                 ? 'bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17]'
                 : 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
@@ -2159,6 +2290,9 @@ export default function App() {
             hideValues={hideValues}
             onAddCheckpoint={handleAddCheckpoint}
             onDeleteCheckpoint={handleDeleteCheckpoint}
+            onRequestAddInterTransfer={handleRequestAddInterTransfer}
+            onUpdateInterTransfer={handleUpdateInterTransfer}
+            onDeleteInterTransfer={handleDeleteInterTransfer}
             onUpdateShoppbud={handleUpdateShoppbud}
             onNavigateTab={setActiveTab}
             onNotify={notify}
@@ -2212,6 +2346,7 @@ export default function App() {
             hideValues={hideValues}
             isSyncing={isSyncing}
             onSaveClosing={handleSaveClosing}
+            onSaveReportSnapshot={handleSaveReportSnapshot}
             onToggleCycleLock={handleToggleCycleLock}
             onTrashDuplicate={handleTrashDuplicate}
             onSaveCategories={handleSaveCategories}
@@ -2226,7 +2361,7 @@ export default function App() {
       {/* FIXED Mobile Bottom Bar — Thumb-zone navigation (Master: 5 slots; Usuário: 4 slots) */}
       <nav
         aria-label="Navegação inferior"
-        className={`${
+        className={`print:hidden ${
           isCompactMode ? 'block' : 'md:hidden'
         } fixed bottom-0 inset-x-0 z-50 bg-white dark:bg-[#141B29] border-t border-[#E2E8F0] dark:border-[#243044] pb-[env(safe-area-inset-bottom)]`}
       >
@@ -2339,13 +2474,21 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      {/* Global Anti-Duplicity Comparison Modal */}
+      {/* Global Anti-Duplicity Comparison Modals (Transactions + Inter Transfers) */}
       <DuplicateConflictModal
         open={Boolean(pendingDuplicateBatch && pendingDuplicateBatch.conflicts.length > 0)}
         conflicts={pendingDuplicateBatch?.conflicts || []}
         hideValues={hideValues}
         onClose={() => setPendingDuplicateBatch(null)}
         onResolve={handleResolveDuplicateBatch}
+      />
+
+      <TransferDuplicateModal
+        open={Boolean(pendingTransferConflict)}
+        conflict={pendingTransferConflict}
+        hideValues={hideValues}
+        onClose={() => setPendingTransferConflict(null)}
+        onResolve={handleResolveTransferDuplicate}
       />
 
       {/* Quick Guide Modal */}
