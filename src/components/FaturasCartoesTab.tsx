@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -28,6 +29,7 @@ import {
 import {
   buildTransactionsFromImportedInvoice,
   computeCardFirstCompetencia,
+  computeNextCycleOperationalSummary,
   computeRestockCeilingSummary,
   createCardPurchaseTransactions,
   getActiveCards,
@@ -39,6 +41,8 @@ import {
   inferCategoryAndSubcategory,
   isCycleLocked,
 } from '../storage/localDb';
+import type { ThemeMode } from '../hooks/useTheme';
+import { CardsRecurringChart } from './CardsRecurringChart';
 import {
   extractTextFromInvoiceFile,
   parseInvoiceStatement,
@@ -61,6 +65,7 @@ interface FaturasCartoesTabProps {
   onChangeCompetencia: (comp: string) => void;
   selectedPaymentFilter: OfficialPaymentFilter;
   onChangePaymentFilter: (filter: OfficialPaymentFilter) => void;
+  theme: ThemeMode;
   hideValues: boolean;
   onRequestAddTransactions: (
     txs: FinanceTransaction[],
@@ -81,6 +86,7 @@ export function FaturasCartoesTab({
   onChangeCompetencia,
   selectedPaymentFilter,
   onChangePaymentFilter,
+  theme,
   hideValues,
   onRequestAddTransactions,
   onToggleChecked,
@@ -97,6 +103,10 @@ export function FaturasCartoesTab({
   );
   const restockSummary = useMemo(
     () => computeRestockCeilingSummary(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+  const nextCycleOps = useMemo(
+    () => computeNextCycleOperationalSummary(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
 
@@ -404,6 +414,56 @@ export function FaturasCartoesTab({
         </div>
       </div>
 
+      {/* Discreet Operational Summary — Compromissos do Próximo Ciclo (Usuário / Evandro ONLY) */}
+      {!isMaster && (
+        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <h2 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+              <CalendarClock className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6]" />
+              <span>
+                Compromissos do Próximo Ciclo ({formatCompetenciaShort(nextCycleOps.nextCompetencia)})
+              </span>
+            </h2>
+            <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Margem estimada para compra:{' '}
+              {restockSummary.hasActiveCeiling ? (
+                <strong
+                  className={`num-value ${
+                    restockSummary.disponivelReposicao < 0
+                      ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                      : 'text-[#047857] dark:text-[#10B981]'
+                  }`}
+                >
+                  {formatMoney(restockSummary.disponivelReposicao, hideValues)}
+                </strong>
+              ) : (
+                <strong className="text-[#475569] dark:text-[#94A3B8]">
+                  Aguardando definição do Master
+                </strong>
+              )}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[#475569] dark:text-[#94A3B8]">
+                Parcelas futuras dos cartões ({nextCycleOps.futureCardInstallmentsCount})
+              </span>
+              <strong className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+                {formatMoney(nextCycleOps.futureCardInstallmentsTotal, hideValues)}
+              </strong>
+            </div>
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[#475569] dark:text-[#94A3B8]">
+                Recorrentes mensais previstos ({nextCycleOps.nextCycleRecurringCount})
+              </span>
+              <strong className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+                {formatMoney(nextCycleOps.nextCycleRecurringTotal, hideValues)}
+              </strong>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Per-Card Summary Strip (Master sees full totals; Usuário sees operational card counts/totals) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {activeCards.slice(0, 3).map((card) => {
@@ -442,6 +502,17 @@ export function FaturasCartoesTab({
           );
         })}
       </div>
+
+      {/* Master-Only Comparison Chart: Faturas por Cartão × Recorrentes (Ciclo Atual vs. Próximo) */}
+      {isMaster && (
+        <CardsRecurringChart
+          db={db}
+          selectedCompetencia={selectedCompetencia}
+          onChangeCompetencia={onChangeCompetencia}
+          theme={theme}
+          hideValues={hideValues}
+        />
+      )}
 
       {/* Desktop 2-column layout: Fast Card Launch Form + Card Transactions List */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">

@@ -2419,6 +2419,7 @@ export function createCashflowCheckpoint(params: {
   grossSalesShoppbud: number;
   availableShoppbud: number;
   pagbankBalance: number;
+  recordedAt?: string;
   recordedBy?: string;
 }): CashflowCheckpoint {
   const gross = Math.max(0, Number(params.grossSalesShoppbud) || 0);
@@ -2433,7 +2434,7 @@ export function createCashflowCheckpoint(params: {
   return {
     id: generateId('CHK'),
     competencia: params.competencia,
-    recordedAt: new Date().toISOString(),
+    recordedAt: params.recordedAt || new Date().toISOString(),
     grossSalesShoppbud: Number(gross.toFixed(2)),
     availableShoppbud: Number(avail.toFixed(2)),
     pagbankBalance: Number(pagbank.toFixed(2)),
@@ -3362,4 +3363,206 @@ export function createDatedBackupSnapshot(db: LocalFinanceDB): {
     json: exportDBToJSON(db),
   };
 }
+
+/**
+ * Returns a descending-sorted list of selectable YYYY-MM cycles covering
+ * 18 historical months through +6 future months around the anchor cycle,
+ * plus any historical cycle already present in checkpoints, transfers, closings, or transactions.
+ */
+export function buildSelectableCycles(
+  db: LocalFinanceDB,
+  anchorCompetencia: string
+): string[] {
+  const set = new Set<string>();
+  const validAnchor = /^\d{4}-\d{2}$/.test(anchorCompetencia)
+    ? anchorCompetencia
+    : getCurrentCompetencia();
+  const todayComp = getCurrentCompetencia();
+
+  for (let offset = -18; offset <= 6; offset += 1) {
+    set.add(addMonthsToCompetencia(validAnchor, offset));
+    set.add(addMonthsToCompetencia(todayComp, offset));
+  }
+
+  for (const cp of db.checkpoints || []) {
+    if (/^\d{4}-\d{2}$/.test(cp.competencia)) set.add(cp.competencia);
+  }
+  for (const trf of db.interTransfers || []) {
+    if (/^\d{4}-\d{2}$/.test(trf.competencia)) set.add(trf.competencia);
+  }
+  for (const comp of Object.keys(db.monthlyClosings || {})) {
+    if (/^\d{4}-\d{2}$/.test(comp)) set.add(comp);
+  }
+  for (const tx of db.transactions || []) {
+    if (/^\d{4}-\d{2}$/.test(tx.competencia)) set.add(tx.competencia);
+  }
+
+  return Array.from(set).sort((a, b) => b.localeCompare(a));
+}
+
+export interface NextCycleOperationalSummary {
+  currentCompetencia: string;
+  nextCompetencia: string;
+  futureCardInstallmentsTotal: number;
+  futureCardInstallmentsCount: number;
+  nextCycleRecurringTotal: number;
+  nextCycleRecurringCount: number;
+  totalNextCycleCommitments: number;
+}
+
+/**
+ * Operational-safe aggregated summary of the NEXT cycle for Usuário / Evandro:
+ * ONLY exposes 2 aggregated totals — (1) future card installments (N vezes) and
+ * (2) expected monthly recurring Boletos/Pix total. Never leaks store bills list,
+ * cash balances, gross sales, retention, or 70/30.
+ */
+export function computeNextCycleOperationalSummary(
+  db: LocalFinanceDB,
+  currentCompetencia: string
+): NextCycleOperationalSummary {
+  const nextCompetencia = addMonthsToCompetencia(currentCompetencia, 1);
+
+  const nextCardTxs = getEffectiveTransactionsForCompetencia(db, nextCompetencia).filter(
+    (tx) => (tx.kind === 'cartao' || Boolean(tx.cardName)) && tx.totalInstallments > 1
+  );
+  const futureCardInstallmentsTotal = Number(
+    nextCardTxs.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)
+  );
+  const futureCardInstallmentsCount = nextCardTxs.length;
+
+  const nextBills = computeCycleBillsBreakdown(db, nextCompetencia);
+  const recurringItems = nextBills.items.filter((tx) => tx.isRecurring);
+  const nextCycleRecurringTotal = Number(
+    recurringItems.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)
+  );
+  const nextCycleRecurringCount = recurringItems.length;
+
+  return {
+    currentCompetencia,
+    nextCompetencia,
+    futureCardInstallmentsTotal,
+    futureCardInstallmentsCount,
+    nextCycleRecurringTotal,
+    nextCycleRecurringCount,
+    totalNextCycleCommitments: Number(
+      (futureCardInstallmentsTotal + nextCycleRecurringTotal).toFixed(2)
+    ),
+  };
+}
+
+export interface CardsAndRecurringComparisonRow {
+  key: string;
+  label: string;
+  shortLabel: string;
+  currentAmount: number;
+  currentCount: number;
+  nextAmount: number;
+  nextCount: number;
+  unitSingular: string;
+  unitPlural: string;
+}
+
+export interface CardsAndRecurringComparisonSummary {
+  currentCompetencia: string;
+  nextCompetencia: string;
+  rows: CardsAndRecurringComparisonRow[];
+  currentCardsTotal: number;
+  nextCardsTotal: number;
+  currentRecurringTotal: number;
+  nextRecurringTotal: number;
+  currentGrandTotal: number;
+  nextGrandTotal: number;
+  currentItemsCount: number;
+  nextItemsCount: number;
+}
+
+/**
+ * Master-only comparison between current cycle and next cycle for:
+ * Cartão Atacadão, Banco Inter, Cartão Evandro, and Recorrentes mensais (Boletos/Pix).
+ */
+export function computeCardsAndRecurringComparison(
+  db: LocalFinanceDB,
+  currentCompetencia: string
+): CardsAndRecurringComparisonSummary {
+  const nextCompetencia = addMonthsToCompetencia(currentCompetencia, 1);
+
+  const currentTxs = getEffectiveTransactionsForCompetencia(db, currentCompetencia);
+  const nextTxs = getEffectiveTransactionsForCompetencia(db, nextCompetencia);
+
+  const officialCards: Array<{ name: string; shortLabel: string }> = [
+    { name: 'Cartão Atacadão', shortLabel: 'Atacadão' },
+    { name: 'Banco Inter', shortLabel: 'Inter' },
+    { name: 'Cartão Evandro', shortLabel: 'Evandro' },
+  ];
+
+  const rows: CardsAndRecurringComparisonRow[] = officialCards.map((card) => {
+    const curMatches = currentTxs.filter(
+      (tx) => (tx.kind === 'cartao' || Boolean(tx.cardName)) && tx.cardName === card.name
+    );
+    const nxtMatches = nextTxs.filter(
+      (tx) => (tx.kind === 'cartao' || Boolean(tx.cardName)) && tx.cardName === card.name
+    );
+    return {
+      key: card.name,
+      label: card.name,
+      shortLabel: card.shortLabel,
+      currentAmount: Number(curMatches.reduce((sum, tx) => sum + tx.amount, 0).toFixed(2)),
+      currentCount: curMatches.length,
+      nextAmount: Number(nxtMatches.reduce((sum, tx) => sum + tx.amount, 0).toFixed(2)),
+      nextCount: nxtMatches.length,
+      unitSingular: 'parcela',
+      unitPlural: 'parcelas',
+    };
+  });
+
+  const curBills = computeCycleBillsBreakdown(db, currentCompetencia).items.filter(
+    (tx) => tx.isRecurring
+  );
+  const nxtBills = computeCycleBillsBreakdown(db, nextCompetencia).items.filter(
+    (tx) => tx.isRecurring
+  );
+
+  const currentRecurringTotal = Number(curBills.reduce((s, tx) => s + tx.amount, 0).toFixed(2));
+  const nextRecurringTotal = Number(nxtBills.reduce((s, tx) => s + tx.amount, 0).toFixed(2));
+
+  rows.push({
+    key: 'Recorrentes mensais',
+    label: 'Recorrentes mensais',
+    shortLabel: 'Recorrentes',
+    currentAmount: currentRecurringTotal,
+    currentCount: curBills.length,
+    nextAmount: nextRecurringTotal,
+    nextCount: nxtBills.length,
+    unitSingular: 'recorrente',
+    unitPlural: 'recorrentes',
+  });
+
+  const currentCardsTotal = Number(
+    rows
+      .slice(0, 3)
+      .reduce((s, r) => s + r.currentAmount, 0)
+      .toFixed(2)
+  );
+  const nextCardsTotal = Number(
+    rows
+      .slice(0, 3)
+      .reduce((s, r) => s + r.nextAmount, 0)
+      .toFixed(2)
+  );
+
+  return {
+    currentCompetencia,
+    nextCompetencia,
+    rows,
+    currentCardsTotal,
+    nextCardsTotal,
+    currentRecurringTotal,
+    nextRecurringTotal,
+    currentGrandTotal: Number((currentCardsTotal + currentRecurringTotal).toFixed(2)),
+    nextGrandTotal: Number((nextCardsTotal + nextRecurringTotal).toFixed(2)),
+    currentItemsCount: rows.reduce((s, r) => s + r.currentCount, 0),
+    nextItemsCount: rows.reduce((s, r) => s + r.nextCount, 0),
+  };
+}
+
 

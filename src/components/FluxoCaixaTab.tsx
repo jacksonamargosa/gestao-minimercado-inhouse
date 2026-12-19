@@ -43,9 +43,11 @@ import {
   type UserRole,
 } from '../types/finance';
 import {
+  buildSelectableCycles,
   computeInterCashSummary,
   computeMasterEvolutionSeries,
   computeMonthTotals,
+  computeNextCycleOperationalSummary,
   computeRestockCeilingSummary,
   computeZeuRecoverySplit,
   createCashflowCheckpoint,
@@ -150,8 +152,21 @@ export function FluxoCaixaTab({
     [selectedCompetencia]
   );
 
+  const selectableCycles = useMemo(
+    () => buildSelectableCycles(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
+  const nextCycleOps = useMemo(
+    () => computeNextCycleOperationalSummary(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
   // Checkpoint Modal State (Master-only)
   const [cpModalOpen, setCpModalOpen] = useState(false);
+  const [cpCompetencia, setCpCompetencia] = useState(selectedCompetencia);
+  const [cpDate, setCpDate] = useState(getTodayISO());
+  const [cpCycleMismatchConfirmed, setCpCycleMismatchConfirmed] = useState(false);
   const [grossInput, setGrossInput] = useState('');
   const [availInput, setAvailInput] = useState('');
   const [pagbankInput, setPagbankInput] = useState('');
@@ -163,6 +178,7 @@ export function FluxoCaixaTab({
   const [trfOrigin, setTrfOrigin] = useState<InterTransferOrigin>('PagBank -> Inter');
   const [trfAmount, setTrfAmount] = useState('');
   const [trfCompetencia, setTrfCompetencia] = useState(selectedCompetencia);
+  const [trfCycleMismatchConfirmed, setTrfCycleMismatchConfirmed] = useState(false);
   const [trfNote, setTrfNote] = useState('');
 
   // Manual Ceiling Editor (Master-only)
@@ -170,8 +186,19 @@ export function FluxoCaixaTab({
   const [manualCeilingInput, setManualCeilingInput] = useState('');
   const [safetyMarginInput, setSafetyMarginInput] = useState('10');
 
+  const cpDateComp = /^\d{4}-\d{2}/.test(cpDate) ? cpDate.slice(0, 7) : '';
+  const cpDateDiffersFromCycle = Boolean(cpDateComp && cpDateComp !== cpCompetencia);
+  const cpTargetLocked = isCycleLocked(db, cpCompetencia);
+
+  const trfDateComp = /^\d{4}-\d{2}/.test(trfDate) ? trfDate.slice(0, 7) : '';
+  const trfDateDiffersFromCycle = Boolean(trfDateComp && trfDateComp !== trfCompetencia);
+  const trfTargetLocked = isCycleLocked(db, trfCompetencia);
+
   const openCheckpointModal = () => {
     const latest = summary.latestCheckpoint;
+    setCpCompetencia(selectedCompetencia);
+    setCpDate(getTodayISO());
+    setCpCycleMismatchConfirmed(false);
     setGrossInput(latest ? latest.grossSalesShoppbud.toFixed(2).replace('.', ',') : '');
     setAvailInput(latest ? latest.availableShoppbud.toFixed(2).replace('.', ',') : '');
     setPagbankInput(latest ? latest.pagbankBalance.toFixed(2).replace('.', ',') : '');
@@ -180,6 +207,24 @@ export function FluxoCaixaTab({
 
   const handleSaveCheckpoint = (e: FormEvent) => {
     e.preventDefault();
+    if (!/^\d{4}-\d{2}$/.test(cpCompetencia)) {
+      onNotify('Selecione um ciclo de competência válido.', 'warning');
+      return;
+    }
+    if (isCycleLocked(db, cpCompetencia)) {
+      onNotify(
+        `O ciclo ${formatCompetenciaLong(cpCompetencia)} está travado. Selecione outro ciclo ou destrave no Fechamento.`,
+        'warning'
+      );
+      return;
+    }
+    if (cpDateDiffersFromCycle && !cpCycleMismatchConfirmed) {
+      onNotify(
+        'Confirme o aviso de que a data pertence a outro ciclo antes de salvar o checkpoint.',
+        'warning'
+      );
+      return;
+    }
     const gross = parseBRL(grossInput);
     const avail = parseBRL(availInput);
     const pagbank = parseBRL(pagbankInput);
@@ -187,22 +232,29 @@ export function FluxoCaixaTab({
       onNotify('Informe pelo menos um valor válido para registrar o checkpoint.', 'warning');
       return;
     }
+    const today = getTodayISO();
+    const recordedAt =
+      cpDate && cpDate !== today ? `${cpDate}T12:00:00.000Z` : new Date().toISOString();
     const cp = createCashflowCheckpoint({
-      competencia: selectedCompetencia,
+      competencia: cpCompetencia,
       grossSalesShoppbud: gross,
       availableShoppbud: avail,
       pagbankBalance: pagbank,
+      recordedAt,
       recordedBy: currentUserEmail,
     });
     onAddCheckpoint(cp);
     setCpModalOpen(false);
-    onNotify('Checkpoint Shoppbud registrado com sucesso.');
+    onNotify(
+      `Checkpoint Shoppbud registrado no ciclo ${formatCompetenciaLong(cpCompetencia)}.`
+    );
   };
 
   const openNewTransferModal = (defaultOrigin: InterTransferOrigin = 'PagBank -> Inter') => {
     setEditingTransferId(null);
     setTrfOrigin(defaultOrigin);
     setTrfCompetencia(selectedCompetencia);
+    setTrfCycleMismatchConfirmed(false);
     setTrfDate(
       defaultOrigin === 'Shoppbud -> Inter'
         ? `${selectedCompetencia}-01`
@@ -220,6 +272,7 @@ export function FluxoCaixaTab({
     setTrfOrigin(entry.origin);
     setTrfCompetencia(entry.competencia);
     setTrfDate(entry.date);
+    setTrfCycleMismatchConfirmed(false);
     setTrfAmount(entry.grossAmount.toFixed(2).replace('.', ','));
     setTrfNote(entry.note || '');
     setTransferModalOpen(true);
@@ -234,6 +287,20 @@ export function FluxoCaixaTab({
     }
     if (!/^\d{4}-\d{2}$/.test(trfCompetencia)) {
       onNotify('Informe um ciclo de competência válido (AAAA-MM).', 'warning');
+      return;
+    }
+    if (isCycleLocked(db, trfCompetencia)) {
+      onNotify(
+        `O ciclo ${formatCompetenciaLong(trfCompetencia)} está travado. Selecione outro ciclo ou destrave no Fechamento.`,
+        'warning'
+      );
+      return;
+    }
+    if (trfDateDiffersFromCycle && !trfCycleMismatchConfirmed) {
+      onNotify(
+        'Confirme o aviso de que a data pertence a outro ciclo antes de salvar a entrada.',
+        'warning'
+      );
       return;
     }
     const entry = createInterTransferEntry({
@@ -454,6 +521,68 @@ export function FluxoCaixaTab({
           </p>
         </section>
 
+        {/* Card Operacional: Compromissos do Próximo Ciclo (SOMENTE 2 totais agregados + Margem estimada) */}
+        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Compromissos do Próximo Ciclo
+              </h2>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Previsão agregada para {formatCompetenciaLong(nextCycleOps.nextCompetencia)}
+              </p>
+            </div>
+            <CalendarClock className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Parcelas futuras dos cartões
+              </p>
+              <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                {formatMoney(nextCycleOps.futureCardInstallmentsTotal, hideValues)}
+              </p>
+              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                {nextCycleOps.futureCardInstallmentsCount} parcela(s) de compras em Nx
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Recorrentes mensais previstos
+              </p>
+              <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                {formatMoney(nextCycleOps.nextCycleRecurringTotal, hideValues)}
+              </p>
+              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                Total previsto de Boletos e Pix
+              </p>
+            </div>
+          </div>
+
+          <div className="pt-2.5 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Margem estimada para compra
+            </span>
+            {summary.hasActiveCeiling ? (
+              <strong
+                className={`text-sm font-extrabold num-value ${
+                  summary.disponivelReposicao < 0
+                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                    : 'text-[#047857] dark:text-[#10B981]'
+                }`}
+              >
+                {formatMoney(summary.disponivelReposicao, hideValues)}
+              </strong>
+            ) : (
+              <span className="text-xs font-bold text-[#475569] dark:text-[#94A3B8]">
+                Aguardando definição do Master
+              </span>
+            )}
+          </div>
+        </section>
+
         {/* Simple Teto vs Consumido Chart */}
         <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
           <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -613,8 +742,7 @@ export function FluxoCaixaTab({
           <button
             type="button"
             onClick={() => openNewTransferModal('PagBank -> Inter')}
-            disabled={cycleLocked}
-            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
           >
             <ArrowDownLeft className="w-4 h-4 shrink-0" />
             <span>Entrada no Inter</span>
@@ -622,8 +750,7 @@ export function FluxoCaixaTab({
           <button
             type="button"
             onClick={openCheckpointModal}
-            disabled={cycleLocked}
-            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl border border-[#0057B8]/40 dark:border-[#3B82F6]/40 text-[#0057B8] dark:text-[#3B82F6] text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[#0057B8]/8 disabled:opacity-50 transition-colors"
+            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl border border-[#0057B8]/40 dark:border-[#3B82F6]/40 text-[#0057B8] dark:text-[#3B82F6] text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[#0057B8]/8 transition-colors"
           >
             <Plus className="w-4 h-4 shrink-0" />
             <span>Checkpoint Shoppbud</span>
@@ -1478,7 +1605,7 @@ export function FluxoCaixaTab({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block space-y-1">
                   <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                     Data da transferência
@@ -1487,7 +1614,10 @@ export function FluxoCaixaTab({
                     type="date"
                     required
                     value={trfDate}
-                    onChange={(e) => setTrfDate(e.target.value)}
+                    onChange={(e) => {
+                      setTrfDate(e.target.value);
+                      setTrfCycleMismatchConfirmed(false);
+                    }}
                     className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
                   />
                 </label>
@@ -1496,15 +1626,60 @@ export function FluxoCaixaTab({
                   <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                     Ciclo de competência
                   </span>
-                  <input
-                    type="month"
+                  <select
                     required
                     value={trfCompetencia}
-                    onChange={(e) => setTrfCompetencia(e.target.value)}
+                    onChange={(e) => {
+                      setTrfCompetencia(e.target.value);
+                      setTrfCycleMismatchConfirmed(false);
+                    }}
                     className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
-                  />
+                  >
+                    {Array.from(new Set([trfCompetencia, ...selectableCycles]))
+                      .sort((a, b) => b.localeCompare(a))
+                      .map((comp) => (
+                        <option key={comp} value={comp}>
+                          {formatCompetenciaLong(comp)}
+                        </option>
+                      ))}
+                  </select>
                 </label>
               </div>
+
+              {trfTargetLocked && (
+                <div className="rounded-xl bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 border border-[#B91C1C]/35 dark:border-[#EF4444]/35 p-3 text-xs font-semibold text-[#B91C1C] dark:text-[#FCA5A5] flex items-center gap-2">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>
+                    O ciclo {formatCompetenciaLong(trfCompetencia)} está travado. Selecione outro
+                    ciclo ou destrave na aba Fechamento.
+                  </span>
+                </div>
+              )}
+
+              {trfDateDiffersFromCycle && !trfTargetLocked && (
+                <div className="rounded-xl bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 dark:border-[#F59E0B]/40 p-3 space-y-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                  <div className="flex items-start gap-2 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309] dark:text-[#F59E0B]" />
+                    <span>
+                      A data informada ({formatISOToBR(trfDate)}) pertence a{' '}
+                      <strong>{formatCompetenciaLong(trfDateComp)}</strong>, diferente do ciclo
+                      selecionado (<strong>{formatCompetenciaLong(trfCompetencia)}</strong>).
+                    </span>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                    <input
+                      type="checkbox"
+                      checked={trfCycleMismatchConfirmed}
+                      onChange={(e) => setTrfCycleMismatchConfirmed(e.target.checked)}
+                      className="w-4 h-4 rounded accent-[#B45309] shrink-0"
+                    />
+                    <span>
+                      Confirmo lançar no ciclo {formatCompetenciaLong(trfCompetencia)} mesmo com
+                      data de {formatCompetenciaLong(trfDateComp)}
+                    </span>
+                  </label>
+                </div>
+              )}
 
               <label className="block space-y-1">
                 <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -1584,7 +1759,8 @@ export function FluxoCaixaTab({
               </button>
               <button
                 type="submit"
-                className="min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold"
+                disabled={trfTargetLocked || (trfDateDiffersFromCycle && !trfCycleMismatchConfirmed)}
+                className="min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {editingTransferId ? 'Salvar alterações' : 'Salvar entrada'}
               </button>
@@ -1616,8 +1792,8 @@ export function FluxoCaixaTab({
                   Checkpoint Shoppbud
                 </h2>
                 <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · Retenção calculada apenas
-                  sobre o Shoppbud
+                  Ciclo {formatCompetenciaLong(cpCompetencia)} · Retenção calculada apenas sobre o
+                  Shoppbud
                 </p>
               </div>
               <button
@@ -1630,7 +1806,84 @@ export function FluxoCaixaTab({
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+              {/* Explicit Competência Cycle Selector + Checkpoint Date */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Ciclo de Competência
+                  </span>
+                  <select
+                    required
+                    value={cpCompetencia}
+                    onChange={(e) => {
+                      setCpCompetencia(e.target.value);
+                      setCpCycleMismatchConfirmed(false);
+                    }}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {Array.from(new Set([cpCompetencia, ...selectableCycles]))
+                      .sort((a, b) => b.localeCompare(a))
+                      .map((comp) => (
+                        <option key={comp} value={comp}>
+                          {formatCompetenciaLong(comp)}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Data do checkpoint
+                  </span>
+                  <input
+                    type="date"
+                    required
+                    value={cpDate}
+                    onChange={(e) => {
+                      setCpDate(e.target.value);
+                      setCpCycleMismatchConfirmed(false);
+                    }}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+              </div>
+
+              {cpTargetLocked && (
+                <div className="rounded-xl bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 border border-[#B91C1C]/35 dark:border-[#EF4444]/35 p-3 text-xs font-semibold text-[#B91C1C] dark:text-[#FCA5A5] flex items-center gap-2">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>
+                    O ciclo {formatCompetenciaLong(cpCompetencia)} está travado. Selecione outro
+                    ciclo ou destrave na aba Fechamento.
+                  </span>
+                </div>
+              )}
+
+              {cpDateDiffersFromCycle && !cpTargetLocked && (
+                <div className="rounded-xl bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 dark:border-[#F59E0B]/40 p-3 space-y-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                  <div className="flex items-start gap-2 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309] dark:text-[#F59E0B]" />
+                    <span>
+                      A data informada ({formatISOToBR(cpDate)}) pertence a{' '}
+                      <strong>{formatCompetenciaLong(cpDateComp)}</strong>, diferente do ciclo
+                      selecionado (<strong>{formatCompetenciaLong(cpCompetencia)}</strong>).
+                    </span>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                    <input
+                      type="checkbox"
+                      checked={cpCycleMismatchConfirmed}
+                      onChange={(e) => setCpCycleMismatchConfirmed(e.target.checked)}
+                      className="w-4 h-4 rounded accent-[#B45309] shrink-0"
+                    />
+                    <span>
+                      Confirmo registrar no ciclo {formatCompetenciaLong(cpCompetencia)} mesmo com
+                      data de {formatCompetenciaLong(cpDateComp)}
+                    </span>
+                  </label>
+                </div>
+              )}
+
               <label className="block space-y-1">
                 <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                   1. Venda Bruta (Shoppbud)
@@ -1705,7 +1958,8 @@ export function FluxoCaixaTab({
               </button>
               <button
                 type="submit"
-                className="min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold"
+                disabled={cpTargetLocked || (cpDateDiffersFromCycle && !cpCycleMismatchConfirmed)}
+                className="min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Salvar Checkpoint
               </button>

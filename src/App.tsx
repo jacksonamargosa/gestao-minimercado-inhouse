@@ -2359,6 +2359,7 @@ export default function App() {
             onChangeCompetencia={setSelectedCompetencia}
             selectedPaymentFilter={selectedPaymentFilter}
             onChangePaymentFilter={setSelectedPaymentFilter}
+            theme={theme}
             hideValues={hideValues}
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
@@ -2390,6 +2391,7 @@ export default function App() {
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={setSelectedCompetencia}
+            theme={theme}
             hideValues={hideValues}
             isSyncing={isSyncing}
             pendingSyncCount={pendingSyncCount}

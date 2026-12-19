@@ -41,6 +41,8 @@ import {
   formatMoney,
   parseBRL,
 } from '../utils/format';
+import type { ThemeMode } from '../hooks/useTheme';
+import { CardsRecurringChart } from './CardsRecurringChart';
 import { CategoryManagerSection } from './CategoryManagerSection';
 import { EvandroAccountabilityReport } from './EvandroAccountabilityReport';
 
@@ -49,6 +51,7 @@ interface FechamentoConfigTabProps {
   currentUserEmail: string;
   selectedCompetencia: string;
   onChangeCompetencia: (comp: string) => void;
+  theme: ThemeMode;
   hideValues: boolean;
   isSyncing: boolean;
   pendingSyncCount: number;
@@ -89,6 +92,7 @@ export function FechamentoConfigTab({
   currentUserEmail,
   selectedCompetencia,
   onChangeCompetencia,
+  theme,
   hideValues,
   isSyncing,
   pendingSyncCount,
@@ -786,6 +790,18 @@ export function FechamentoConfigTab({
             </button>
           </div>
         </section>
+      </div>
+
+      {/* Resumo Visual Compacto — Faturas por Cartão & Recorrentes (Ciclo Atual vs. Próximo — Exclusivo Master) */}
+      <div className="print:hidden">
+        <CardsRecurringChart
+          db={db}
+          selectedCompetencia={selectedCompetencia}
+          onChangeCompetencia={onChangeCompetencia}
+          theme={theme}
+          hideValues={hideValues}
+          compact
+        />
       </div>
 
       {/* Relatório de Prestação de Contas — Evandro (WhatsApp e PDF A4) */}
