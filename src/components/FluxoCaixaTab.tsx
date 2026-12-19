@@ -1545,7 +1545,7 @@ export function FluxoCaixaTab({
                   </div>
                   <div className="flex items-center justify-between pt-1 border-t border-[#0057B8]/20 dark:border-[#3B82F6]/25">
                     <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                      30% Líquido Zeu (soma ao resultado 70/30)
+                      30% Saldo p/ o mês (entra no caixa; 70/30 só se lucro &gt; 0)
                     </span>
                     <strong className="num-value text-[#047857] dark:text-[#10B981]">
                       {formatMoney(previewZeuSplit.surplus30, hideValues)}
