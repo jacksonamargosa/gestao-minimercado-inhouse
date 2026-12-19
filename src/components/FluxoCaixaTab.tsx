@@ -287,12 +287,16 @@ export function FluxoCaixaTab({
     );
   };
 
-  const progressWidthPct = Math.min(100, Math.max(0, summary.percentUsed));
-  const progressBarClass = summary.isExceeded
-    ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
-    : summary.isWarning80
-      ? 'bg-[#B45309] dark:bg-[#F59E0B]'
-      : 'bg-[#047857] dark:bg-[#10B981]';
+  const progressWidthPct = summary.hasActiveCeiling
+    ? Math.min(100, Math.max(0, summary.percentUsed))
+    : 0;
+  const progressBarClass = !summary.hasActiveCeiling
+    ? 'bg-[#94A3B8] dark:bg-[#475569]'
+    : summary.isExceeded
+      ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+      : summary.isWarning80
+        ? 'bg-[#B45309] dark:bg-[#F59E0B]'
+        : 'bg-[#047857] dark:bg-[#10B981]';
 
   // Preview values inside checkpoint modal (PURE Shoppbud retention: never mixes PagBank/Zeu!)
   const previewGross = parseBRL(grossInput);
@@ -321,11 +325,13 @@ export function FluxoCaixaTab({
       {
         name: 'Consumido',
         valor: summary.consumidoReposicao,
-        fill: summary.isExceeded
-          ? colors.negative
-          : summary.isWarning80
-            ? colors.warning
-            : colors.positive,
+        fill: !summary.hasActiveCeiling
+          ? colors.muted
+          : summary.isExceeded
+            ? colors.negative
+            : summary.isWarning80
+              ? colors.warning
+              : colors.positive,
       },
     ];
 
@@ -366,26 +372,34 @@ export function FluxoCaixaTab({
               <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
                 Disponível para Compras de Reposição
               </p>
-              <p
-                className={`text-3xl font-extrabold num-value mt-1 ${
-                  summary.disponivelReposicao < 0
-                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                    : 'text-[#047857] dark:text-[#10B981]'
-                }`}
-              >
-                {formatMoney(summary.disponivelReposicao, hideValues)}
-              </p>
+              {summary.hasActiveCeiling ? (
+                <p
+                  className={`text-3xl font-extrabold num-value mt-1 ${
+                    summary.disponivelReposicao < 0
+                      ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                      : 'text-[#047857] dark:text-[#10B981]'
+                  }`}
+                >
+                  {formatMoney(summary.disponivelReposicao, hideValues)}
+                </p>
+              ) : (
+                <p className="text-lg font-bold text-[#475569] dark:text-[#94A3B8] mt-1">
+                  Aguardando checkpoint / teto
+                </p>
+              )}
             </div>
             <span
               className={`text-xs font-bold num-value ${
-                summary.isExceeded
-                  ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                  : summary.isWarning80
-                    ? 'text-[#B45309] dark:text-[#F59E0B]'
-                    : 'text-[#047857] dark:text-[#10B981]'
+                !summary.hasActiveCeiling
+                  ? 'text-[#475569] dark:text-[#94A3B8]'
+                  : summary.isExceeded
+                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                    : summary.isWarning80
+                      ? 'text-[#B45309] dark:text-[#F59E0B]'
+                      : 'text-[#047857] dark:text-[#10B981]'
               }`}
             >
-              {summary.percentUsed}% usado
+              {summary.hasActiveCeiling ? `${summary.percentUsed}% usado` : 'Sem teto ativo'}
             </span>
           </div>
 
@@ -396,7 +410,7 @@ export function FluxoCaixaTab({
             />
           </div>
 
-          {summary.isWarning80 && (
+          {summary.hasActiveCeiling && summary.isWarning80 && (
             <div
               className={`p-3 rounded-xl flex items-start gap-2.5 text-xs font-semibold ${
                 summary.isExceeded
@@ -419,7 +433,9 @@ export function FluxoCaixaTab({
                 Teto ativo do mês
               </p>
               <p className="text-lg font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
-                {formatMoney(summary.tetoAtivo, hideValues)}
+                {summary.hasActiveCeiling
+                  ? formatMoney(summary.tetoAtivo, hideValues)
+                  : 'Aguardando'}
               </p>
             </div>
             <div>
@@ -518,11 +534,13 @@ export function FluxoCaixaTab({
     {
       name: 'Consumido',
       valor: summary.consumidoReposicao,
-      fill: summary.isExceeded
-        ? colors.negative
-        : summary.isWarning80
-          ? colors.warning
-          : colors.positive,
+      fill: !summary.hasActiveCeiling
+        ? colors.muted
+        : summary.isExceeded
+          ? colors.negative
+          : summary.isWarning80
+            ? colors.warning
+            : colors.positive,
     },
   ];
 
@@ -705,16 +723,22 @@ export function FluxoCaixaTab({
             <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
               Retenção Shoppbud (sem PagBank nem Zeu)
             </p>
-            <div className="flex items-baseline gap-2.5 mt-1">
-              <p className="text-2xl sm:text-3xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {hideValues
-                  ? '•••%'
-                  : `${interSummary.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
+            {interSummary.grossSalesShoppbud > 0 ? (
+              <div className="flex items-baseline gap-2.5 mt-1">
+                <p className="text-2xl sm:text-3xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {hideValues
+                    ? '•••%'
+                    : `${interSummary.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
+                </p>
+                <span className="text-sm font-semibold num-value text-[#475569] dark:text-[#94A3B8]">
+                  {formatMoney(interSummary.shoppbudRetentionBRL, hideValues)}
+                </span>
+              </div>
+            ) : (
+              <p className="text-lg font-bold text-[#475569] dark:text-[#94A3B8] mt-1.5">
+                Aguardando checkpoint
               </p>
-              <span className="text-sm font-semibold num-value text-[#475569] dark:text-[#94A3B8]">
-                {formatMoney(interSummary.shoppbudRetentionBRL, hideValues)}
-              </span>
-            </div>
+            )}
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
               1 − ({interSummary.shoppbudToInter > 0 ? 'Resgate' : 'Disponível'} Shoppbud ÷ Venda Bruta)
             </p>
@@ -744,19 +768,32 @@ export function FluxoCaixaTab({
               <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
                 Teto de Compras de Reposição
               </p>
-              <p
-                className={`text-2xl sm:text-3xl font-extrabold num-value mt-0.5 ${
-                  summary.disponivelReposicao < 0
-                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                    : 'text-[#047857] dark:text-[#10B981]'
-                }`}
-              >
-                {formatMoney(summary.disponivelReposicao, hideValues)}
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                disponível de {formatMoney(summary.tetoAtivo, hideValues)} (
-                {summary.isManualTeto ? 'manual' : 'automático'})
-              </p>
+              {summary.hasActiveCeiling ? (
+                <>
+                  <p
+                    className={`text-2xl sm:text-3xl font-extrabold num-value mt-0.5 ${
+                      summary.disponivelReposicao < 0
+                        ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                        : 'text-[#047857] dark:text-[#10B981]'
+                    }`}
+                  >
+                    {formatMoney(summary.disponivelReposicao, hideValues)}
+                  </p>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    disponível de {formatMoney(summary.tetoAtivo, hideValues)} (
+                    {summary.isManualTeto ? 'manual' : 'automático'})
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-lg font-bold text-[#475569] dark:text-[#94A3B8] mt-1">
+                    Aguardando checkpoint / teto
+                  </p>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                    Registre um checkpoint ou defina um teto manual
+                  </p>
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -776,14 +813,16 @@ export function FluxoCaixaTab({
               </span>
               <span
                 className={`num-value ${
-                  summary.isExceeded
-                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                    : summary.isWarning80
-                      ? 'text-[#B45309] dark:text-[#F59E0B]'
-                      : 'text-[#047857] dark:text-[#10B981]'
+                  !summary.hasActiveCeiling
+                    ? 'text-[#475569] dark:text-[#94A3B8]'
+                    : summary.isExceeded
+                      ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                      : summary.isWarning80
+                        ? 'text-[#B45309] dark:text-[#F59E0B]'
+                        : 'text-[#047857] dark:text-[#10B981]'
                 }`}
               >
-                {summary.percentUsed}%
+                {summary.hasActiveCeiling ? `${summary.percentUsed}%` : 'Sem teto'}
               </span>
             </div>
             <div className="w-full h-2.5 rounded-full bg-[#E2E8F0] dark:bg-[#243044] overflow-hidden">
@@ -797,7 +836,7 @@ export function FluxoCaixaTab({
       </div>
 
       {/* Visual Alert Banner when Restock Ceiling exceeds 80% */}
-      {summary.isWarning80 && (
+      {summary.hasActiveCeiling && summary.isWarning80 && (
         <div
           className={`rounded-2xl p-3.5 border flex items-start gap-3 text-xs sm:text-sm font-semibold ${
             summary.isExceeded
@@ -1031,7 +1070,7 @@ export function FluxoCaixaTab({
                 Caixa do ciclo × Compromissos × Teto de Reposição × Consumido
               </p>
             </div>
-            {summary.isWarning80 && (
+            {summary.hasActiveCeiling && summary.isWarning80 && (
               <span
                 className={`text-xs font-bold num-value ${
                   summary.isExceeded
@@ -1624,7 +1663,7 @@ export function FluxoCaixaTab({
 
               <label className="block space-y-1">
                 <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  3. Saldo PagBank ainda não transferido (opcional)
+                  3. Saldo PagBank (Pix + cartão PWA)
                 </span>
                 <input
                   type="text"

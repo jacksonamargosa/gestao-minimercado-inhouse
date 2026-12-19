@@ -150,5 +150,69 @@ export function PWAInstallButton({
     );
   }
 
-  return null;
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setShowIOSGuide(true)}
+        className="w-full min-h-[48px] px-4 flex items-center justify-between gap-3 text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+      >
+        <span className="inline-flex items-center gap-3">
+          <Download className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+          <span>Criar atalho / Instalar App</span>
+        </span>
+      </button>
+
+      {showIOSGuide && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="browser-install-guide-title"
+          onClick={() => setShowIOSGuide(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-5 shadow-2xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                id="browser-install-guide-title"
+                className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+              >
+                Instalar App / Criar Atalho
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowIOSGuide(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8]"
+                aria-label="Fechar instruções"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ol className="text-sm text-[#475569] dark:text-[#94A3B8] space-y-2 list-decimal pl-5">
+              <li>
+                Abra o menu do navegador (<strong className="text-[#0F172A] dark:text-[#F8FAFC]">⋮</strong> no Chrome/Edge ou ícone de instalação na barra de endereço).
+              </li>
+              <li>
+                Selecione <strong className="text-[#0F172A] dark:text-[#F8FAFC]">Instalar aplicativo</strong> ou{' '}
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">Adicionar à tela inicial</strong>.
+              </li>
+              <li>
+                Confirme para abrir o <strong className="text-[#0F172A] dark:text-[#F8FAFC]">InHouse</strong> em tela cheia como aplicativo.
+              </li>
+            </ol>
+            <button
+              type="button"
+              onClick={() => setShowIOSGuide(false)}
+              className="w-full min-h-[44px] rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white text-sm font-semibold"
+            >
+              Entendi
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }

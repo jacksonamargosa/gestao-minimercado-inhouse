@@ -17,6 +17,7 @@ import type {
   CategoryConfig,
   EvandroReportSnapshot,
   LocalFinanceDB,
+  MainTab,
   MonthlyClosingRecord,
 } from '../types/finance';
 import {
@@ -50,6 +51,10 @@ interface FechamentoConfigTabProps {
   onChangeCompetencia: (comp: string) => void;
   hideValues: boolean;
   isSyncing: boolean;
+  pendingSyncCount: number;
+  isGoogleTokenValid: boolean;
+  isOnline: boolean;
+  onNavigateTab: (tab: MainTab) => void;
   onSaveClosing: (record: MonthlyClosingRecord) => void;
   onSaveReportSnapshot: (snapshot: EvandroReportSnapshot) => void;
   onToggleCycleLock: (competencia: string, lock: boolean) => void;
@@ -86,6 +91,10 @@ export function FechamentoConfigTab({
   onChangeCompetencia,
   hideValues,
   isSyncing,
+  pendingSyncCount,
+  isGoogleTokenValid,
+  isOnline,
+  onNavigateTab,
   onSaveClosing,
   onSaveReportSnapshot,
   onToggleCycleLock,
@@ -140,6 +149,20 @@ export function FechamentoConfigTab({
   const [advancesInput, setAdvancesInput] = useState('');
   const [notesInput, setNotesInput] = useState('');
   const [includeEvolution3Cycles, setIncludeEvolution3Cycles] = useState(false);
+  const [localBackupDoneAt, setLocalBackupDoneAt] = useState<string | null>(null);
+
+  const syncAlertReasons = useMemo(() => {
+    const reasons: string[] = [];
+    if (!isOnline) reasons.push('Sem conexão com a internet');
+    if (!isGoogleTokenValid) reasons.push('Sessão Google expirada (reautorize para sincronizar)');
+    if (pendingSyncCount > 0) {
+      reasons.push(`${pendingSyncCount} alteração(ões) local(is) pendente(s) na fila de sincronização`);
+    }
+    return reasons;
+  }, [isOnline, isGoogleTokenValid, pendingSyncCount]);
+
+  const hasSyncAlert = syncAlertReasons.length > 0;
+  const lockBlockedBySync = hasSyncAlert && !localBackupDoneAt;
 
   useEffect(() => {
     const gross =
@@ -233,6 +256,13 @@ export function FechamentoConfigTab({
   );
 
   const handleSaveAndLock = (lockAfterSave: boolean) => {
+    if (lockAfterSave && lockBlockedBySync) {
+      onNotify(
+        'Sincronize com o Google Sheets ou faça o Backup em 1 clique (JSON) antes de fechar e travar o ciclo.',
+        'warning'
+      );
+      return;
+    }
     if (lockAfterSave && cycleDuplicatePairs.length > 0) {
       onNotify(
         `Existem ${cycleDuplicatePairs.length} possível(is) duplicidade(s) no ciclo. Confira ou remova antes de travar.`,
@@ -294,6 +324,7 @@ export function FechamentoConfigTab({
   const handleOneClickBackup = () => {
     const snap = createDatedBackupSnapshot(db);
     downloadJson(snap.filename, snap.json);
+    setLocalBackupDoneAt(new Date().toISOString());
     onNotify(`Backup "${snap.filename}" salvo no dispositivo.`);
   };
 
@@ -348,6 +379,59 @@ export function FechamentoConfigTab({
           </button>
         </div>
       </div>
+
+      {/* Trava de Sincronização & Backup antes do Fechamento */}
+      {hasSyncAlert && (
+        <section
+          className={`print:hidden rounded-2xl border-2 p-4 space-y-3 ${
+            localBackupDoneAt
+              ? 'border-[#047857]/45 dark:border-[#10B981]/45 bg-[#ECFDF5]/60 dark:bg-[#10B981]/10'
+              : 'border-[#B91C1C]/45 dark:border-[#EF4444]/45 bg-[#FEE2E2]/60 dark:bg-[#EF4444]/10'
+          }`}
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  localBackupDoneAt
+                    ? 'text-[#047857] dark:text-[#10B981]'
+                    : 'text-[#B91C1C] dark:text-[#EF4444]'
+                }`}
+              />
+              <div className="text-xs space-y-1">
+                <p className="font-bold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
+                  {localBackupDoneAt
+                    ? 'Backup JSON local garantido — fechamento liberado (sincronize assim que possível)'
+                    : 'Atenção: Sincronização pendente ou sessão Google expirada'}
+                </p>
+                <p className="text-[#475569] dark:text-[#94A3B8]">
+                  {syncAlertReasons.join(' · ')}. Para evitar perda de dados ao fechar o ciclo,
+                  sincronize com o Google Sheets ou salve um Backup JSON em 1 clique.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onOpenSyncModal}
+                disabled={isSyncing}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>Sincronizar agora</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOneClickBackup}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Backup em 1 clique</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Anti-Duplicity Audit Before Closing */}
       {cycleDuplicatePairs.length > 0 && (
@@ -509,34 +593,82 @@ export function FechamentoConfigTab({
             </label>
           </div>
 
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-            <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Inter (Shop. + PagB.)</p>
-              <p className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-                {formatMoney(netReceived, hideValues)}
+          {/* Live Bloco Zeu 50 / 20 / 30 Preview linked to Entradas no Inter */}
+          <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
+                Bloco Zeu no Fechamento (50% / 20% / 30%)
               </p>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('fluxo')}
+                className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+              >
+                Ver entradas Zeu → Inter ({formatMoney(interSummary.zeuGrossToInter, hideValues)})
+              </button>
             </div>
-            <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Ret. Shoppbud (pura)</p>
-              <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {hideValues ? '••%' : `${shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
-              </p>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">50% Reposição</p>
+                <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(zeuSplit.restock50, hideValues)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">20% Com. Zeu</p>
+                <p className="font-extrabold num-value text-[#B45309] dark:text-[#F59E0B]">
+                  {formatMoney(zeuSplit.zeuCommission20, hideValues)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">30% Líq. Resultado</p>
+                <p className="font-extrabold num-value text-[#047857] dark:text-[#10B981]">
+                  {formatMoney(zeuSplit.surplus30, hideValues)}
+                </p>
+              </div>
             </div>
-            <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Cartões</p>
-              <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(totals.totalCartoes, hideValues)}
-              </p>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Comissão Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00). 80% empresa (50% + 30%) entra no caixa líquido do ciclo.
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <p className="text-[#475569] dark:text-[#94A3B8]">Inter (Shop. + PagB.)</p>
+                <p className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
+                  {formatMoney(netReceived, hideValues)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[#475569] dark:text-[#94A3B8]">Ret. Shoppbud (pura)</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {grossSales > 0
+                    ? hideValues
+                      ? '••%'
+                      : `${shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`
+                    : 'Aguardando'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[#475569] dark:text-[#94A3B8]">Cartões</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(totals.totalCartoes, hideValues)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[#475569] dark:text-[#94A3B8]">Boletos / Pix / Fixos</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(totals.boletosPixFixosTotal, hideValues)}
+                </p>
+              </div>
             </div>
-            <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Boletos / Pix / Fixos</p>
-              <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(
-                  totals.fixosOutrosTotal + totals.zeuMonitoringFixed + totals.combustivelTotal,
-                  hideValues
-                )}
-              </p>
-            </div>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+              Origem Boletos/Pix/Fixos (mesmo total da aba Boletos e Pix):{' '}
+              <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                {totals.boletosOriginBreakdown.originSummaryText}
+              </strong>
+            </p>
           </div>
         </section>
 
@@ -619,12 +751,18 @@ export function FechamentoConfigTab({
                 </button>
                 <button
                   type="button"
+                  disabled={lockBlockedBySync}
                   onClick={() => handleSaveAndLock(true)}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Lock className="w-4 h-4" />
                   <span>Fechar e Travar Ciclo</span>
                 </button>
+                {lockBlockedBySync && (
+                  <p className="text-[11px] font-semibold text-[#B91C1C] dark:text-[#FCA5A5] text-center">
+                    Bloqueado até sincronizar ou clicar em "Backup em 1 clique".
+                  </p>
+                )}
               </>
             ) : (
               <button

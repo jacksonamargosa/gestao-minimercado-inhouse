@@ -1197,6 +1197,7 @@ export function createCardPurchaseTransactions(params: {
   subcategory?: string;
   attachmentNote?: string;
   urgentRestock?: boolean;
+  captureOrigin?: 'manual' | 'foto' | 'audio';
   createdBy?: string;
 }): FinanceTransaction[] {
   const count = Math.max(1, Math.min(24, Math.round(params.totalInstallments)));
@@ -1243,6 +1244,7 @@ export function createCardPurchaseTransactions(params: {
       projectedStatus: idx > 0 ? 'Previsto' : 'Realizado',
       createdBy: params.createdBy,
       source: 'manual',
+      captureOrigin: params.captureOrigin || 'manual',
       fingerprint: buildCanonicalKey({
         cardName: params.cardName,
         description: params.description.trim(),
@@ -1778,6 +1780,101 @@ export function computeCardInvoiceBreakdown(db: LocalFinanceDB, competencia: str
   };
 }
 
+export interface CycleBillsOriginBreakdown {
+  competencia: string;
+  items: FinanceTransaction[];
+  avulsosMesTotal: number;
+  avulsosMesCount: number;
+  recorrentesHerdadosTotal: number;
+  recorrentesHerdadosCount: number;
+  recorrentesConfirmadosTotal: number;
+  recorrentesConfirmadosCount: number;
+  total: number;
+  paid: number;
+  pending: number;
+  originSummaryText: string;
+}
+
+/**
+ * Single unified engine for "Boletos / Pix / Fixos" per cycle.
+ * Shared by BoletosPixTab, FechamentoConfigTab, computeMonthTotals and Restock Ceiling
+ * so totals match down to the exact cent across all tabs and expose exact origin breakdown.
+ */
+export function computeCycleBillsBreakdown(
+  db: LocalFinanceDB,
+  competencia: string
+): CycleBillsOriginBreakdown {
+  const items = getEffectiveTransactionsForCompetencia(db, competencia)
+    .filter((tx) => tx.kind !== 'cartao' && !tx.cardName)
+    .sort((a, b) => {
+      const dA = a.dueDate || a.purchaseDate;
+      const dB = b.dueDate || b.purchaseDate;
+      return dA.localeCompare(dB);
+    });
+
+  let avulsosMesTotal = 0;
+  let avulsosMesCount = 0;
+  let recorrentesHerdadosTotal = 0;
+  let recorrentesHerdadosCount = 0;
+  let recorrentesConfirmadosTotal = 0;
+  let recorrentesConfirmadosCount = 0;
+  let paid = 0;
+
+  for (const tx of items) {
+    const val = Number(tx.amount) || 0;
+    if (tx.checked) {
+      paid += tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val;
+    }
+    if (tx.isRecurring && tx.id.startsWith('VIRTUAL-')) {
+      recorrentesHerdadosTotal += val;
+      recorrentesHerdadosCount += 1;
+    } else if (tx.isRecurring) {
+      recorrentesConfirmadosTotal += val;
+      recorrentesConfirmadosCount += 1;
+    } else {
+      avulsosMesTotal += val;
+      avulsosMesCount += 1;
+    }
+  }
+
+  const total = Number(
+    (avulsosMesTotal + recorrentesHerdadosTotal + recorrentesConfirmadosTotal).toFixed(2)
+  );
+  const safePaid = Number(paid.toFixed(2));
+  const pending = Number(Math.max(0, total - safePaid).toFixed(2));
+
+  const parts: string[] = [];
+  if (avulsosMesCount > 0) {
+    parts.push(`${avulsosMesCount} do mês (${formatBRL(avulsosMesTotal)})`);
+  }
+  if (recorrentesConfirmadosCount > 0) {
+    parts.push(
+      `${recorrentesConfirmadosCount} recorrente(s) salvo(s) (${formatBRL(recorrentesConfirmadosTotal)})`
+    );
+  }
+  if (recorrentesHerdadosCount > 0) {
+    parts.push(
+      `${recorrentesHerdadosCount} recorrente(s) herdado(s) (${formatBRL(recorrentesHerdadosTotal)})`
+    );
+  }
+
+  return {
+    competencia,
+    items,
+    avulsosMesTotal: Number(avulsosMesTotal.toFixed(2)),
+    avulsosMesCount,
+    recorrentesHerdadosTotal: Number(recorrentesHerdadosTotal.toFixed(2)),
+    recorrentesHerdadosCount,
+    recorrentesConfirmadosTotal: Number(recorrentesConfirmadosTotal.toFixed(2)),
+    recorrentesConfirmadosCount,
+    total,
+    paid: safePaid,
+    pending,
+    originSummaryText:
+      parts.length > 0 ? parts.join(' + ') : 'Nenhum boleto, Pix ou recorrente neste ciclo',
+  };
+}
+
 export interface MonthTotals {
   competencia: string;
   salesCompetencia: string; // Previous month whose sales pay this cycle (ex: Nov/2026 -> Dez/2026)
@@ -1795,6 +1892,8 @@ export interface MonthTotals {
   zeuMonitoringFixed: number;
   extraBillsTotal: number;
   fixosOutrosTotal: number;
+  boletosPixFixosTotal: number; // Unified total matching BoletosPixTab 100%
+  boletosOriginBreakdown: CycleBillsOriginBreakdown;
   totalContasPagarSemZeu: number;
   totalContasPagar: number;
   totalPago: number;
@@ -1816,7 +1915,7 @@ export interface MonthTotals {
 
 export function computeMonthTotals(db: LocalFinanceDB, competencia: string): MonthTotals {
   const txs = getEffectiveTransactionsForCompetencia(db, competencia);
-  const rows = getResolvedMonthlyPayments(db, competencia);
+  const billsBreakdown = computeCycleBillsBreakdown(db, competencia);
   const faturamento = getMonthRevenueTotal(db, competencia);
   const savedClosing = db.monthlyClosings[competencia];
   const salesCompetencia =
@@ -1827,83 +1926,78 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
   let evandroCardTotal = 0;
   let otherConsolidatedCardsTotal = 0;
   let otherSeparateCardsTotal = 0;
-  let combustivelTotal = 0;
-  let fixosChecklistSemZeu = 0;
-  let zeuMonitoringFixed = 0;
+  let evandroFuelTotal = 0;
+  let evandroSporadicTotal = 0;
+  let cardsPaidTotal = 0;
 
-  let checklistPaidTotal = 0;
-  let checklistPaidSemZeu = 0;
+  let combustivelAvulsoTotal = 0;
+  let zeuMonitoringFixed = 0;
 
   const cardsByName = new Map(getAllCards(db).map((c) => [c.name, c]));
 
-  for (const row of rows) {
-    if (row.autoSource === 'cartao_atacadao') {
-      atacadaoTotal = row.expectedAmount;
-    } else if (row.autoSource === 'cartao_inter') {
-      interTotal = row.expectedAmount;
-    } else if (row.autoSource === 'cartao_evandro') {
-      evandroCardTotal = row.expectedAmount;
-    } else if (row.autoSource === 'custom_card') {
-      const cfg = row.cardName ? cardsByName.get(row.cardName) : undefined;
-      if (cfg?.mode === 'separado') {
-        otherSeparateCardsTotal += row.expectedAmount;
-      } else {
-        otherConsolidatedCardsTotal += row.expectedAmount;
-      }
-    } else if (row.autoSource === 'combustivel') {
-      combustivelTotal = row.expectedAmount;
-    } else if (row.isZeuProLabore) {
-      zeuMonitoringFixed += row.expectedAmount;
-    } else {
-      fixosChecklistSemZeu += row.expectedAmount;
-    }
-
-    const effectivePaid = row.paid
-      ? row.paidAmount > 0
-        ? row.paidAmount
-        : row.expectedAmount
-      : row.paidAmount;
-    checklistPaidTotal += effectivePaid;
-    if (!row.isZeuProLabore) {
-      checklistPaidSemZeu += effectivePaid;
-    }
-  }
-
-  // Classify Cartão Evandro transactions into Combustível vs Esporádicas
-  let evandroFuelTotal = 0;
-  let evandroSporadicTotal = 0;
-  let extraBillsTotal = 0;
-  let extraBillsPaid = 0;
-
   for (const tx of txs) {
-    if (tx.cardName === 'Cartão Evandro') {
-      if (classifyEvandroCardTx(tx) === 'combustivel') {
-        evandroFuelTotal += tx.amount;
+    const val = Number(tx.amount) || 0;
+    const paidVal = tx.checked ? (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val) : 0;
+
+    if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
+      cardsPaidTotal += paidVal;
+      if (tx.cardName === 'Cartão Atacadão') {
+        atacadaoTotal += val;
+      } else if (tx.cardName === 'Banco Inter') {
+        interTotal += val;
+      } else if (tx.cardName === 'Cartão Evandro') {
+        evandroCardTotal += val;
+        if (classifyEvandroCardTx(tx) === 'combustivel') {
+          evandroFuelTotal += val;
+        } else {
+          evandroSporadicTotal += val;
+        }
+      } else if (tx.cardName) {
+        const cfg = cardsByName.get(tx.cardName);
+        if (cfg?.mode === 'separado') {
+          otherSeparateCardsTotal += val;
+        } else {
+          otherConsolidatedCardsTotal += val;
+        }
       } else {
-        evandroSporadicTotal += tx.amount;
+        interTotal += val;
+      }
+    } else {
+      // Non-card item (already included inside billsBreakdown.total — do NOT double-count!)
+      if (
+        tx.kind === 'combustivel' ||
+        getTransactionCategory(tx) === 'Combustível e Deslocamento'
+      ) {
+        combustivelAvulsoTotal += val;
+      }
+      if (/monitoramento|pr[oó][\s-]?labore\s+zeu/i.test(tx.description)) {
+        zeuMonitoringFixed += val;
       }
     }
-    if (tx.kind === 'fixo') {
-      extraBillsTotal += tx.amount;
-      if (tx.checked) extraBillsPaid += tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : tx.amount;
-    }
   }
 
-  // If Cartão Evandro has only a manual checklist override without detailed transactions, count it as sporadic
-  if (evandroFuelTotal === 0 && evandroSporadicTotal === 0 && evandroCardTotal > 0) {
-    evandroSporadicTotal = evandroCardTotal;
-  }
-
-  const mainCardsTotal = Number((atacadaoTotal + interTotal + otherConsolidatedCardsTotal).toFixed(2));
-  const totalCartoes = Number((mainCardsTotal + evandroCardTotal + otherSeparateCardsTotal).toFixed(2));
-  const fixosOutrosTotal = Number((fixosChecklistSemZeu + extraBillsTotal).toFixed(2));
-  const totalContasPagarSemZeu = Number(
-    (totalCartoes + combustivelTotal + fixosOutrosTotal).toFixed(2)
+  const mainCardsTotal = Number(
+    (atacadaoTotal + interTotal + otherConsolidatedCardsTotal).toFixed(2)
   );
-  const totalContasPagar = Number((totalContasPagarSemZeu + zeuMonitoringFixed).toFixed(2));
+  const totalCartoes = Number(
+    (mainCardsTotal + evandroCardTotal + otherSeparateCardsTotal).toFixed(2)
+  );
+  const boletosPixFixosTotal = billsBreakdown.total;
+  const fixosOutrosTotal = Number(
+    Math.max(0, boletosPixFixosTotal - zeuMonitoringFixed - combustivelAvulsoTotal).toFixed(2)
+  );
 
-  const totalPago = Number((checklistPaidTotal + extraBillsPaid).toFixed(2));
-  const totalPagoSemZeu = Number((checklistPaidSemZeu + extraBillsPaid).toFixed(2));
+  // Unified cycle total = exact Cards + exact Boletos/Pix/Fixos (0% divergence across tabs!)
+  const totalContasPagar = Number((totalCartoes + boletosPixFixosTotal).toFixed(2));
+  const totalContasPagarSemZeu = Number(
+    Math.max(0, totalContasPagar - zeuMonitoringFixed).toFixed(2)
+  );
+
+  const totalPago = Number((cardsPaidTotal + billsBreakdown.paid).toFixed(2));
+  const zeuMonitoringPaid = billsBreakdown.items
+    .filter((tx) => tx.checked && /monitoramento|pr[oó][\s-]?labore\s+zeu/i.test(tx.description))
+    .reduce((acc, tx) => acc + (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : tx.amount), 0);
+  const totalPagoSemZeu = Number(Math.max(0, totalPago - zeuMonitoringPaid).toFixed(2));
 
   const faltaPagar = Number(Math.max(0, totalContasPagar - totalPago).toFixed(2));
   const faltaPagarSemZeu = Number(Math.max(0, totalContasPagarSemZeu - totalPagoSemZeu).toFixed(2));
@@ -1941,7 +2035,7 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
         : 0;
 
   const saldoLivre = Number((cashAvailableForCycle - totalContasPagar).toFixed(2));
-  const allFuelTotal = Number((combustivelTotal + evandroFuelTotal).toFixed(2));
+  const allFuelTotal = Number((combustivelAvulsoTotal + evandroFuelTotal).toFixed(2));
 
   return {
     competencia,
@@ -1954,12 +2048,18 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     evandroFuelTotal: Number(evandroFuelTotal.toFixed(2)),
     evandroSporadicTotal: Number(evandroSporadicTotal.toFixed(2)),
     totalCartoes,
-    combustivelTotal: Number(combustivelTotal.toFixed(2)),
+    combustivelTotal: Number(combustivelAvulsoTotal.toFixed(2)),
     allFuelTotal,
-    fixosChecklistTotal: Number(fixosChecklistSemZeu.toFixed(2)),
+    fixosChecklistTotal: Number(
+      (billsBreakdown.recorrentesHerdadosTotal + billsBreakdown.recorrentesConfirmadosTotal).toFixed(
+        2
+      )
+    ),
     zeuMonitoringFixed: Number(zeuMonitoringFixed.toFixed(2)),
-    extraBillsTotal: Number(extraBillsTotal.toFixed(2)),
+    extraBillsTotal: billsBreakdown.avulsosMesTotal,
     fixosOutrosTotal,
+    boletosPixFixosTotal,
+    boletosOriginBreakdown: billsBreakdown,
     totalContasPagarSemZeu,
     totalContasPagar,
     totalPago,
@@ -2888,8 +2988,10 @@ export function isCycleCloseWindowOpen(competencia: string, todayISO = getTodayI
 export interface RestockCeilingSummary {
   competencia: string;
   latestCheckpoint: CashflowCheckpoint | null;
+  hasCheckpointData: boolean; // True only when a checkpoint or Shoppbud gross sales exists for this cycle
+  hasActiveCeiling: boolean; // True only when tetoAtivo > 0 (checkpoint/entradas OR manual limit > 0)
   totalLiquidoCiclo: number; // Caixa total disponível do ciclo (Inter + pendências a sacar/transferir)
-  retencaoEfetivaPct: number; // Retenção Shoppbud pura (%) — sem PagBank/Zeu
+  retencaoEfetivaPct: number; // Retenção Shoppbud pura (%) — sem PagBank/Zeu (0 se sem checkpoint)
   retencaoEfetivaBRL: number; // Retenção Shoppbud pura (R$)
   compromissosNaoReposicao: number; // Parcelas antigas + Boletos/Pix/Fixos + Combustível/outros
   totalParcelasBoletosFixos: number; // Total compromissos do ciclo (p/ Gráfico 1)
@@ -2898,9 +3000,9 @@ export interface RestockCeilingSummary {
   isManualTeto: boolean;
   consumidoReposicao: number; // SOMENTE lançamentos na categoria "Compras de Reposição"
   disponivelReposicao: number;
-  percentUsed: number; // 0..999
-  isWarning80: boolean;
-  isExceeded: boolean;
+  percentUsed: number; // 0..999 (always 0 when !hasActiveCeiling)
+  isWarning80: boolean; // Never true when !hasActiveCeiling
+  isExceeded: boolean; // Never true when !hasActiveCeiling
   faltaPagarNoCiclo: number; // Gráfico 2: o que falta pagar no ciclo
   caixaDisponivelReceber: number; // Gráfico 2: caixa disponível no Inter + pendente a resgatar
   coberturaPct: number;
@@ -2918,6 +3020,8 @@ export function computeRestockCeilingSummary(
   const tracker = db.shoppbudByMonth?.[competencia];
   const txs = getEffectiveTransactionsForCompetencia(db, competencia);
 
+  const hasCheckpointData = Boolean(latestCheckpoint) || interSummary.grossSalesShoppbud > 0;
+
   const totalLiquidoCiclo =
     interSummary.totalCycleCashAvailable > 0
       ? interSummary.totalCycleCashAvailable
@@ -2927,17 +3031,18 @@ export function computeRestockCeilingSummary(
           ? shoppbud.baseNetForCeiling
           : monthTotals.cashAvailableForCycle;
 
+  // Trava sem checkpoint: NUNCA inventar retenção percentual falsa (ex.: 18%) quando não há checkpoint/venda bruta
   const retencaoEfetivaPct =
     interSummary.grossSalesShoppbud > 0
       ? interSummary.shoppbudRetentionPct
-      : latestCheckpoint
+      : latestCheckpoint && latestCheckpoint.grossSalesShoppbud > 0
         ? latestCheckpoint.retentionPct
-        : shoppbud.historicalRetentionPct;
+        : 0;
 
   const retencaoEfetivaBRL =
     interSummary.grossSalesShoppbud > 0
       ? interSummary.shoppbudRetentionBRL
-      : latestCheckpoint
+      : latestCheckpoint && latestCheckpoint.grossSalesShoppbud > 0
         ? latestCheckpoint.retentionAmount
         : 0;
 
@@ -2953,14 +3058,7 @@ export function computeRestockCeilingSummary(
     }
   }
 
-  // Include checklist fixed items that aren't already represented as individual txs
-  const checklistFixedBaseline = Math.max(
-    0,
-    monthTotals.fixosChecklistTotal + monthTotals.zeuMonitoringFixed
-  );
-  const totalCompromissosNaoReposicao = Number(
-    (compromissosNaoReposicao + checklistFixedBaseline).toFixed(2)
-  );
+  const totalCompromissosNaoReposicao = Number(compromissosNaoReposicao.toFixed(2));
   const totalParcelasBoletosFixos = Number(
     Math.max(monthTotals.totalContasPagar, totalCompromissosNaoReposicao + consumidoReposicao).toFixed(2)
   );
@@ -2977,20 +3075,20 @@ export function computeRestockCeilingSummary(
   const isManualTeto =
     typeof tracker?.manualBudgetLimit === 'number' &&
     Number.isFinite(tracker.manualBudgetLimit) &&
-    tracker.manualBudgetLimit >= 0;
+    tracker.manualBudgetLimit > 0;
 
   const tetoAtivo = isManualTeto
     ? Number((tracker?.manualBudgetLimit || 0).toFixed(2))
     : tetoSugerido;
 
+  const hasActiveCeiling = tetoAtivo > 0;
   const safeConsumido = Number(consumidoReposicao.toFixed(2));
-  const disponivelReposicao = Number((tetoAtivo - safeConsumido).toFixed(2));
-  const percentUsed =
-    tetoAtivo > 0
-      ? Math.round((safeConsumido / tetoAtivo) * 100)
-      : safeConsumido > 0
-        ? 100
-        : 0;
+
+  // Trava de Teto sem Checkpoint: sem teto ativo, não marcar 100% estourado em vermelho!
+  const disponivelReposicao = hasActiveCeiling
+    ? Number((tetoAtivo - safeConsumido).toFixed(2))
+    : 0;
+  const percentUsed = hasActiveCeiling ? Math.round((safeConsumido / tetoAtivo) * 100) : 0;
 
   const caixaDisponivelReceber = Number(
     Math.max(totalLiquidoCiclo, monthTotals.cashAvailableForCycle).toFixed(2)
@@ -3006,6 +3104,8 @@ export function computeRestockCeilingSummary(
   return {
     competencia,
     latestCheckpoint,
+    hasCheckpointData,
+    hasActiveCeiling,
     totalLiquidoCiclo: Number(totalLiquidoCiclo.toFixed(2)),
     retencaoEfetivaPct,
     retencaoEfetivaBRL,
@@ -3017,8 +3117,8 @@ export function computeRestockCeilingSummary(
     consumidoReposicao: safeConsumido,
     disponivelReposicao,
     percentUsed,
-    isWarning80: percentUsed >= 80,
-    isExceeded: percentUsed >= 100 || disponivelReposicao < 0,
+    isWarning80: hasActiveCeiling && percentUsed >= 80,
+    isExceeded: hasActiveCeiling && (percentUsed >= 100 || disponivelReposicao < 0),
     faltaPagarNoCiclo,
     caixaDisponivelReceber,
     coberturaPct,

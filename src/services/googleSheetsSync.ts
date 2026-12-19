@@ -1170,6 +1170,16 @@ export async function pullFromGoogleSheets(
       checkedAt: rawCheckedAt ? normalizeToISODate(rawCheckedAt) || rawCheckedAt : undefined,
       createdBy: (row[9 + colOff] || '').trim() || undefined,
       source: 'sheets',
+      captureOrigin: (() => {
+        const rawOrigin = (row[14 + colOff] || '')
+          .trim()
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        if (rawOrigin === 'foto') return 'foto' as const;
+        if (rawOrigin === 'audio') return 'audio' as const;
+        return undefined;
+      })(),
       fingerprint: canonicalKey,
     };
     txById.set(resolvedId, tx);
@@ -1862,7 +1872,11 @@ export async function pushToGoogleSheets(
       t.id,
       t.groupId,
       t.isRecurring ? 'Sim' : 'Não',
-      t.source,
+      t.captureOrigin === 'foto'
+        ? 'Foto'
+        : t.captureOrigin === 'audio'
+          ? 'Áudio'
+          : t.source,
     ]);
 
   // Build Config_Usuarios rows

@@ -40,9 +40,13 @@ export function EvandroAccountabilityReport({
   const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
 
   const hasProfit = snapshot.netProfit > 0;
-  const restockPctBar = Math.min(100, Math.max(0, snapshot.restockPctUsed));
-  const restockBarColor =
-    snapshot.restockPctUsed >= 100 || snapshot.restockAvailable < 0
+  const hasActiveCeiling = snapshot.restockCeilingActive > 0;
+  const restockPctBar = hasActiveCeiling
+    ? Math.min(100, Math.max(0, snapshot.restockPctUsed))
+    : 0;
+  const restockBarColor = !hasActiveCeiling
+    ? 'bg-[#94A3B8] dark:bg-[#475569]'
+    : snapshot.restockPctUsed >= 100 || snapshot.restockAvailable < 0
       ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
       : snapshot.restockPctUsed >= 80
         ? 'bg-[#B45309] dark:bg-[#F59E0B]'
@@ -297,7 +301,9 @@ export function EvandroAccountabilityReport({
                     Teto de Compras de Reposição
                   </span>
                   <span className="num-value font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                    {snapshot.restockPctUsed}% usado
+                    {hasActiveCeiling
+                      ? `${snapshot.restockPctUsed}% usado`
+                      : 'Aguardando checkpoint / teto'}
                   </span>
                 </div>
                 <div className="w-full h-2.5 rounded-full bg-[#E2E8F0] dark:bg-[#243044] overflow-hidden">
@@ -309,8 +315,9 @@ export function EvandroAccountabilityReport({
                 <div className="flex items-center justify-between text-[11px] text-[#475569] dark:text-[#94A3B8]">
                   <span>Usado: {formatMoney(snapshot.restockUsed, hideValues)}</span>
                   <span>
-                    Disponível: {formatMoney(snapshot.restockAvailable, hideValues)} (Teto{' '}
-                    {formatMoney(snapshot.restockCeilingActive, hideValues)})
+                    {hasActiveCeiling
+                      ? `Disponível: ${formatMoney(snapshot.restockAvailable, hideValues)} (Teto ${formatMoney(snapshot.restockCeilingActive, hideValues)})`
+                      : 'Aguardando checkpoint / teto'}
                   </span>
                 </div>
               </div>
@@ -564,26 +571,39 @@ export function EvandroAccountabilityReport({
                   <div className="w-full h-3 rounded-full bg-[#E2E8F0] overflow-hidden">
                     <div
                       className={`h-full rounded-full ${
-                        snapshot.restockPctUsed >= 100
-                          ? 'bg-[#B91C1C]'
-                          : snapshot.restockPctUsed >= 80
-                            ? 'bg-[#B45309]'
-                            : 'bg-[#047857]'
+                        !hasActiveCeiling
+                          ? 'bg-[#94A3B8]'
+                          : snapshot.restockPctUsed >= 100
+                            ? 'bg-[#B91C1C]'
+                            : snapshot.restockPctUsed >= 80
+                              ? 'bg-[#B45309]'
+                              : 'bg-[#047857]'
                       }`}
                       style={{ width: `${restockPctBar}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-[#475569]">
-                    <span>
-                      Usado: <strong>{formatBRL(snapshot.restockUsed)}</strong> ({snapshot.restockPctUsed}%)
-                    </span>
-                    <span>
-                      Disp.: <strong>{formatBRL(snapshot.restockAvailable)}</strong>
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#475569]">
-                    Teto ativo do ciclo: <strong>{formatBRL(snapshot.restockCeilingActive)}</strong>
-                  </p>
+                  {hasActiveCeiling ? (
+                    <>
+                      <div className="flex items-center justify-between text-[11px] text-[#475569]">
+                        <span>
+                          Usado: <strong>{formatBRL(snapshot.restockUsed)}</strong> ({snapshot.restockPctUsed}%)
+                        </span>
+                        <span>
+                          Disp.: <strong>{formatBRL(snapshot.restockAvailable)}</strong>
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#475569]">
+                        Teto ativo do ciclo: <strong>{formatBRL(snapshot.restockCeilingActive)}</strong>
+                      </p>
+                    </>
+                  ) : (
+                    <div className="space-y-0.5 text-[11px] text-[#475569]">
+                      <p className="font-semibold text-[#475569]">Aguardando checkpoint / teto</p>
+                      <p>
+                        Usado em reposição no ciclo: <strong>{formatBRL(snapshot.restockUsed)}</strong>
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded-xl border border-[#E2E8F0] p-3.5 space-y-1.5 text-xs">

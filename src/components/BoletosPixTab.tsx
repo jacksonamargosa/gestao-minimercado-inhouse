@@ -16,18 +16,15 @@ import {
   X,
 } from 'lucide-react';
 import {
-  OFFICIAL_PAYMENT_FILTERS,
   type FinanceTransaction,
   type LocalFinanceDB,
-  type MainTab,
-  type OfficialPaymentFilter,
   type RecurringExpenseRule,
 } from '../types/finance';
 import {
   classifyDueDateStatus,
+  computeCycleBillsBreakdown,
   createBillOrPixTransactions,
   getCategories,
-  getEffectiveTransactionsForCompetencia,
   getTransactionCategory,
   getTransactionSubcategory,
   inferCategoryAndSubcategory,
@@ -47,8 +44,6 @@ interface BoletosPixTabProps {
   currentUserEmail: string;
   selectedCompetencia: string;
   onChangeCompetencia: (comp: string) => void;
-  selectedPaymentFilter: OfficialPaymentFilter;
-  onChangePaymentFilter: (filter: OfficialPaymentFilter) => void;
   hideValues: boolean;
   onRequestAddTransactions: (
     txs: FinanceTransaction[],
@@ -57,7 +52,6 @@ interface BoletosPixTabProps {
   ) => void;
   onToggleChecked: (tx: FinanceTransaction) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
-  onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -68,12 +62,10 @@ export function BoletosPixTab({
   currentUserEmail,
   selectedCompetencia,
   onChangeCompetencia,
-  onChangePaymentFilter,
   hideValues,
   onRequestAddTransactions,
   onToggleChecked,
   onDeleteTransaction,
-  onNavigateTab,
   onNotify,
 }: BoletosPixTabProps) {
   const categories = useMemo(() => getCategories(db), [db]);
@@ -113,16 +105,19 @@ export function BoletosPixTab({
         ? inferredTaxonomy.subcategory
         : activeCatObj?.subcategories[0] || 'Outros';
 
-  // All non-card (Boletos, Pix, Fixos, Combustível avulso Pix/Dinheiro) for the cycle
+  // Unified source of truth shared with Fechamento (avulsos do mês + recorrentes herdados)
+  const billsBreakdown = useMemo(
+    () => computeCycleBillsBreakdown(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
   const allCycleBills = useMemo(() => {
-    return getEffectiveTransactionsForCompetencia(db, selectedCompetencia)
-      .filter((tx) => tx.kind !== 'cartao' && !tx.cardName)
-      .sort((a, b) => {
-        const dA = a.dueDate || a.purchaseDate;
-        const dB = b.dueDate || b.purchaseDate;
-        return dA.localeCompare(dB);
-      });
-  }, [db, selectedCompetencia]);
+    return [...billsBreakdown.items].sort((a, b) => {
+      const dA = a.dueDate || a.purchaseDate;
+      const dB = b.dueDate || b.purchaseDate;
+      return dA.localeCompare(dB);
+    });
+  }, [billsBreakdown]);
 
   // Visual Due-Date Alert Groups: Vencidos | Vencendo hoje | Próximos 3 dias
   const dueAlerts = useMemo(() => {
@@ -177,19 +172,14 @@ export function BoletosPixTab({
     });
   }, [allCycleBills, subFilter, searchQuery]);
 
-  const totals = useMemo(() => {
-    let total = 0;
-    let paid = 0;
-    for (const tx of allCycleBills) {
-      total += tx.amount;
-      if (tx.checked) paid += tx.paidAmount || tx.amount;
-    }
-    return {
-      total: Number(total.toFixed(2)),
-      paid: Number(paid.toFixed(2)),
-      pending: Number(Math.max(0, total - paid).toFixed(2)),
-    };
-  }, [allCycleBills]);
+  const totals = useMemo(
+    () => ({
+      total: billsBreakdown.total,
+      paid: billsBreakdown.paid,
+      pending: billsBreakdown.pending,
+    }),
+    [billsBreakdown]
+  );
 
   const handleSubmitBillOrPix = (e: FormEvent) => {
     e.preventDefault();
@@ -238,17 +228,10 @@ export function BoletosPixTab({
     setSubcategoryOverride('');
   };
 
-  const handleFilterClick = (filter: OfficialPaymentFilter) => {
-    onChangePaymentFilter(filter);
-    if (filter !== 'Boletos e Pix') {
-      onNavigateTab('cartoes');
-    }
-  };
-
   return (
     <div className="space-y-4">
-      {/* Top Month Nav + Official Payment Filters */}
-      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
+      {/* Top Month Nav (clean, without card filter buttons) */}
+      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -258,7 +241,7 @@ export function BoletosPixTab({
           >
             <ChevronLeft className="w-5 h-5" />
           </button>
-          <div className="text-center">
+          <div className="text-center space-y-0.5">
             <h1 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
               <span>Boletos e Pix — {formatCompetenciaLong(selectedCompetencia)}</span>
               {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />}
@@ -267,6 +250,9 @@ export function BoletosPixTab({
               Total <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">{formatMoney(totals.total, hideValues)}</strong> · Pago{' '}
               <strong className="num-value text-[#047857] dark:text-[#10B981]">{formatMoney(totals.paid, hideValues)}</strong> · Em aberto{' '}
               <strong className="num-value text-[#B45309] dark:text-[#F59E0B]">{formatMoney(totals.pending, hideValues)}</strong>
+            </p>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Origem do total: {billsBreakdown.originSummaryText}
             </p>
           </div>
           <button
@@ -277,33 +263,6 @@ export function BoletosPixTab({
           >
             <ChevronRight className="w-5 h-5" />
           </button>
-        </div>
-
-        {/* Official Payment Filter Bar ONLY */}
-        <div
-          className="flex items-center gap-1.5 overflow-x-auto scroll-strip pb-0.5"
-          role="tablist"
-          aria-label="Filtros oficiais de meio de pagamento"
-        >
-          {OFFICIAL_PAYMENT_FILTERS.map((filter) => {
-            const active = filter === 'Boletos e Pix';
-            return (
-              <button
-                key={filter}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => handleFilterClick(filter)}
-                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors ${
-                  active
-                    ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
-                    : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
-                }`}
-              >
-                {filter}
-              </button>
-            );
-          })}
         </div>
       </div>
 

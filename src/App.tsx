@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import {
+  AlertTriangle,
   Calculator,
   CloudDownload,
   CreditCard,
@@ -73,6 +74,7 @@ import {
   enqueuePendingSync,
   findPotentialDuplicates,
   findPotentialTransferDuplicates,
+  isCycleLocked,
   loadLocalDB,
   migrateCategoryRecords,
   saveLocalDB,
@@ -88,6 +90,8 @@ import { SettingsModal } from './components/SettingsModal';
 import { SyncConfirmModal } from './components/SyncConfirmModal';
 import { MobileMenuSheet } from './components/MobileMenuSheet';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { QuickActionFab, type QuickCaptureMode } from './components/QuickActionFab';
+import { QuickCaptureModal } from './components/QuickCaptureModal';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -127,6 +131,7 @@ const BASE_TABS: Array<{
     userLabel: 'Boletos e Pix',
     shortLabel: 'Boletos',
     icon: Receipt,
+    masterOnly: true,
   },
   {
     id: 'fechamento',
@@ -233,6 +238,8 @@ export default function App() {
   const [isFirstGuideVisit, setIsFirstGuideVisit] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
+  const [quickCaptureMode, setQuickCaptureMode] = useState<QuickCaptureMode>('manual');
   const [justResetCache, setJustResetCache] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [toastTone, setToastTone] = useState<'success' | 'warning'>('success');
@@ -339,12 +346,17 @@ export default function App() {
     [effectiveRole]
   );
 
-  // Immediately bounce away from Master-only tab if Master toggles Usuário preview
+  // Immediately bounce away from Master-only tabs (Boletos e Pix, Fechamento) in Usuário mode
   useEffect(() => {
-    if (effectiveRole !== 'master' && activeTab === 'fechamento') {
-      setActiveTab('fluxo');
+    if (effectiveRole !== 'master') {
+      if (activeTab === 'fechamento' || activeTab === 'boletos_pix') {
+        setActiveTab('fluxo');
+      }
+      if (selectedPaymentFilter === 'Boletos e Pix') {
+        setSelectedPaymentFilter('Todos');
+      }
     }
-  }, [effectiveRole, activeTab]);
+  }, [effectiveRole, activeTab, selectedPaymentFilter]);
 
   // Non-destructive auto-provision + initial read from Google Sheets when token is ready
   useEffect(() => {
@@ -1225,10 +1237,16 @@ export default function App() {
           ? [...prev.recurringRules, recurringRule]
           : prev.recurringRules,
       };
+      const originTag =
+        txs[0]?.captureOrigin === 'foto'
+          ? '[Foto] '
+          : txs[0]?.captureOrigin === 'audio'
+            ? '[Áudio] '
+            : '';
       const detail =
         txs.length === 1
-          ? `${txs[0].description} (${txs[0].competencia})`
-          : `${txs.length} lançamentos (${txs[0]?.description || 'Lote'})`;
+          ? `${originTag}${txs[0].description} (${txs[0].competencia})`
+          : `${originTag}${txs.length} lançamentos (${txs[0]?.description || 'Lote'})`;
       return enqueuePendingSync(
         appendAuditLog(next, actor, 'Novo lançamento', detail),
         'tx',
@@ -1642,6 +1660,13 @@ export default function App() {
 
   const handleDeleteTransaction = (tx: FinanceTransaction, scope: 'single' | 'future') => {
     const deletedBy = session?.email || 'usuario';
+    if (accessStatus.role !== 'master') {
+      const owner = (tx.createdBy || '').trim().toLowerCase();
+      if (!owner || owner !== deletedBy.trim().toLowerCase()) {
+        notify('Você só pode excluir lançamentos criados pela sua própria conta.', 'warning');
+        return;
+      }
+    }
     const deletedAt = new Date().toISOString();
 
     setDb((prev) => {
@@ -2222,6 +2247,31 @@ export default function App() {
           </div>
         )}
 
+        {/* Clear Sync Pending / Expired Google Session / Offline Alert Strip */}
+        {(!isOnline || !accessToken || pendingSyncCount > 0) && (
+          <div className="print:hidden mb-4 px-3.5 py-2.5 rounded-xl bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 border border-[#B45309]/35 dark:border-[#F59E0B]/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-[#B45309] dark:text-[#FCD34D] font-semibold min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="truncate sm:whitespace-normal">
+                {!isOnline
+                  ? `Sem internet${pendingSyncCount > 0 ? ` · ${pendingSyncCount} alteração(ões) salva(s) localmente` : ' · modo cache local ativo'}`
+                  : !accessToken
+                    ? `Sessão Google expirada${pendingSyncCount > 0 ? ` · ${pendingSyncCount} pendência(s) na fila` : ' · reautorize para sincronizar'}`
+                    : `${pendingSyncCount} alteração(ões) pendente(s) de sincronização com a planilha`}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={!isOnline || isSyncing}
+              onClick={() => setSyncModalOpen(true)}
+              className="min-h-[34px] px-3 rounded-lg bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{!accessToken ? 'Reautorizar e sincronizar' : 'Sincronizar agora'}</span>
+            </button>
+          </div>
+        )}
+
         {justResetCache && (
           <div className="print:hidden mb-4 p-4 rounded-2xl bg-white dark:bg-[#141B29] border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-0.5">
@@ -2318,20 +2368,17 @@ export default function App() {
           />
         )}
 
-        {/* Aba 3 — Boletos e Pix */}
-        {activeTab === 'boletos_pix' && (
+        {/* Aba 3 — Boletos e Pix (Exclusivo Master) */}
+        {activeTab === 'boletos_pix' && effectiveRole === 'master' && (
           <BoletosPixTab
             db={db}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={setSelectedCompetencia}
-            selectedPaymentFilter={selectedPaymentFilter}
-            onChangePaymentFilter={setSelectedPaymentFilter}
             hideValues={hideValues}
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
             onDeleteTransaction={handleDeleteTransaction}
-            onNavigateTab={setActiveTab}
             onNotify={notify}
           />
         )}
@@ -2345,6 +2392,10 @@ export default function App() {
             onChangeCompetencia={setSelectedCompetencia}
             hideValues={hideValues}
             isSyncing={isSyncing}
+            pendingSyncCount={pendingSyncCount}
+            isGoogleTokenValid={Boolean(accessToken)}
+            isOnline={isOnline}
+            onNavigateTab={setActiveTab}
             onSaveClosing={handleSaveClosing}
             onSaveReportSnapshot={handleSaveReportSnapshot}
             onToggleCycleLock={handleToggleCycleLock}
@@ -2358,7 +2409,29 @@ export default function App() {
         )}
       </main>
 
-      {/* FIXED Mobile Bottom Bar — Thumb-zone navigation (Master: 5 slots; Usuário: 4 slots) */}
+      {/* Floating "+" Quick Action FAB (Manual, Foto, Áudio) — Master & Usuário on Teto/Fluxo & Cartões */}
+      <QuickActionFab
+        visible={activeTab === 'fluxo' || activeTab === 'cartoes'}
+        disabled={isCycleLocked(db, selectedCompetencia)}
+        onSelectMode={(mode) => {
+          setQuickCaptureMode(mode);
+          setQuickCaptureOpen(true);
+        }}
+      />
+
+      {/* Quick Capture Modal (Manual / Foto OCR / Áudio pt-BR with mandatory editable review) */}
+      <QuickCaptureModal
+        open={quickCaptureOpen}
+        initialMode={quickCaptureMode}
+        db={db}
+        currentUserEmail={session.email}
+        selectedCompetencia={selectedCompetencia}
+        onClose={() => setQuickCaptureOpen(false)}
+        onRequestAddTransactions={handleRequestAddTransactions}
+        onNotify={notify}
+      />
+
+      {/* FIXED Mobile Bottom Bar — Thumb-zone navigation (Master: 5 slots; Usuário/Evandro: 3 slots) */}
       <nav
         aria-label="Navegação inferior"
         className={`print:hidden ${
@@ -2366,7 +2439,7 @@ export default function App() {
         } fixed bottom-0 inset-x-0 z-50 bg-white dark:bg-[#141B29] border-t border-[#E2E8F0] dark:border-[#243044] pb-[env(safe-area-inset-bottom)]`}
       >
         <div
-          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-4'} h-[64px] ${
+          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-3'} h-[64px] ${
             isCompactMode ? 'max-w-md' : 'max-w-xl'
           } mx-auto px-1`}
         >
@@ -2400,20 +2473,22 @@ export default function App() {
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('boletos_pix')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'boletos_pix'
-                ? 'text-[#0057B8] dark:text-[#3B82F6]'
-                : 'text-[#475569] dark:text-[#94A3B8]'
-            }`}
-          >
-            <Receipt className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              Boletos
-            </span>
-          </button>
+          {effectiveRole === 'master' && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('boletos_pix')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeTab === 'boletos_pix'
+                  ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                  : 'text-[#475569] dark:text-[#94A3B8]'
+              }`}
+            >
+              <Receipt className="w-5 h-5" />
+              <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+                Boletos
+              </span>
+            </button>
+          )}
 
           {effectiveRole === 'master' && (
             <button

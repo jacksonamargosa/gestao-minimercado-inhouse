@@ -230,6 +230,7 @@ export interface FinanceTransaction {
   projectedStatus?: 'Previsto' | 'Realizado'; // Parcelas futuras k+1..n projetadas
   createdBy?: string; // Gmail of who inserted
   source: 'manual' | 'import' | 'recurring' | 'sheets';
+  captureOrigin?: 'manual' | 'foto' | 'audio';
   fingerprint?: string;
 }
 

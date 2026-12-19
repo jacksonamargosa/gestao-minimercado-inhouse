@@ -342,17 +342,28 @@ export function FaturasCartoesTab({
               {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />}
             </h1>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Teto de Reposição disponível:{' '}
-              <strong
-                className={`num-value ${
-                  restockSummary.disponivelReposicao < 0
-                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                    : 'text-[#047857] dark:text-[#10B981]'
-                }`}
-              >
-                {formatMoney(restockSummary.disponivelReposicao, hideValues)}
-              </strong>{' '}
-              ({restockSummary.percentUsed}% usado)
+              {restockSummary.hasActiveCeiling ? (
+                <>
+                  Teto de Reposição disponível:{' '}
+                  <strong
+                    className={`num-value ${
+                      restockSummary.disponivelReposicao < 0
+                        ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                        : 'text-[#047857] dark:text-[#10B981]'
+                    }`}
+                  >
+                    {formatMoney(restockSummary.disponivelReposicao, hideValues)}
+                  </strong>{' '}
+                  ({restockSummary.percentUsed}% usado)
+                </>
+              ) : (
+                <>
+                  Teto de Reposição:{' '}
+                  <strong className="text-[#475569] dark:text-[#94A3B8]">
+                    Aguardando checkpoint / teto
+                  </strong>
+                </>
+              )}
             </p>
           </div>
           <button
@@ -365,13 +376,13 @@ export function FaturasCartoesTab({
           </button>
         </div>
 
-        {/* Official Payment-Method Filter Bar ONLY */}
+        {/* Official Payment-Method Filter Bar ONLY (Boletos e Pix hidden for Usuário/Evandro) */}
         <div
           className="flex items-center gap-1.5 overflow-x-auto scroll-strip pb-0.5"
           role="tablist"
           aria-label="Filtros oficiais de meio de pagamento"
         >
-          {OFFICIAL_PAYMENT_FILTERS.map((filter) => {
+          {OFFICIAL_PAYMENT_FILTERS.filter((f) => isMaster || f !== 'Boletos e Pix').map((filter) => {
             const active = selectedPaymentFilter === filter;
             return (
               <button
@@ -841,6 +852,19 @@ export function FaturasCartoesTab({
               {monthCardTxs.map((tx) => {
                 const cat = getTransactionCategory(tx);
                 const sub = getTransactionSubcategory(tx);
+                const canDeleteTx =
+                  !cycleLocked &&
+                  (isMaster ||
+                    (typeof tx.createdBy === 'string' &&
+                      tx.createdBy.trim().toLowerCase() ===
+                        currentUserEmail.trim().toLowerCase()));
+                const originLabel =
+                  tx.captureOrigin === 'foto'
+                    ? 'Foto'
+                    : tx.captureOrigin === 'audio'
+                      ? 'Áudio'
+                      : null;
+
                 return (
                   <div
                     key={tx.id}
@@ -863,15 +887,22 @@ export function FaturasCartoesTab({
                       </button>
 
                       <div className="min-w-0 space-y-0.5">
-                        <p
-                          className={`text-sm font-bold break-words ${
-                            tx.checked
-                              ? 'line-through text-[#64748B] dark:text-[#64748B]'
-                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
-                          }`}
-                        >
-                          {tx.description}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className={`text-sm font-bold break-words ${
+                              tx.checked
+                                ? 'line-through text-[#64748B] dark:text-[#64748B]'
+                                : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                            }`}
+                          >
+                            {tx.description}
+                          </p>
+                          {originLabel && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]">
+                              {originLabel}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                           {formatISOToBR(tx.purchaseDate)} · {tx.cardName || 'Cartão'}
                           {tx.totalInstallments > 1
@@ -900,7 +931,7 @@ export function FaturasCartoesTab({
                           {tx.checked ? 'Conferido' : 'Em aberto'}
                         </p>
                       </div>
-                      {!cycleLocked && (
+                      {canDeleteTx && (
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteTx(tx)}
