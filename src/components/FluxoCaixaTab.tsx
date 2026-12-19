@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   CreditCard,
+  Info,
   Landmark,
   LineChart as LineChartIcon,
   Lock,
@@ -185,6 +186,7 @@ export function FluxoCaixaTab({
   const [editingCeiling, setEditingCeiling] = useState(false);
   const [manualCeilingInput, setManualCeilingInput] = useState('');
   const [safetyMarginInput, setSafetyMarginInput] = useState('10');
+  const [showLagTooltip, setShowLagTooltip] = useState(false);
 
   const cpDateComp = /^\d{4}-\d{2}/.test(cpDate) ? cpDate.slice(0, 7) : '';
   const cpDateDiffersFromCycle = Boolean(cpDateComp && cpDateComp !== cpCompetencia);
@@ -769,6 +771,108 @@ export function FluxoCaixaTab({
         </div>
       </div>
 
+      {/* Closed-cycle lock notice (blocks direct edits/deletes; requires explicit Reabrir para ajuste) */}
+      {cycleLocked && (
+        <div className="rounded-2xl p-3.5 border border-[#B45309]/40 dark:border-[#F59E0B]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-start gap-2.5">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309] dark:text-[#F59E0B]" />
+            <div>
+              <p className="font-bold">
+                Ciclo {formatCompetenciaLong(selectedCompetencia)} fechado (somente leitura)
+              </p>
+              <p className="opacity-90">
+                Edições e exclusões diretas neste ciclo estão bloqueadas. Para ajustar, acesse o
+                Fechamento e utilize <strong>"Reabrir para ajuste"</strong> com registro de motivo.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('fechamento')}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold shrink-0"
+          >
+            Ir para Fechamento
+          </button>
+        </div>
+      )}
+
+      {/* Regime de Caixa (Inter) × Regime de Competência (Checkpoint) — Separação Explícita */}
+      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+            Separação Caixa (Inter) × Competência (Checkpoint) —{' '}
+            {formatCompetenciaShort(selectedCompetencia)}
+          </p>
+          <button
+            type="button"
+            onClick={() => setShowLagTooltip((v) => !v)}
+            title="O Checkpoint registra a fotografia de venda/retenção do ciclo de referência (competência). As Entradas no Banco Inter registram o regime de caixa do mês em que o repasse efetivamente cai para pagar contas."
+            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+          >
+            <Info className="w-3.5 h-3.5 shrink-0" />
+            <span>Entender defasagem venda × repasse</span>
+          </button>
+        </div>
+
+        {showLagTooltip && (
+          <div className="rounded-xl bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 px-3 py-2.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
+            <strong>Defasagem entre venda e repasse:</strong> o{' '}
+            <strong>Checkpoint Shoppbud</strong> registra a fotografia de vendas e retenção do
+            ciclo de referência (ex.: vendas de Outubro) — <em>não substitui o extrato de caixa</em>
+            . Já as <strong>Entradas no Banco Inter</strong> seguem o{' '}
+            <strong>regime de caixa do mês</strong> em que o repasse efetivamente cai na conta para
+            pagar as faturas e boletos (ex.: resgate de Outubro caindo no caixa de Novembro).
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Entradas de caixa no ciclo (Inter)
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Regime de caixa · {interSummary.transfers.length} transferência(s) no extrato Inter
+              </p>
+            </div>
+            <strong className="text-sm sm:text-base font-extrabold num-value text-[#047857] dark:text-[#10B981] shrink-0">
+              {formatMoney(interSummary.interTotalAvailable, hideValues)}
+            </strong>
+          </div>
+
+          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Checkpoint de referência do ciclo
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Referência de venda/retenção — não substitui o extrato de caixa
+              </p>
+            </div>
+            <div className="text-right shrink-0">
+              {summary.latestCheckpoint ? (
+                <>
+                  <p className="text-sm sm:text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(summary.latestCheckpoint.grossSalesShoppbud, hideValues)}
+                  </p>
+                  <p className="text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8] num-value">
+                    Disp. {formatMoney(summary.latestCheckpoint.availableShoppbud, hideValues)} (
+                    {hideValues
+                      ? '••%'
+                      : `Ret. ${summary.latestCheckpoint.retentionPct.toFixed(1).replace('.', ',')}%`}
+                    )
+                  </p>
+                </>
+              ) : (
+                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Sem checkpoint
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Shoppbud Drop Alert (when Disponível para saque drops without a day-01 Shoppbud -> Inter withdrawal) */}
       {interSummary.shoppbudDropAlert && (
         <div className="rounded-2xl p-4 border border-[#B91C1C]/40 dark:border-[#EF4444]/40 bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -922,15 +1026,17 @@ export function FluxoCaixaTab({
                 </>
               )}
             </div>
-            <button
-              type="button"
-              onClick={openCeilingEditor}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-              title="Ajustar teto de compras"
-              aria-label="Ajustar teto de compras"
-            >
-              <SlidersHorizontal className="w-4 h-4" />
-            </button>
+            {!cycleLocked && (
+              <button
+                type="button"
+                onClick={openCeilingEditor}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+                title="Ajustar teto de compras"
+                aria-label="Ajustar teto de compras"
+              >
+                <SlidersHorizontal className="w-4 h-4" />
+              </button>
+            )}
           </div>
 
           <div className="space-y-1.5">
@@ -1470,15 +1576,20 @@ export function FluxoCaixaTab({
       {/* Histórico de Checkpoints Shoppbud */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-            <Clock className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-            <span>Histórico de Checkpoints Shoppbud ({checkpoints.length})</span>
-          </h2>
+          <div>
+            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+              <Clock className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
+              <span>Histórico de Checkpoints Shoppbud ({checkpoints.length})</span>
+            </h2>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+              Referência de venda/retenção — não substitui o extrato de caixa
+            </p>
+          </div>
           {!cycleLocked && (
             <button
               type="button"
               onClick={openCheckpointModal}
-              className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+              className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
             >
               + Novo checkpoint
             </button>
@@ -1567,7 +1678,7 @@ export function FluxoCaixaTab({
                   {editingTransferId ? 'Editar Entrada no Inter' : 'Registrar Entrada no Inter'}
                 </h2>
                 <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                  Com conferência anti-duplicidade antes de salvar
+                  Regime de caixa do mês · define em qual ciclo o repasse entra para pagar contas
                 </p>
               </div>
               <button
@@ -1792,8 +1903,8 @@ export function FluxoCaixaTab({
                   Checkpoint Shoppbud
                 </h2>
                 <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                  Ciclo {formatCompetenciaLong(cpCompetencia)} · Retenção calculada apenas sobre o
-                  Shoppbud
+                  Ciclo {formatCompetenciaLong(cpCompetencia)} · Referência de venda/retenção — não
+                  substitui o extrato de caixa
                 </p>
               </div>
               <button

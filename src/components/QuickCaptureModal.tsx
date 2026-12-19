@@ -15,6 +15,7 @@ import {
 import type { FinanceTransaction, LocalFinanceDB, RecurringExpenseRule } from '../types/finance';
 import {
   computeCardFirstCompetencia,
+  computeCardInstallmentImpactPreview,
   createCardPurchaseTransactions,
   getActiveCards,
   getCardCycle,
@@ -22,7 +23,7 @@ import {
   inferCategoryAndSubcategory,
   isCycleLocked,
 } from '../storage/localDb';
-import { formatCompetenciaShort, getTodayISO, parseBRL } from '../utils/format';
+import { formatCompetenciaShort, formatMoney, getTodayISO, parseBRL } from '../utils/format';
 import {
   extractReceiptFromImage,
   parseVoicePurchaseTranscript,
@@ -181,6 +182,18 @@ export function QuickCaptureModal({
   const previewFirstComp = useMemo(
     () => computeCardFirstCompetencia(purchaseDate, cardCycle.closingDay),
     [purchaseDate, cardCycle.closingDay]
+  );
+  const installmentPreview = useMemo(
+    () =>
+      computeCardInstallmentImpactPreview({
+        purchaseDate,
+        closingDay: cardCycle.closingDay,
+        totalInstallments: installments,
+        inputAmount: parseBRL(amountInput),
+        amountMode,
+        currentCompetencia: selectedCompetencia,
+      }),
+    [purchaseDate, cardCycle.closingDay, installments, amountInput, amountMode, selectedCompetencia]
   );
 
   const targetCycleLocked = useMemo(
@@ -608,8 +621,8 @@ export function QuickCaptureModal({
             <div className="p-3 rounded-xl bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15 text-xs font-semibold text-[#B45309] dark:text-[#FCD34D] flex items-center gap-2">
               <Lock className="w-4 h-4 shrink-0" />
               <span>
-                O ciclo {formatCompetenciaShort(previewFirstComp)} está travado para novos
-                lançamentos.
+                O ciclo {formatCompetenciaShort(previewFirstComp)} está fechado. Use "Reabrir para
+                ajuste" no Fechamento (com motivo) para lançar.
               </span>
             </div>
           )}
@@ -796,18 +809,66 @@ export function QuickCaptureModal({
               </label>
             </div>
 
-            <div className="text-[11px] text-[#475569] dark:text-[#94A3B8] flex flex-wrap items-center justify-between gap-1">
-              <span>
-                1ª fatura: <strong>{formatCompetenciaShort(previewFirstComp)}</strong> (fecha dia{' '}
-                {cardCycle.closingDay})
-              </span>
-              <span
-                className={
-                  consumesCeiling ? 'font-semibold text-[#0057B8] dark:text-[#3B82F6]' : ''
-                }
-              >
-                {consumesCeiling ? 'Abate do Teto de Reposição' : 'Fora do Teto de Reposição'}
-              </span>
+            {/* Prévia de impacto 1/N (ciclo atual vs. próximo ciclo) */}
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Prévia de impacto ({installmentPreview.totalInstallments}x) · 1ª fatura{' '}
+                  {formatCompetenciaShort(previewFirstComp)} (fecha dia {cardCycle.closingDay})
+                </span>
+                <span
+                  className={
+                    consumesCeiling
+                      ? 'font-semibold text-[#0057B8] dark:text-[#3B82F6]'
+                      : 'text-[#475569] dark:text-[#94A3B8]'
+                  }
+                >
+                  {consumesCeiling ? 'Abate do Teto' : 'Fora do Teto'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 pt-0.5">
+                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                  <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                    Ciclo atual ({formatCompetenciaShort(installmentPreview.currentCompetencia)})
+                  </p>
+                  <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] num-value">
+                    {installmentPreview.inCurrentCycleCount} parcela(s)
+                    {installmentPreview.inCurrentCycleTotal > 0
+                      ? ` · ${formatMoney(installmentPreview.inCurrentCycleTotal, false)}`
+                      : ''}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                  <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                    Próximo ciclo ({formatCompetenciaShort(installmentPreview.nextCompetencia)})
+                  </p>
+                  <p className="font-bold text-[#0057B8] dark:text-[#3B82F6] num-value">
+                    {installmentPreview.inNextCycleCount} parcela(s)
+                    {installmentPreview.inNextCycleTotal > 0
+                      ? ` · ${formatMoney(installmentPreview.inNextCycleTotal, false)}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              {(installmentPreview.inLaterCyclesCount > 0 ||
+                installmentPreview.inEarlierCyclesCount > 0) && (
+                <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                  {installmentPreview.inLaterCyclesCount > 0
+                    ? `+ ${installmentPreview.inLaterCyclesCount} parcela(s) em ciclos posteriores (${formatMoney(installmentPreview.inLaterCyclesTotal, false)})`
+                    : ''}
+                  {installmentPreview.inLaterCyclesCount > 0 &&
+                  installmentPreview.inEarlierCyclesCount > 0
+                    ? ' · '
+                    : ''}
+                  {installmentPreview.inEarlierCyclesCount > 0
+                    ? `${installmentPreview.inEarlierCyclesCount} parcela(s) em ciclo anterior`
+                    : ''}
+                </p>
+              )}
+              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                Parcelas 1/N seguem o fechamento/vencimento do cartão sem alterar a competência do
+                Checkpoint.
+              </p>
             </div>
           </div>
 

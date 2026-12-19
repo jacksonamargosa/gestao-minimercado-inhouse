@@ -74,9 +74,11 @@ import {
   enqueuePendingSync,
   findPotentialDuplicates,
   findPotentialTransferDuplicates,
+  getReconciliationToleranceBRL,
   isCycleLocked,
   loadLocalDB,
   migrateCategoryRecords,
+  normalizeReconciliationToleranceBRL,
   saveLocalDB,
 } from './storage/localDb';
 import { SignedOutScreen } from './components/SignedOutScreen';
@@ -1255,14 +1257,23 @@ export default function App() {
     });
   };
 
-  // Global Anti-Duplicity Gate: NEVER silently write suspected duplicates (±1 day, value, channel, description)
+  // Global Anti-Duplicity Gate: NEVER silently write suspected duplicates (±1 day, value within cent tolerance, channel, description)
   const handleRequestAddTransactions = (
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule,
     successMessage?: string
   ) => {
     if (txs.length === 0) return;
-    const conflicts = findPotentialDuplicates(dbRef.current.transactions, txs);
+    const lockedTarget = txs.find((t) => isCycleLocked(dbRef.current, t.competencia));
+    if (lockedTarget) {
+      notify(
+        `O ciclo ${lockedTarget.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de alterar.`,
+        'warning'
+      );
+      return;
+    }
+    const tol = getReconciliationToleranceBRL(dbRef.current);
+    const conflicts = findPotentialDuplicates(dbRef.current.transactions, txs, tol);
     if (conflicts.length > 0) {
       setPendingDuplicateBatch({
         allIncoming: txs,
@@ -1344,6 +1355,13 @@ export default function App() {
 
   const handleAddCheckpoint = (checkpoint: CashflowCheckpoint) => {
     if (accessStatus.role !== 'master') return;
+    if (isCycleLocked(dbRef.current, checkpoint.competencia)) {
+      notify(
+        `O ciclo ${checkpoint.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
     const actor = session?.email || 'master';
     const nextDb = enqueuePendingSync(
       appendAuditLog(
@@ -1366,6 +1384,14 @@ export default function App() {
 
   const handleDeleteCheckpoint = (checkpointId: string) => {
     if (accessStatus.role !== 'master') return;
+    const existingCp = (dbRef.current.checkpoints || []).find((c) => c.id === checkpointId);
+    if (existingCp && isCycleLocked(dbRef.current, existingCp.competencia)) {
+      notify(
+        `O ciclo ${existingCp.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
     const actor = session?.email || 'master';
     const nextDb = enqueuePendingSync(
       appendAuditLog(
@@ -1389,6 +1415,13 @@ export default function App() {
 
   const commitAddInterTransfer = (entry: InterTransferEntry) => {
     if (accessStatus.role !== 'master') return;
+    if (isCycleLocked(dbRef.current, entry.competencia)) {
+      notify(
+        `O ciclo ${entry.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
     const actor = session?.email || 'master';
     const nextDb = enqueuePendingSync(
       appendAuditLog(
@@ -1412,7 +1445,19 @@ export default function App() {
 
   const handleRequestAddInterTransfer = (entry: InterTransferEntry) => {
     if (accessStatus.role !== 'master') return;
-    const conflicts = findPotentialTransferDuplicates(dbRef.current.interTransfers || [], entry);
+    if (isCycleLocked(dbRef.current, entry.competencia)) {
+      notify(
+        `O ciclo ${entry.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
+    const tol = getReconciliationToleranceBRL(dbRef.current);
+    const conflicts = findPotentialTransferDuplicates(
+      dbRef.current.interTransfers || [],
+      entry,
+      tol
+    );
     if (conflicts.length > 0) {
       setPendingTransferConflict(conflicts[0]);
       return;
@@ -1433,6 +1478,17 @@ export default function App() {
 
   const handleUpdateInterTransfer = (entry: InterTransferEntry) => {
     if (accessStatus.role !== 'master') return;
+    const prevEntry = (dbRef.current.interTransfers || []).find((t) => t.id === entry.id);
+    if (
+      isCycleLocked(dbRef.current, entry.competencia) ||
+      (prevEntry && isCycleLocked(dbRef.current, prevEntry.competencia))
+    ) {
+      notify(
+        'Não é possível editar transferências de um ciclo fechado. Use "Reabrir para ajuste" no Fechamento.',
+        'warning'
+      );
+      return;
+    }
     const actor = session?.email || 'master';
     const nextDb = enqueuePendingSync(
       appendAuditLog(
@@ -1458,6 +1514,14 @@ export default function App() {
 
   const handleDeleteInterTransfer = (transferId: string) => {
     if (accessStatus.role !== 'master') return;
+    const existingTrf = (dbRef.current.interTransfers || []).find((t) => t.id === transferId);
+    if (existingTrf && isCycleLocked(dbRef.current, existingTrf.competencia)) {
+      notify(
+        `O ciclo ${existingTrf.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
     const actor = session?.email || 'master';
     const nextDb = enqueuePendingSync(
       appendAuditLog(
@@ -1504,11 +1568,24 @@ export default function App() {
     }
   };
 
-  const handleToggleCycleLock = (competencia: string, lock: boolean) => {
+  const handleToggleCycleLock = (competencia: string, lock: boolean, reason?: string) => {
     if (accessStatus.role !== 'master') return;
+    const cleanReason = (reason || '').trim();
+    if (!lock && cleanReason.length < 5) {
+      notify('Informe o motivo para reabrir o ciclo fechado.', 'warning');
+      return;
+    }
     const actor = session?.email || 'master';
     const nowIso = new Date().toISOString();
     const existingClosing = dbRef.current.monthlyClosings[competencia];
+    const nextReopenHistory =
+      !lock && cleanReason
+        ? [
+            { reopenedAt: nowIso, reopenedBy: actor, reason: cleanReason },
+            ...(existingClosing?.reopenHistory || []),
+          ].slice(0, 20)
+        : existingClosing?.reopenHistory;
+
     const nextClosings = existingClosing
       ? {
           ...dbRef.current.monthlyClosings,
@@ -1517,6 +1594,8 @@ export default function App() {
             cycleLocked: lock,
             lockedAt: lock ? nowIso : undefined,
             lockedBy: lock ? actor : undefined,
+            status: lock ? ('Fechado' as const) : ('Conferido' as const),
+            reopenHistory: nextReopenHistory,
           },
         }
       : dbRef.current.monthlyClosings;
@@ -1536,21 +1615,38 @@ export default function App() {
           lockedCycles: nextLockedCycles,
         },
         actor,
-        lock ? 'Ciclo travado (fechado)' : 'Ciclo destravado (reaberto)',
-        competencia
+        lock ? 'Ciclo travado (fechado)' : 'Ciclo reaberto para ajuste',
+        lock ? competencia : `${competencia} · Motivo: ${cleanReason}`
       ),
       'closing',
-      `${lock ? 'Trava' : 'Reabertura'} ${competencia}`
+      lock ? `Trava ${competencia}` : `Reabertura ${competencia} (${cleanReason.slice(0, 32)})`
     );
     setDb(nextDb);
     notify(
       lock
-        ? `Ciclo ${competencia} travado. Edições e novos lançamentos neste mês foram bloqueados.`
-        : `Ciclo ${competencia} reaberto para edições.`
+        ? `Ciclo ${competencia} fechado e travado. Edições diretas neste mês foram bloqueadas.`
+        : `Ciclo ${competencia} reaberto para ajuste (motivo registrado na auditoria).`
     );
     if (isOnline) {
       void pushConfigToSheetsBackground(nextDb);
     }
+  };
+
+  const handleUpdateReconciliationTolerance = (toleranceBRL: number) => {
+    if (accessStatus.role !== 'master') return;
+    const normalized = normalizeReconciliationToleranceBRL(toleranceBRL);
+    const actor = session?.email || 'master';
+    const nextDb = appendAuditLog(
+      {
+        ...dbRef.current,
+        reconciliationToleranceBRL: normalized,
+      },
+      actor,
+      'Tolerância de centavos atualizada',
+      `±R$ ${normalized.toFixed(2).replace('.', ',')}`
+    );
+    setDb(nextDb);
+    notify(`Tolerância de conciliação atualizada para ±R$ ${normalized.toFixed(2).replace('.', ',')}.`);
   };
 
   const handleSaveCategories = (categories: CategoryConfig[]) => {
@@ -1609,6 +1705,13 @@ export default function App() {
   };
 
   const handleToggleChecked = (tx: FinanceTransaction) => {
+    if (isCycleLocked(dbRef.current, tx.competencia)) {
+      notify(
+        `O ciclo ${tx.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
     const actor = session?.email || 'usuario';
     setDb((prev) => {
       if (tx.id.startsWith('VIRTUAL-')) {
@@ -1659,6 +1762,13 @@ export default function App() {
   };
 
   const handleDeleteTransaction = (tx: FinanceTransaction, scope: 'single' | 'future') => {
+    if (isCycleLocked(dbRef.current, tx.competencia)) {
+      notify(
+        `O ciclo ${tx.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        'warning'
+      );
+      return;
+    }
     const deletedBy = session?.email || 'usuario';
     if (accessStatus.role !== 'master') {
       const owner = (tx.createdBy || '').trim().toLowerCase();
@@ -2401,6 +2511,7 @@ export default function App() {
             onSaveClosing={handleSaveClosing}
             onSaveReportSnapshot={handleSaveReportSnapshot}
             onToggleCycleLock={handleToggleCycleLock}
+            onUpdateTolerance={handleUpdateReconciliationTolerance}
             onTrashDuplicate={handleTrashDuplicate}
             onSaveCategories={handleSaveCategories}
             onMigrateAndSaveCategories={handleMigrateAndSaveCategories}

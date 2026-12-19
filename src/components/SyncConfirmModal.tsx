@@ -139,6 +139,15 @@ export function SyncConfirmModal({
                 </span>
               )}
             </p>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Tolerância ativa: <strong>±{formatMoney(compareReport.toleranceBRL ?? 0.05, hideValues)}</strong>
+              {(compareReport.absorbedRoundingCount ?? 0) > 0 && (
+                <span className="text-[#047857] dark:text-[#10B981] font-semibold">
+                  {' '}
+                  · {compareReport.absorbedRoundingCount} arredondamento(s) absorvido(s)
+                </span>
+              )}
+            </p>
           </div>
         )}
 

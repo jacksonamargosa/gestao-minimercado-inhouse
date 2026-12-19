@@ -10,6 +10,8 @@ import {
   type CategoryConfig,
   type CreditCardConfig,
   type CustomerRecoveryEntry,
+  type CycleConsolidationOrigin,
+  type CycleReopenAuditEntry,
   type DueDateAlertStatus,
   type DuplicateConflictPair,
   type DuplicateReason,
@@ -345,6 +347,7 @@ export function createInitialDB(): LocalFinanceDB {
     quickSuggestions: [...DEFAULT_QUICK_SUGGESTIONS],
     cardQuickSuggestions: [...DEFAULT_CARD_QUICK_SUGGESTIONS],
     hasSeenGuideByEmail: {},
+    reconciliationToleranceBRL: DEFAULT_RECONCILIATION_TOLERANCE_BRL,
     sheetsMeta: {},
   };
 }
@@ -441,6 +444,21 @@ export function loadLocalDB(): LocalFinanceDB {
           fuelTotal: legacy.fuelTotal ?? 0,
           netProfit: legacy.netProfit ?? 0,
           evandroProLabore30: legacy.evandroProLabore30 ?? 0,
+          masterShare70: legacy.masterShare70,
+          evandroAdvances: legacy.evandroAdvances,
+          evandroFinalToReceive: legacy.evandroFinalToReceive,
+          shoppbudAvailable: legacy.shoppbudAvailable,
+          pagbankBalance: legacy.pagbankBalance,
+          interShoppbudTotal: legacy.interShoppbudTotal,
+          interPagBankTotal: legacy.interPagBankTotal,
+          interZeuGrossTotal: legacy.interZeuGrossTotal,
+          consolidationOrigin: legacy.consolidationOrigin,
+          reopenHistory: Array.isArray(legacy.reopenHistory)
+            ? (legacy.reopenHistory as CycleReopenAuditEntry[])
+            : undefined,
+          cycleLocked: Boolean(legacy.cycleLocked),
+          lockedAt: legacy.lockedAt,
+          lockedBy: legacy.lockedBy,
           status:
             legacy.status === 'Aberto' || legacy.status === 'Conferido' || legacy.status === 'Fechado'
               ? legacy.status
@@ -656,6 +674,9 @@ export function loadLocalDB(): LocalFinanceDB {
         parsed.hasSeenGuideByEmail && typeof parsed.hasSeenGuideByEmail === 'object'
           ? parsed.hasSeenGuideByEmail
           : {},
+      reconciliationToleranceBRL: normalizeReconciliationToleranceBRL(
+        parsed.reconciliationToleranceBRL
+      ),
       sheetsMeta:
         parsed.sheetsMeta && typeof parsed.sheetsMeta === 'object' ? parsed.sheetsMeta : {},
     };
@@ -815,11 +836,14 @@ export function findDuplicateTransaction(
     amount: number;
   },
   existingTransactions: FinanceTransaction[],
-  ignoreTxId?: string
+  ignoreTxId?: string,
+  toleranceBRL = DEFAULT_RECONCILIATION_TOLERANCE_BRL
 ): DuplicateCheckMatch | null {
   const candidateKey = buildCanonicalKey(candidate);
   const candidateNormDesc = normalizeDescriptionForKey(candidate.description);
   const candidateCents = Math.abs(Math.round(candidate.amount * 100));
+  const tolCents = Math.max(0, Math.round(normalizeReconciliationToleranceBRL(toleranceBRL) * 100));
+  const maxCentsWindow = Math.max(tolCents, 10);
 
   for (const tx of existingTransactions) {
     if (ignoreTxId && tx.id === ignoreTxId) continue;
@@ -841,7 +865,7 @@ export function findDuplicateTransaction(
 
     const txCents = Math.abs(Math.round(tx.amount * 100));
     const centsDiff = Math.abs(txCents - candidateCents);
-    if (centsDiff > 10) continue;
+    if (centsDiff > maxCentsWindow) continue;
 
     const txNormDesc = normalizeDescriptionForKey(tx.description);
     if (!descriptionsLookEquivalent(candidateNormDesc, txNormDesc)) continue;
@@ -855,7 +879,8 @@ export function findDuplicateTransaction(
       candidate.totalInstallments > 1 &&
       tx.totalInstallments === candidate.totalInstallments &&
       tx.installmentNumber === candidate.installmentNumber &&
-      compDiff <= 1
+      compDiff <= 1 &&
+      centsDiff <= Math.max(tolCents, 10)
     ) {
       return {
         reason: 'projected_conflict',
@@ -865,7 +890,7 @@ export function findDuplicateTransaction(
     }
 
     // 3. Adjacent closing-month / period conflict for same purchase date & amount
-    if (!sameComp && compDiff === 1 && dayDiff <= 2 && centsDiff <= 5) {
+    if (!sameComp && compDiff === 1 && dayDiff <= 2 && centsDiff <= tolCents) {
       return {
         reason: 'period_conflict',
         matchedTx: tx,
@@ -873,12 +898,13 @@ export function findDuplicateTransaction(
       };
     }
 
-    // 4. Fuzzy check in same month or ±1 day
-    if (centsDiff <= 5 && (dayDiff <= 1 || (sameComp && tx.installmentNumber === candidate.installmentNumber))) {
+    // 4. Fuzzy check in same month or ±1 day within configured cent tolerance
+    if (centsDiff <= tolCents && (dayDiff <= 1 || (sameComp && tx.installmentNumber === candidate.installmentNumber))) {
+      const tolLabel = (tolCents / 100).toFixed(2).replace('.', ',');
       return {
         reason: 'fuzzy',
         matchedTx: tx,
-        summary: `Similar (±1 dia / centavos): ${tx.description} em ${tx.purchaseDate}`,
+        summary: `Similar (±1 dia / ±R$ ${tolLabel}): ${tx.description} em ${tx.purchaseDate}`,
       };
     }
   }
@@ -896,7 +922,8 @@ export interface MonthDuplicatePair {
  * Audits all transactions in a given month to flag duplicates/overlaps (App × Planilha).
  */
 export function findMonthDuplicateMap(
-  txs: FinanceTransaction[]
+  txs: FinanceTransaction[],
+  toleranceBRL = DEFAULT_RECONCILIATION_TOLERANCE_BRL
 ): Map<string, MonthDuplicatePair> {
   const duplicates = new Map<string, MonthDuplicatePair>();
   const seen: FinanceTransaction[] = [];
@@ -913,7 +940,8 @@ export function findMonthDuplicateMap(
         amount: tx.amount,
       },
       seen,
-      tx.id
+      tx.id,
+      toleranceBRL
     );
     if (match) {
       duplicates.set(tx.id, {
@@ -2635,11 +2663,14 @@ export function computeInterCashSummary(
  */
 export function findPotentialTransferDuplicates(
   existingTransfers: InterTransferEntry[],
-  incoming: InterTransferEntry
+  incoming: InterTransferEntry,
+  toleranceBRL = DEFAULT_RECONCILIATION_TOLERANCE_BRL
 ): InterTransferDuplicatePair[] {
   const conflicts: InterTransferDuplicatePair[] = [];
   const incCents = Math.abs(Math.round(incoming.grossAmount * 100));
   const incNote = normalizeDescriptionForKey(incoming.note || '');
+  const tolCents = Math.max(0, Math.round(normalizeReconciliationToleranceBRL(toleranceBRL) * 100));
+  const tolLabel = (tolCents / 100).toFixed(2).replace('.', ',');
 
   for (const existing of existingTransfers) {
     if (existing.id === incoming.id) continue;
@@ -2647,7 +2678,7 @@ export function findPotentialTransferDuplicates(
 
     const exCents = Math.abs(Math.round(existing.grossAmount * 100));
     const centsDiff = Math.abs(incCents - exCents);
-    if (centsDiff > 5) continue;
+    if (centsDiff > tolCents) continue;
 
     const dayDiff = isoDateDiffDays(incoming.date, existing.date);
     if (dayDiff > 1) continue;
@@ -2665,7 +2696,7 @@ export function findPotentialTransferDuplicates(
     else reasons.push('Data com diferença de ±1 dia');
 
     if (centsDiff === 0) reasons.push('Valor idêntico');
-    else reasons.push('Valor aproximado (±R$ 0,05)');
+    else reasons.push(`Valor aproximado (±R$ ${tolLabel})`);
 
     reasons.push(`Origem: ${existing.origin}`);
     if (incNote && exNote && descriptionsLookEquivalent(incNote, exNote)) {
@@ -3173,9 +3204,12 @@ export function getPaymentChannelLabel(tx: Pick<FinanceTransaction, 'kind' | 'ca
  */
 export function findPotentialDuplicates(
   existingTxs: FinanceTransaction[],
-  incomingTxs: FinanceTransaction[]
+  incomingTxs: FinanceTransaction[],
+  toleranceBRL = DEFAULT_RECONCILIATION_TOLERANCE_BRL
 ): DuplicateConflictPair[] {
   const conflicts: DuplicateConflictPair[] = [];
+  const tolCents = Math.max(0, Math.round(normalizeReconciliationToleranceBRL(toleranceBRL) * 100));
+  const tolLabel = (tolCents / 100).toFixed(2).replace('.', ',');
 
   for (const incoming of incomingTxs) {
     const incChannel = getPaymentChannelLabel(incoming).toLowerCase();
@@ -3191,7 +3225,7 @@ export function findPotentialDuplicates(
 
       const exCents = Math.abs(Math.round(existing.amount * 100));
       const centsDiff = Math.abs(incCents - exCents);
-      if (centsDiff > 5) continue;
+      if (centsDiff > tolCents) continue;
 
       const exDate = existing.dueDate || existing.purchaseDate;
       const dayDiff = isoDateDiffDays(incDate, exDate);
@@ -3212,7 +3246,7 @@ export function findPotentialDuplicates(
       else reasons.push(`Mesma competência (${existing.competencia})`);
 
       if (centsDiff === 0) reasons.push('Valor idêntico');
-      else reasons.push('Valor aproximado (±R$ 0,05)');
+      else reasons.push(`Valor aproximado (±R$ ${tolLabel})`);
 
       reasons.push(`Meio: ${getPaymentChannelLabel(existing)}`);
       if (descriptionsLookEquivalent(incDesc, exDesc)) {
@@ -3236,12 +3270,13 @@ export function findPotentialDuplicates(
  * Finds suspected duplicate pairs already inside a cycle (for closing audit).
  */
 export function findCycleDuplicatePairs(
-  txs: FinanceTransaction[]
+  txs: FinanceTransaction[],
+  toleranceBRL = DEFAULT_RECONCILIATION_TOLERANCE_BRL
 ): DuplicateConflictPair[] {
   const seen: FinanceTransaction[] = [];
   const pairs: DuplicateConflictPair[] = [];
   for (const tx of txs) {
-    const found = findPotentialDuplicates(seen, [tx]);
+    const found = findPotentialDuplicates(seen, [tx], toleranceBRL);
     if (found.length > 0) {
       pairs.push(found[0]);
     }
@@ -3564,5 +3599,214 @@ export function computeCardsAndRecurringComparison(
     nextItemsCount: rows.reduce((s, r) => s + r.nextCount, 0),
   };
 }
+
+export const DEFAULT_RECONCILIATION_TOLERANCE_BRL = 0.05;
+
+export function normalizeReconciliationToleranceBRL(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return DEFAULT_RECONCILIATION_TOLERANCE_BRL;
+  return Number(Math.min(1, Math.max(0, num)).toFixed(2));
+}
+
+export function getReconciliationToleranceBRL(db?: Pick<LocalFinanceDB, 'reconciliationToleranceBRL'>): number {
+  return normalizeReconciliationToleranceBRL(db?.reconciliationToleranceBRL);
+}
+
+export interface CardInstallmentImpactPreview {
+  firstCompetencia: string;
+  currentCompetencia: string;
+  nextCompetencia: string;
+  totalInstallments: number;
+  installmentAmount: number;
+  totalPurchaseAmount: number;
+  inCurrentCycleCount: number;
+  inCurrentCycleTotal: number;
+  inNextCycleCount: number;
+  inNextCycleTotal: number;
+  inLaterCyclesCount: number;
+  inLaterCyclesTotal: number;
+  inEarlierCyclesCount: number;
+  inEarlierCyclesTotal: number;
+  schedule: {
+    installmentNumber: number;
+    competencia: string;
+    amount: number;
+  }[];
+}
+
+/**
+ * Computes a pre-save 1/N impact breakdown showing how many installments fall into
+ * the currently viewed cycle vs. the next cycle (and subsequent cycles), strictly based
+ * on the card closing/due date without altering any Checkpoint competence.
+ */
+export function computeCardInstallmentImpactPreview(params: {
+  purchaseDate: string;
+  closingDay: number;
+  totalInstallments: number;
+  inputAmount: number;
+  amountMode: 'total' | 'parcela';
+  currentCompetencia: string;
+}): CardInstallmentImpactPreview {
+  const count = Math.max(1, Math.min(24, Math.floor(params.totalInstallments) || 1));
+  const firstCompetencia = computeCardFirstCompetencia(params.purchaseDate, params.closingDay);
+  const nextCompetencia = addMonthsToCompetencia(params.currentCompetencia, 1);
+
+  const safeInput = Math.max(0, Number(params.inputAmount) || 0);
+  const totalPurchaseAmount =
+    params.amountMode === 'total'
+      ? Number(safeInput.toFixed(2))
+      : Number((safeInput * count).toFixed(2));
+
+  const perInstallmentBase =
+    params.amountMode === 'total'
+      ? Math.floor((totalPurchaseAmount / count) * 100) / 100
+      : Number(safeInput.toFixed(2));
+
+  const remainderCents =
+    params.amountMode === 'total'
+      ? Math.round(totalPurchaseAmount * 100) - Math.round(perInstallmentBase * 100) * count
+      : 0;
+
+  let inCurrentCycleCount = 0;
+  let inCurrentCycleTotal = 0;
+  let inNextCycleCount = 0;
+  let inNextCycleTotal = 0;
+  let inLaterCyclesCount = 0;
+  let inLaterCyclesTotal = 0;
+  let inEarlierCyclesCount = 0;
+  let inEarlierCyclesTotal = 0;
+
+  const schedule: CardInstallmentImpactPreview['schedule'] = [];
+
+  for (let idx = 0; idx < count; idx += 1) {
+    const installmentNumber = idx + 1;
+    const comp = addMonthsToCompetencia(firstCompetencia, idx);
+    const extraCent = idx < remainderCents ? 0.01 : 0;
+    const amount = Number((perInstallmentBase + extraCent).toFixed(2));
+    schedule.push({ installmentNumber, competencia: comp, amount });
+
+    if (comp === params.currentCompetencia) {
+      inCurrentCycleCount += 1;
+      inCurrentCycleTotal += amount;
+    } else if (comp === nextCompetencia) {
+      inNextCycleCount += 1;
+      inNextCycleTotal += amount;
+    } else if (comp > nextCompetencia) {
+      inLaterCyclesCount += 1;
+      inLaterCyclesTotal += amount;
+    } else {
+      inEarlierCyclesCount += 1;
+      inEarlierCyclesTotal += amount;
+    }
+  }
+
+  return {
+    firstCompetencia,
+    currentCompetencia: params.currentCompetencia,
+    nextCompetencia,
+    totalInstallments: count,
+    installmentAmount: Number((perInstallmentBase + (remainderCents > 0 ? 0.01 : 0)).toFixed(2)),
+    totalPurchaseAmount,
+    inCurrentCycleCount,
+    inCurrentCycleTotal: Number(inCurrentCycleTotal.toFixed(2)),
+    inNextCycleCount,
+    inNextCycleTotal: Number(inNextCycleTotal.toFixed(2)),
+    inLaterCyclesCount,
+    inLaterCyclesTotal: Number(inLaterCyclesTotal.toFixed(2)),
+    inEarlierCyclesCount,
+    inEarlierCyclesTotal: Number(inEarlierCyclesTotal.toFixed(2)),
+    schedule,
+  };
+}
+
+export interface CycleConsolidationOriginInfo {
+  origin: CycleConsolidationOrigin;
+  label: string;
+  detail: string;
+  hasCheckpoint: boolean;
+  hasInterTransfers: boolean;
+  isManualRetroactive: boolean;
+}
+
+/**
+ * Determines how a cycle's balance in RESUMO / Fechamento was consolidated:
+ * Checkpoint + Inter, Somente Inter (Caixa), Somente Checkpoint (Referência),
+ * or Carga manual retroativa (when closing values were manually entered/imported without Checkpoint/Inter logs).
+ */
+export function determineCycleConsolidationOrigin(
+  db: LocalFinanceDB,
+  competencia: string,
+  liveOverrides?: { grossSales?: number; shoppbudEntry?: number; pagbankEntry?: number }
+): CycleConsolidationOriginInfo {
+  const latestCp = getLatestCheckpointForCompetencia(db, competencia);
+  const interSummary = computeInterCashSummary(db, competencia);
+  const savedClosing = db.monthlyClosings?.[competencia];
+
+  const hasCheckpoint = Boolean(latestCp);
+  const hasInterTransfers = interSummary.transfers.length > 0;
+
+  if (hasCheckpoint && hasInterTransfers) {
+    return {
+      origin: 'checkpoint_inter',
+      label: 'Checkpoint + Inter',
+      detail: 'Consolidado com fotografia de competência (Checkpoint) e entradas reais de caixa (Banco Inter).',
+      hasCheckpoint,
+      hasInterTransfers,
+      isManualRetroactive: false,
+    };
+  }
+
+  if (hasInterTransfers && !hasCheckpoint) {
+    return {
+      origin: 'inter_only',
+      label: 'Somente Inter (Caixa)',
+      detail: 'Consolidado por transferências de caixa no Banco Inter (sem Checkpoint de competência vinculado).',
+      hasCheckpoint,
+      hasInterTransfers,
+      isManualRetroactive: false,
+    };
+  }
+
+  if (hasCheckpoint && !hasInterTransfers) {
+    return {
+      origin: 'checkpoint_only',
+      label: 'Somente Checkpoint (Referência)',
+      detail: 'Baseado apenas na fotografia Shoppbud/PagBank; registre as transferências no Inter quando o caixa cair.',
+      hasCheckpoint,
+      hasInterTransfers,
+      isManualRetroactive: false,
+    };
+  }
+
+  const hasManualValues =
+    Boolean(savedClosing && (savedClosing.grossSales > 0 || savedClosing.netReceived > 0)) ||
+    Boolean(
+      liveOverrides &&
+        ((liveOverrides.grossSales || 0) > 0 ||
+          (liveOverrides.shoppbudEntry || 0) > 0 ||
+          (liveOverrides.pagbankEntry || 0) > 0)
+    );
+
+  if (hasManualValues || savedClosing?.consolidationOrigin === 'manual_retroactive') {
+    return {
+      origin: 'manual_retroactive',
+      label: 'Carga manual retroativa',
+      detail: 'Valores consolidados manualmente no Fechamento/Planilha sem registros automáticos de Checkpoint ou Inter.',
+      hasCheckpoint: false,
+      hasInterTransfers: false,
+      isManualRetroactive: true,
+    };
+  }
+
+  return {
+    origin: 'empty',
+    label: 'Aguardando entradas',
+    detail: 'Nenhuma entrada de caixa (Inter), Checkpoint ou carga manual lançada neste ciclo ainda.',
+    hasCheckpoint: false,
+    hasInterTransfers: false,
+    isManualRetroactive: false,
+  };
+}
+
 
 

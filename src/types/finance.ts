@@ -310,6 +310,19 @@ export interface ShoppbudTracker {
   updatedAt: string;
 }
 
+export type CycleConsolidationOrigin =
+  | 'checkpoint_inter'
+  | 'inter_only'
+  | 'checkpoint_only'
+  | 'manual_retroactive'
+  | 'empty';
+
+export interface CycleReopenAuditEntry {
+  reopenedAt: string;
+  reopenedBy: string;
+  reason: string;
+}
+
 export interface MonthlyClosingRecord {
   competencia: string; // Mês de vencimento/fechamento (ex.: 2026-12)
   salesCompetencia?: string; // Mês de referência das vendas (ex.: 2026-11)
@@ -341,6 +354,8 @@ export interface MonthlyClosingRecord {
   interShoppbudTotal?: number; // Total transferido Shoppbud -> Inter
   interPagBankTotal?: number; // Total transferido PagBank -> Inter
   interZeuGrossTotal?: number; // Total bruto transferido Zeu -> Inter
+  consolidationOrigin?: CycleConsolidationOrigin; // Origem do saldo (Checkpoint + Inter × Carga manual retroativa)
+  reopenHistory?: CycleReopenAuditEntry[]; // Auditoria de reaberturas para ajuste com motivo
   cycleLocked?: boolean; // Trava do ciclo (a partir do dia 30/dia 1º)
   lockedAt?: string;
   lockedBy?: string;
@@ -369,6 +384,10 @@ export interface SheetComparisonReport {
   sheetTxCount: number;
   appTxTotal: number;
   sheetTxTotal: number;
+  totalDiffBRL?: number;
+  toleranceBRL?: number;
+  withinTolerance?: boolean;
+  absorbedRoundingCount?: number;
   onlyInAppCount: number;
   onlyInSheetCount: number;
   conflictsCount: number;
@@ -447,6 +466,7 @@ export interface LocalFinanceDB {
   quickSuggestions: string[];
   cardQuickSuggestions: string[];
   hasSeenGuideByEmail: Record<string, boolean>;
+  reconciliationToleranceBRL?: number; // Tolerância configurável em centavos (padrão R$ 0,05)
   sheetsMeta: SheetsSyncMetadata;
 }
 

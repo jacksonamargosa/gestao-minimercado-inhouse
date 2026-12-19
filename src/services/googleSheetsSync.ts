@@ -36,6 +36,7 @@ import {
   formatCategoryCell,
   getAllCards,
   getCategories,
+  getReconciliationToleranceBRL,
   getTransactionCanonicalKey,
   getTransactionCategory,
   getTransactionSubcategory,
@@ -1969,9 +1970,11 @@ export async function compareAppWithGoogleSheets(
     sheetByLooseKey.set(buildLooseKey(tx), tx);
   }
 
+  const toleranceBRL = getReconciliationToleranceBRL(localDb);
   const matchedSheetIds = new Set<string>();
   const onlyInApp: FinanceTransaction[] = [];
   const conflictingItems: SheetConflictItem[] = [];
+  let absorbedRoundingCount = 0;
 
   for (const appTx of appTxs) {
     const canon = getTransactionCanonicalKey(appTx);
@@ -1990,10 +1993,13 @@ export async function compareAppWithGoogleSheets(
 
     matchedSheetIds.add(sheetMatch.id);
     const diffs: string[] = [];
-    if (Math.abs(appTx.amount - sheetMatch.amount) > 0.01) {
+    const amountDiff = Math.abs(appTx.amount - sheetMatch.amount);
+    if (amountDiff > toleranceBRL + 0.0001) {
       diffs.push(
         `Valor: App R$ ${appTx.amount.toFixed(2).replace('.', ',')} × Planilha R$ ${sheetMatch.amount.toFixed(2).replace('.', ',')}`
       );
+    } else if (amountDiff > 0.0001) {
+      absorbedRoundingCount += 1;
     }
     if (appTx.checked !== sheetMatch.checked) {
       diffs.push(
@@ -2017,7 +2023,7 @@ export async function compareAppWithGoogleSheets(
     (sTx) => !matchedSheetIds.has(sTx.id)
   );
 
-  // Detect internal duplicate candidates across months in local app
+  // Detect internal duplicate candidates across months in local app (respecting cent tolerance)
   const byComp = new Map<string, FinanceTransaction[]>();
   for (const tx of appTxs) {
     const arr = byComp.get(tx.competencia) || [];
@@ -2026,7 +2032,7 @@ export async function compareAppWithGoogleSheets(
   }
   const duplicateAppItems: SheetDuplicateItem[] = [];
   for (const monthList of byComp.values()) {
-    const dupMap = findMonthDuplicateMap(monthList);
+    const dupMap = findMonthDuplicateMap(monthList, toleranceBRL);
     const seenKeys = new Map<string, string>();
     for (const tx of monthList) {
       const key = `${(tx.cardName || tx.paymentMethod).toLowerCase()}|${normalizeDescriptionForKey(tx.description)}|${Math.round(tx.amount * 100)}|${tx.installmentNumber}/${tx.totalInstallments}`;
@@ -2044,6 +2050,8 @@ export async function compareAppWithGoogleSheets(
 
   const appTxTotal = Number(appTxs.reduce((acc, t) => acc + t.amount, 0).toFixed(2));
   const sheetTxTotal = Number(sheetTxs.reduce((acc, t) => acc + t.amount, 0).toFixed(2));
+  const totalDiffBRL = Number((appTxTotal - sheetTxTotal).toFixed(2));
+  const withinTolerance = Math.abs(totalDiffBRL) <= toleranceBRL + 0.0001;
 
   return {
     comparedAt: new Date().toISOString(),
@@ -2052,6 +2060,10 @@ export async function compareAppWithGoogleSheets(
     sheetTxCount: sheetTxs.length,
     appTxTotal,
     sheetTxTotal,
+    totalDiffBRL,
+    toleranceBRL,
+    withinTolerance,
+    absorbedRoundingCount,
     onlyInAppCount: onlyInApp.length,
     onlyInSheetCount: onlyInSheet.length,
     conflictsCount: conflictingItems.length,

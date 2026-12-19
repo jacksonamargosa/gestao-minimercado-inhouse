@@ -1744,6 +1744,15 @@ export function SettingsModal({
                           Duplicidades: <strong>{compareReport.duplicateInAppCount}</strong>
                         </div>
                       </div>
+                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        Batimento RESUMO / Pagamentos Mês com tolerância{' '}
+                        <strong>±{formatMoney(compareReport.toleranceBRL ?? 0.05, hideValues)}</strong>
+                        {(compareReport.absorbedRoundingCount ?? 0) > 0
+                          ? ` · ${compareReport.absorbedRoundingCount} diferença(s) de centavos absorvida(s)`
+                          : compareReport.withinTolerance
+                            ? ' · Totais dentro da tolerância'
+                            : ''}
+                      </p>
 
                       {/* 1. Só no App -> Enviar para Planilha */}
                       {compareReport.onlyInAppItems.length > 0 && (

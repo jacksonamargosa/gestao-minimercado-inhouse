@@ -6,12 +6,14 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Info,
   Lock,
   RefreshCw,
   Settings,
   ShieldCheck,
   Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
 import type {
   CategoryConfig,
@@ -27,16 +29,19 @@ import {
   computeMonthTotals,
   computeZeuRecoverySplit,
   createDatedBackupSnapshot,
+  determineCycleConsolidationOrigin,
   findCycleDuplicatePairs,
   getEffectiveTransactionsForCompetencia,
   getLatestCheckpointForCompetencia,
   getPaymentChannelLabel,
+  getReconciliationToleranceBRL,
   isCycleCloseWindowOpen,
   isCycleLocked,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
   formatCompetenciaLong,
+  formatCompetenciaShort,
   formatISOToBR,
   formatMoney,
   parseBRL,
@@ -60,7 +65,8 @@ interface FechamentoConfigTabProps {
   onNavigateTab: (tab: MainTab) => void;
   onSaveClosing: (record: MonthlyClosingRecord) => void;
   onSaveReportSnapshot: (snapshot: EvandroReportSnapshot) => void;
-  onToggleCycleLock: (competencia: string, lock: boolean) => void;
+  onToggleCycleLock: (competencia: string, lock: boolean, reason?: string) => void;
+  onUpdateTolerance: (toleranceBRL: number) => void;
   onTrashDuplicate: (txId: string) => void;
   onSaveCategories: (categories: CategoryConfig[]) => void;
   onMigrateAndSaveCategories: (params: {
@@ -102,6 +108,7 @@ export function FechamentoConfigTab({
   onSaveClosing,
   onSaveReportSnapshot,
   onToggleCycleLock,
+  onUpdateTolerance,
   onTrashDuplicate,
   onSaveCategories,
   onMigrateAndSaveCategories,
@@ -135,15 +142,16 @@ export function FechamentoConfigTab({
     () => isCycleCloseWindowOpen(selectedCompetencia),
     [selectedCompetencia]
   );
+  const toleranceBRL = useMemo(() => getReconciliationToleranceBRL(db), [db]);
 
-  // Audit suspected duplicates within the cycle before closing
+  // Audit suspected duplicates within the cycle before closing (respecting configurable cent tolerance)
   const cycleTxs = useMemo(
     () => getEffectiveTransactionsForCompetencia(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
   const cycleDuplicatePairs = useMemo(
-    () => findCycleDuplicatePairs(cycleTxs),
-    [cycleTxs]
+    () => findCycleDuplicatePairs(cycleTxs, toleranceBRL),
+    [cycleTxs, toleranceBRL]
   );
 
   const [grossInput, setGrossInput] = useState('');
@@ -154,6 +162,16 @@ export function FechamentoConfigTab({
   const [notesInput, setNotesInput] = useState('');
   const [includeEvolution3Cycles, setIncludeEvolution3Cycles] = useState(false);
   const [localBackupDoneAt, setLocalBackupDoneAt] = useState<string | null>(null);
+  const [showLagTooltip, setShowLagTooltip] = useState(false);
+  const [reopenModalOpen, setReopenModalOpen] = useState(false);
+  const [reopenReason, setReopenReason] = useState('');
+  const [toleranceInput, setToleranceInput] = useState(() =>
+    toleranceBRL.toFixed(2).replace('.', ',')
+  );
+
+  useEffect(() => {
+    setToleranceInput(toleranceBRL.toFixed(2).replace('.', ','));
+  }, [toleranceBRL]);
 
   const syncAlertReasons = useMemo(() => {
     const reasons: string[] = [];
@@ -235,6 +253,17 @@ export function FechamentoConfigTab({
   const evandroAdvances = Math.max(0, parseBRL(advancesInput));
   const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
 
+  const consolidationOriginInfo = useMemo(
+    () =>
+      determineCycleConsolidationOrigin(db, selectedCompetencia, {
+        grossSales,
+        shoppbudEntry,
+        pagbankEntry,
+      }),
+    [db, selectedCompetencia, grossSales, shoppbudEntry, pagbankEntry]
+  );
+  const reopenHistory = savedClosing?.reopenHistory || [];
+
   const liveReportSnapshot = useMemo(
     () =>
       buildEvandroAccountabilitySnapshot(db, selectedCompetencia, {
@@ -307,6 +336,8 @@ export function FechamentoConfigTab({
       evandroProLabore30: evandroShare30,
       evandroAdvances: Number(evandroAdvances.toFixed(2)),
       evandroFinalToReceive,
+      consolidationOrigin: consolidationOriginInfo.origin,
+      reopenHistory: savedClosing?.reopenHistory,
       cycleLocked: lockAfterSave ? true : cycleLocked,
       lockedAt: lockAfterSave ? nowIso : savedClosing?.lockedAt,
       lockedBy: lockAfterSave ? currentUserEmail : savedClosing?.lockedBy,
@@ -323,6 +354,23 @@ export function FechamentoConfigTab({
     if (lockAfterSave) {
       onToggleCycleLock(selectedCompetencia, true);
     }
+  };
+
+  const handleConfirmReopen = () => {
+    const cleanReason = reopenReason.trim();
+    if (cleanReason.length < 5) {
+      onNotify('Informe um motivo com pelo menos 5 caracteres para reabrir o ciclo.', 'warning');
+      return;
+    }
+    onToggleCycleLock(selectedCompetencia, false, cleanReason);
+    setReopenReason('');
+    setReopenModalOpen(false);
+  };
+
+  const handleApplyTolerance = (value: number) => {
+    const clamped = Number(Math.min(1, Math.max(0, value)).toFixed(2));
+    onUpdateTolerance(clamped);
+    setToleranceInput(clamped.toFixed(2).replace('.', ','));
   };
 
   const handleOneClickBackup = () => {
@@ -486,14 +534,14 @@ export function FechamentoConfigTab({
       {/* Cycle Consolidation + 70/30 Division */}
       <div className="print:hidden grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
               Entradas no Inter & Retenção Shoppbud
             </h2>
             {cycleLocked ? (
               <span className="inline-flex items-center gap-1 text-xs font-bold text-[#047857] dark:text-[#10B981]">
                 <Lock className="w-3.5 h-3.5" />
-                Ciclo Travado
+                Ciclo Fechado
               </span>
             ) : (
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
@@ -502,6 +550,72 @@ export function FechamentoConfigTab({
                   : 'Em andamento (trava oficial a partir do dia 30/dia 1º)'}
               </span>
             )}
+          </div>
+
+          {/* Origem do Saldo no RESUMO / Fechamento + Separação Caixa (Inter) × Competência (Checkpoint) */}
+          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Origem do saldo (RESUMO):
+                </span>
+                <span
+                  className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                    consolidationOriginInfo.origin === 'checkpoint_inter'
+                      ? 'bg-[#047857]/10 border-[#047857]/30 text-[#047857] dark:text-[#10B981]'
+                      : consolidationOriginInfo.origin === 'manual_retroactive'
+                        ? 'bg-[#B45309]/10 border-[#B45309]/30 text-[#B45309] dark:text-[#F59E0B]'
+                        : 'bg-[#0057B8]/10 border-[#0057B8]/30 text-[#0057B8] dark:text-[#3B82F6]'
+                  }`}
+                >
+                  {consolidationOriginInfo.label}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLagTooltip((v) => !v)}
+                title="O Checkpoint registra a fotografia de venda/retenção daquele ciclo de referência. As Entradas de caixa (Inter) registram quando o dinheiro entra efetivamente na conta para pagar contas do mês."
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
+              >
+                <Info className="w-3.5 h-3.5" />
+                <span>Defasagem venda × repasse</span>
+              </button>
+            </div>
+
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              {consolidationOriginInfo.detail}
+            </p>
+
+            {showLagTooltip && (
+              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#0057B8]/30 dark:border-[#3B82F6]/30 p-2.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
+                <strong>Competência × Caixa:</strong> o <strong>Checkpoint de referência</strong>{' '}
+                mostra a venda bruta e retenção do mês de referência (ex.: Outubro) sem substituir
+                o extrato bancário. Já <strong>Entradas de caixa no ciclo (Inter)</strong> mostra o
+                que efetivamente entrou no Banco Inter naquele mês de pagamento (ex.: resgate de
+                Outubro caindo no caixa de Novembro).
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  Entradas de caixa no ciclo (Inter) · {interSummary.transfers.length} transf.
+                </span>
+                <strong className="num-value text-[#047857] dark:text-[#10B981]">
+                  {formatMoney(interSummary.interTotalAvailable, hideValues)}
+                </strong>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  Checkpoint de referência do ciclo ({formatCompetenciaShort(selectedCompetencia)})
+                </span>
+                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {latestCheckpoint
+                    ? `Bruto ${formatMoney(latestCheckpoint.grossSalesShoppbud, hideValues)} · Disp. ${formatMoney(latestCheckpoint.availableShoppbud, hideValues)}`
+                    : 'Sem checkpoint no ciclo'}
+                </strong>
+              </div>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -771,11 +885,14 @@ export function FechamentoConfigTab({
             ) : (
               <button
                 type="button"
-                onClick={() => onToggleCycleLock(selectedCompetencia, false)}
+                onClick={() => {
+                  setReopenReason('');
+                  setReopenModalOpen(true);
+                }}
                 className="w-full min-h-[46px] px-4 rounded-xl border border-[#B45309]/45 dark:border-[#F59E0B]/45 text-[#B45309] dark:text-[#F59E0B] text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-[#B45309]/10"
               >
                 <Unlock className="w-4 h-4" />
-                <span>Destravar Ciclo para Edição (Master)</span>
+                <span>Reabrir para ajuste (com motivo)</span>
               </button>
             )}
 
@@ -789,6 +906,83 @@ export function FechamentoConfigTab({
               <span>Sincronizar agora com Google Sheets</span>
             </button>
           </div>
+
+          {/* Tolerância de centavos (Anti-duplicidade e Batimento RESUMO / Planilha) */}
+          <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#243044] space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Tolerância de centavos (conciliação)
+              </span>
+              <span className="font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                ±{formatMoney(toleranceBRL, false)}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Absorve arredondamentos e tarifas na conferência anti-duplicidade e no batimento com
+              a planilha (RESUMO / Pagamentos Mês).
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[0, 0.05, 0.1, 0.25].map((preset) => {
+                const active = Math.abs(toleranceBRL - preset) < 0.001;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => handleApplyTolerance(preset)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                      active
+                        ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    R$ {preset.toFixed(2).replace('.', ',')}
+                  </button>
+                );
+              })}
+              <div className="flex items-center gap-1 ml-auto">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={toleranceInput}
+                  onChange={(e) => setToleranceInput(e.target.value)}
+                  onBlur={() => handleApplyTolerance(parseBRL(toleranceInput))}
+                  aria-label="Tolerância personalizada em reais"
+                  className="w-16 min-h-[32px] px-2 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] text-right"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleApplyTolerance(parseBRL(toleranceInput))}
+                  className="min-h-[32px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  OK
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Auditoria de Reaberturas do Ciclo */}
+          {reopenHistory.length > 0 && (
+            <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1.5 text-[11px]">
+              <p className="font-bold text-[#B45309] dark:text-[#F59E0B]">
+                Histórico de reaberturas para ajuste ({reopenHistory.length})
+              </p>
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                {reopenHistory.slice(0, 5).map((item, idx) => (
+                  <div
+                    key={`${item.reopenedAt}-${idx}`}
+                    className="rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] px-2.5 py-1.5 text-[#475569] dark:text-[#94A3B8]"
+                  >
+                    <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                      {item.reason}
+                    </p>
+                    <p className="text-[10px]">
+                      {formatISOToBR(item.reopenedAt.slice(0, 10))} · {item.reopenedBy}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       </div>
 
@@ -825,6 +1019,83 @@ export function FechamentoConfigTab({
           onNotify={onNotify}
         />
       </section>
+
+      {/* Modal: Reabrir Ciclo para Ajuste (com registro obrigatório de motivo) */}
+      {reopenModalOpen && (
+        <div
+          className="print:hidden fixed inset-0 z-[75] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reopen-cycle-modal-title"
+          onClick={() => setReopenModalOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-md bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between gap-2">
+              <div>
+                <h3
+                  id="reopen-cycle-modal-title"
+                  className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2"
+                >
+                  <Unlock className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B]" />
+                  <span>Reabrir para ajuste</span>
+                </h3>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · registro obrigatório na
+                  auditoria
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReopenModalOpen(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8]"
+                aria-label="Fechar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <div className="rounded-xl bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 border border-[#B45309]/35 dark:border-[#F59E0B]/35 p-3 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                Ao reabrir, lançamentos, checkpoints e transferências deste ciclo voltarão a ficar
+                editáveis até que você trave novamente no Fechamento.
+              </div>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Motivo da reabertura (obrigatório)
+                </span>
+                <textarea
+                  rows={3}
+                  value={reopenReason}
+                  onChange={(e) => setReopenReason(e.target.value)}
+                  placeholder="Ex.: Ajuste de tarifa no extrato do Inter ou correção de parcela da fatura Atacadão..."
+                  className="w-full p-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </label>
+            </div>
+
+            <div className="px-5 py-4 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReopenModalOpen(false)}
+                className="min-h-[44px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#475569] dark:text-[#94A3B8]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={reopenReason.trim().length < 5}
+                onClick={handleConfirmReopen}
+                className="min-h-[44px] px-5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-sm font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Confirmar reabertura
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
