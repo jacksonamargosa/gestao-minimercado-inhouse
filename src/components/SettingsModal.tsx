@@ -69,6 +69,7 @@ import {
   generateId,
   parseBRL,
 } from '../utils/format';
+import { APP_BUILD_TIME_BR, APP_VERSION } from '../utils/appVersion';
 import {
   buildDriveLocateUrl,
   buildSpreadsheetOpenUrl,
@@ -2018,7 +2019,7 @@ export function SettingsModal({
           )}
 
           {/* 8. Sair da conta */}
-          <section className="pt-4 border-t border-[#E2E8F0] dark:border-[#243044]">
+          <section className="pt-4 border-t border-[#E2E8F0] dark:border-[#243044] space-y-3">
             <button
               type="button"
               onClick={onLogout}
@@ -2027,6 +2028,10 @@ export function SettingsModal({
               <LogOut className="w-4 h-4" />
               <span>Sair da conta</span>
             </button>
+            <footer className="print:hidden pt-1 text-center text-[11px] text-[#64748B] dark:text-[#94A3B8] num-value">
+              Gestão Minimercado InHouse · <strong className="font-semibold">{APP_VERSION}</strong>{' '}
+              · Última atualização: {APP_BUILD_TIME_BR}
+            </footer>
           </section>
         </div>
       </div>

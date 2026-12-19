@@ -94,6 +94,7 @@ import { MobileMenuSheet } from './components/MobileMenuSheet';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickActionFab, type QuickCaptureMode } from './components/QuickActionFab';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
+import { APP_BUILD_TIME_BR, APP_VERSION } from './utils/appVersion';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -2520,6 +2521,12 @@ export default function App() {
             onNotify={notify}
           />
         )}
+
+        {/* Discreet App Version & Build Timestamp Footer (hidden in @media print) */}
+        <footer className="print:hidden mt-8 pt-3 border-t border-[#E2E8F0]/70 dark:border-[#243044]/70 text-center text-[11px] text-[#64748B] dark:text-[#94A3B8] num-value">
+          InHouse <strong className="font-semibold">{APP_VERSION}</strong> · Última atualização:{' '}
+          {APP_BUILD_TIME_BR}
+        </footer>
       </main>
 
       {/* Floating "+" Quick Action FAB (Manual, Foto, Áudio) — Master & Usuário on Teto/Fluxo & Cartões */}
