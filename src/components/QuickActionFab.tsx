@@ -1,22 +1,27 @@
 import { useState } from 'react';
 import { Camera, CreditCard, Mic, Plus, X } from 'lucide-react';
+import type { UserRole } from '../types/finance';
 
 export type QuickCaptureMode = 'manual' | 'foto' | 'audio';
 
 interface QuickActionFabProps {
   visible: boolean;
   disabled?: boolean;
+  effectiveRole?: UserRole;
   onSelectMode: (mode: QuickCaptureMode) => void;
 }
 
 export function QuickActionFab({
   visible,
   disabled = false,
+  effectiveRole = 'master',
   onSelectMode,
 }: QuickActionFabProps) {
   const [open, setOpen] = useState(false);
 
   if (!visible) return null;
+
+  const isOperationalUser = effectiveRole !== 'master';
 
   const choose = (mode: QuickCaptureMode) => {
     setOpen(false);
@@ -34,29 +39,35 @@ export function QuickActionFab({
             aria-hidden="true"
           />
 
-          {/* 3 Direct Quick Actions */}
+          {/* Operational Card Purchase & Receipt Quick Actions */}
           <div
             role="menu"
-            aria-label="Opções de lançamento rápido"
+            aria-label={
+              isOperationalUser
+                ? 'Ações operacionais de compra no cartão'
+                : 'Opções de lançamento rápido'
+            }
             className="relative z-40 flex flex-col items-end gap-2 mb-1"
           >
-            <button
-              type="button"
-              role="menuitem"
-              disabled={disabled}
-              onClick={() => choose('audio')}
-              className="min-h-[46px] pl-4 pr-3.5 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shadow-xl flex items-center gap-3 text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8] dark:hover:border-[#3B82F6] disabled:opacity-50 transition-colors"
-            >
-              <span className="text-right">
-                <span className="block leading-tight">Por áudio</span>
-                <span className="block text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
-                  Ditar compra no cartão
+            {!isOperationalUser && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={disabled}
+                onClick={() => choose('audio')}
+                className="min-h-[46px] pl-4 pr-3.5 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shadow-xl flex items-center gap-3 text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8] dark:hover:border-[#3B82F6] disabled:opacity-50 transition-colors"
+              >
+                <span className="text-right">
+                  <span className="block leading-tight">Por áudio</span>
+                  <span className="block text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                    Ditar compra no cartão
+                  </span>
                 </span>
-              </span>
-              <span className="w-9 h-9 rounded-xl bg-[#0284C7]/12 dark:bg-[#38BDF8]/18 text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center shrink-0">
-                <Mic className="w-4 h-4" />
-              </span>
-            </button>
+                <span className="w-9 h-9 rounded-xl bg-[#0284C7]/12 dark:bg-[#38BDF8]/18 text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center shrink-0">
+                  <Mic className="w-4 h-4" />
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -66,9 +77,13 @@ export function QuickActionFab({
               className="min-h-[46px] pl-4 pr-3.5 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shadow-xl flex items-center gap-3 text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8] dark:hover:border-[#3B82F6] disabled:opacity-50 transition-colors"
             >
               <span className="text-right">
-                <span className="block leading-tight">Por foto</span>
+                <span className="block leading-tight">
+                  {isOperationalUser ? 'Comprovante / foto' : 'Por foto'}
+                </span>
                 <span className="block text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
-                  Ler cupom ou comprovante
+                  {isOperationalUser
+                    ? 'Anexar cupom de compra no cartão'
+                    : 'Ler cupom ou comprovante'}
                 </span>
               </span>
               <span className="w-9 h-9 rounded-xl bg-[#047857]/12 dark:bg-[#10B981]/18 text-[#047857] dark:text-[#10B981] flex items-center justify-center shrink-0">
@@ -84,9 +99,13 @@ export function QuickActionFab({
               className="min-h-[46px] pl-4 pr-3.5 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shadow-xl flex items-center gap-3 text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8] dark:hover:border-[#3B82F6] disabled:opacity-50 transition-colors"
             >
               <span className="text-right">
-                <span className="block leading-tight">Compra manual</span>
+                <span className="block leading-tight">
+                  {isOperationalUser ? 'Compra no cartão' : 'Compra manual'}
+                </span>
                 <span className="block text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
-                  Formulário padrão de cartão
+                  {isOperationalUser
+                    ? 'Atacadão, Inter ou Evandro (1/N)'
+                    : 'Formulário padrão de cartão'}
                 </span>
               </span>
               <span className="w-9 h-9 rounded-xl bg-[#0057B8]/12 dark:bg-[#3B82F6]/18 text-[#0057B8] dark:text-[#3B82F6] flex items-center justify-center shrink-0">
@@ -103,7 +122,11 @@ export function QuickActionFab({
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-label={open ? 'Fechar ações rápidas' : 'Lançar compra rápida'}
-        title="Lançar compra rápida (Manual, Foto ou Áudio)"
+        title={
+          isOperationalUser
+            ? 'Lançar compra no cartão ou comprovante operacional'
+            : 'Lançar compra rápida (Manual, Foto ou Áudio)'
+        }
         className={`relative z-40 w-14 h-14 rounded-2xl shadow-lg flex items-center justify-center transition-all active:scale-95 ${
           open
             ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A]'

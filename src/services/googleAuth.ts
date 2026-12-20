@@ -80,12 +80,77 @@ export function clearCachedAccessToken(): void {
   cachedTokenExpiresAt = 0;
 }
 
+interface GisTokenClientLike {
+  requestAccessToken: (opts?: { prompt?: string; hint?: string }) => void;
+}
+
+interface GisOAuth2Like {
+  initTokenClient: (config: {
+    client_id: string;
+    scope: string;
+    hint?: string;
+    callback: (resp: { access_token?: string; expires_in?: number; error?: string }) => void;
+    error_callback?: () => void;
+  }) => GisTokenClientLike;
+}
+
 /**
  * Non-blocking check for a live in-memory Workspace OAuth token.
  * Never opens a popup in the background (popups are only opened on explicit user click).
  */
 export async function ensureWorkspaceAccessToken(_hintEmail?: string): Promise<string | null> {
   return getCachedAccessToken();
+}
+
+/**
+ * Attempts a single background silent token refresh (prompt: 'none') without opening popups.
+ * Returns the renewed access token if available, or null so the UI can offer a 1-click reauth popup.
+ */
+export async function trySilentTokenRefresh(hintEmail?: string): Promise<string | null> {
+  const existing = getCachedAccessToken();
+  if (existing) return existing;
+
+  const win = window as unknown as {
+    google?: { accounts?: { oauth2?: GisOAuth2Like } };
+  };
+  const oauth2 = win.google?.accounts?.oauth2;
+  if (!oauth2 || !ACTIVE_GOOGLE_CLIENT_ID) {
+    return null;
+  }
+
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    const finish = (token: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(token);
+    };
+
+    const timer = window.setTimeout(() => finish(null), 3500);
+
+    try {
+      const client = oauth2.initTokenClient({
+        client_id: ACTIVE_GOOGLE_CLIENT_ID,
+        scope: GOOGLE_AUTH_SCOPES.join(' '),
+        hint: hintEmail,
+        callback: (resp) => {
+          if (resp?.access_token && !resp.error) {
+            cachedAccessToken = resp.access_token;
+            const ttlSec = Number(resp.expires_in) || 3000;
+            cachedTokenExpiresAt = Date.now() + Math.max(60, ttlSec - 120) * 1000;
+            finish(resp.access_token);
+          } else {
+            finish(null);
+          }
+        },
+        error_callback: () => finish(null),
+      });
+      client.requestAccessToken({ prompt: 'none', hint: hintEmail });
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 export function initGoogleSession(

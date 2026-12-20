@@ -85,12 +85,17 @@ export const INTER_TRANSFER_ORIGINS = [
 ] as const;
 export type InterTransferOrigin = (typeof INTER_TRANSFER_ORIGINS)[number];
 
+export type InterTransferStatus = 'pendente' | 'confirmada';
+
 export interface InterTransferEntry {
   id: string;
   competencia: string; // YYYY-MM (ciclo de competência)
   date: string; // YYYY-MM-DD
   origin: InterTransferOrigin;
   grossAmount: number; // Valor bruto da transferência
+  status?: InterTransferStatus; // 'pendente' = aguardando conferência; ausente/'confirmada' = conciliada no caixa do Inter
+  confirmedAt?: string;
+  confirmedBy?: string;
   note?: string;
   createdBy?: string;
   updatedAt?: string;
@@ -108,6 +113,7 @@ export interface EvandroReportCyclePoint {
   label: string;
   grossSales: number;
   shoppbudRetentionPct: number;
+  hasCheckpoint?: boolean;
   netProfit: number;
   masterShare70: number;
   evandroShare30: number;
@@ -349,6 +355,7 @@ export interface MonthlyClosingRecord {
   otherReceipts?: CycleOtherReceipt[]; // Outros recebimentos / transferências de cartões / acertos
   otherReceiptsTotal?: number; // Soma de otherReceipts (mantido separado do repasse principal)
   extraRecoveredByZeu: number;
+  zeuManualAdjustmentReason?: string;
   totalRecoveredByZeu: number;
   zeuCommission20: number;
   restock50: number;

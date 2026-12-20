@@ -25,6 +25,7 @@ import {
   type InterTransferDuplicatePair,
   type InterTransferEntry,
   type InterTransferOrigin,
+  type InterTransferStatus,
   type InvoiceItemCategory,
   type LocalFinanceDB,
   type MonthlyClosingRecord,
@@ -576,6 +577,9 @@ export function loadLocalDB(): LocalFinanceDB {
                 ? t.origin
                 : 'PagBank -> Inter',
             grossAmount: Number(Math.max(0, Number(t.grossAmount) || 0).toFixed(2)),
+            status: t.status === 'pendente' ? 'pendente' : 'confirmada',
+            confirmedAt: t.confirmedAt,
+            confirmedBy: t.confirmedBy,
             note: t.note?.trim() || undefined,
             createdBy: t.createdBy,
             updatedAt: t.updatedAt,
@@ -1574,6 +1578,16 @@ export function buildTransactionsFromImportedInvoice(
   return { transactions: created, skippedDuplicates, projectedFutureCount };
 }
 
+export function buildRecurringDedupKey(
+  description: string,
+  dueDay: number,
+  competencia: string
+): string {
+  const normDesc = normalizeDescriptionForKey(description);
+  const safeDay = String(clampDay(dueDay, 10)).padStart(2, '0');
+  return `${normDesc}|${safeDay}|${competencia}`;
+}
+
 export function getEffectiveTransactionsForCompetencia(
   db: LocalFinanceDB,
   competencia: string
@@ -1583,6 +1597,17 @@ export function getEffectiveTransactionsForCompetencia(
     direct.map((t) => t.recurringRuleId).filter((id): id is string => Boolean(id))
   );
 
+  // Deduplicate materialized non-card bills/Pix against inherited recurring rules by (description + dueDay + cycle)
+  const materializedBillKeys = new Set<string>();
+  for (const tx of direct) {
+    if (tx.kind === 'cartao' || tx.cardName) continue;
+    const rawDate = tx.dueDate || tx.purchaseDate || `${competencia}-10`;
+    const day = Number.parseInt(rawDate.slice(8, 10), 10) || 10;
+    const key = buildRecurringDedupKey(tx.description, day, competencia);
+    if (key) materializedBillKeys.add(key);
+  }
+
+  const emittedVirtualKeys = new Set<string>();
   const virtualRecurring: FinanceTransaction[] = [];
   for (const rule of db.recurringRules) {
     if (!rule.active) continue;
@@ -1592,6 +1617,11 @@ export function getEffectiveTransactionsForCompetencia(
     if (existingRuleIds.has(rule.id)) continue;
 
     const txDate = clampDateInCompetencia(competencia, rule.dayOfMonth);
+    const resolvedDay = Number.parseInt(txDate.slice(8, 10), 10) || rule.dayOfMonth;
+    const ruleDedupKey = buildRecurringDedupKey(rule.description, resolvedDay, competencia);
+    if (materializedBillKeys.has(ruleDedupKey) || emittedVirtualKeys.has(ruleDedupKey)) continue;
+    emittedVirtualKeys.add(ruleDedupKey);
+
     const inferred = inferCategoryAndSubcategory(rule.description, 'fixo', undefined, db.categories);
     virtualRecurring.push({
       id: `VIRTUAL-${rule.id}-${competencia}`,
@@ -1715,7 +1745,21 @@ export function applyBillOrPixEdit(
 
   const cleanDescription = updates.description.trim();
   const safeAmount = Number(Math.max(0.01, updates.amount).toFixed(2));
-  const cleanNote = updates.note?.trim() || undefined;
+  const rawNote = updates.note?.trim() || '';
+  const shouldAppendRecurringChangeLog =
+    (scope === 'future' || scope === 'all') &&
+    (isBillPartOfSeries(db, originalTx) || updates.isRecurring);
+  const todayBR = formatISOToBR(getTodayISO());
+  const changeLogEntry = shouldAppendRecurringChangeLog
+    ? `Alterado em ${todayBR}: de ${formatBRL(originalTx.amount)} para ${formatBRL(safeAmount)}`
+    : '';
+  const cleanNote = changeLogEntry
+    ? rawNote.includes(changeLogEntry)
+      ? rawNote
+      : rawNote
+        ? `${rawNote} · ${changeLogEntry}`
+        : changeLogEntry
+    : rawNote || undefined;
   const paymentMethod: BillPaymentMethod = updates.boletoPixType === 'Boleto' ? 'Boleto' : 'Pix';
   const targetCompetencia = normalizedDate.slice(0, 7);
   const targetDay = clampDay(Number.parseInt(normalizedDate.slice(8, 10), 10) || 10, 10);
@@ -3093,19 +3137,30 @@ export function createInterTransferEntry(params: {
   date: string;
   origin: InterTransferOrigin;
   grossAmount: number;
+  status?: InterTransferStatus;
+  confirmedAt?: string;
+  confirmedBy?: string;
   note?: string;
   createdBy?: string;
 }): InterTransferEntry {
   const cleanDate = normalizeToISODate(params.date) || `${params.competencia}-01`;
+  const resolvedStatus: InterTransferStatus =
+    params.status === 'pendente' ? 'pendente' : 'confirmada';
+  const nowISO = new Date().toISOString();
   return {
     id: params.id || generateId('TRF'),
     competencia: params.competencia,
     date: cleanDate,
     origin: params.origin,
     grossAmount: Number(Math.max(0, Number(params.grossAmount) || 0).toFixed(2)),
+    status: resolvedStatus,
+    confirmedAt:
+      resolvedStatus === 'confirmada' ? params.confirmedAt || nowISO : undefined,
+    confirmedBy:
+      resolvedStatus === 'confirmada' ? params.confirmedBy || params.createdBy : undefined,
     note: params.note?.trim() || undefined,
     createdBy: params.createdBy,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nowISO,
   };
 }
 
@@ -3117,9 +3172,24 @@ export interface ShoppbudDropAlert {
   currentAt: string;
 }
 
+export interface PreviousCheckpointDivergence {
+  hasPreviousCheckpoint: boolean;
+  prevCompetencia: string;
+  prevExpectedDispPlusPagbank: number; // Disp. Shoppbud + PagBank do Checkpoint do mês anterior
+  confirmedInterTotal: number; // Soma das entradas confirmadas no Inter no ciclo atual
+  diffBRL: number; // confirmedInterTotal - prevExpectedDispPlusPagbank
+  absDiffBRL: number;
+  matches: boolean; // dentro da tolerância configurada
+  toleranceBRL: number;
+}
+
 export interface InterCashSummary {
   competencia: string;
   transfers: InterTransferEntry[];
+  pendingTransfers: InterTransferEntry[];
+  confirmedTransfers: InterTransferEntry[];
+  pendingCount: number;
+  pendingTotalGross: number;
   pagbankToInter: number;
   shoppbudToInter: number;
   zeuGrossToInter: number;
@@ -3128,15 +3198,16 @@ export interface InterCashSummary {
   zeuSurplus30: number;
   zeuNetCompany80: number;
   interGrossDeposited: number;
-  interTotalAvailable: number; // PagBank->Inter + Shoppbud->Inter + Zeu 80% empresa (50% reposição + 30% líquido)
+  interTotalAvailable: number; // PagBank->Inter + Shoppbud->Inter + Zeu 80% empresa (apenas entradas CONFIRMADAS)
   shoppbudPendingWithdrawal: number; // Disponível no Shoppbud ainda não sacado para o Inter
   pagbankPendingTransfer: number; // Saldo PagBank ainda não transferido para o Inter
-  totalCycleCashAvailable: number; // Inter + pendências a sacar/transferir
+  totalCycleCashAvailable: number; // Inter confirmado + pendências a sacar/transferir
   grossSalesShoppbud: number;
   shoppbudReferenceNet: number; // Resgate Shoppbud->Inter (quando já sacado) ou Disponível Shoppbud
   shoppbudRetentionBRL: number;
   shoppbudRetentionPct: number; // 1 - (Disponível ou Resgate Shoppbud / Venda Bruta Shoppbud) — NUNCA mistura PagBank/Zeu
   shoppbudDropAlert: ShoppbudDropAlert | null;
+  previousCheckpointComparison: PreviousCheckpointDivergence;
 }
 
 export function computeInterCashSummary(
@@ -3144,6 +3215,11 @@ export function computeInterCashSummary(
   competencia: string
 ): InterCashSummary {
   const transfers = getInterTransfersForCompetencia(db, competencia);
+  const pendingTransfers = transfers.filter((t) => t.status === 'pendente');
+  const confirmedTransfers = transfers.filter((t) => t.status !== 'pendente');
+  const pendingTotalGross = Number(
+    pendingTransfers.reduce((acc, t) => acc + (Number(t.grossAmount) || 0), 0).toFixed(2)
+  );
   const latestCheckpoint = getLatestCheckpointForCompetencia(db, competencia);
   const savedClosing = db.monthlyClosings?.[competencia];
 
@@ -3151,7 +3227,7 @@ export function computeInterCashSummary(
   let shoppbudToInter = 0;
   let zeuGrossToInter = 0;
 
-  for (const t of transfers) {
+  for (const t of confirmedTransfers) {
     if (t.origin === 'PagBank -> Inter') pagbankToInter += t.grossAmount;
     else if (t.origin === 'Shoppbud -> Inter') shoppbudToInter += t.grossAmount;
     else if (t.origin === 'Zeu -> Inter') zeuGrossToInter += t.grossAmount;
@@ -3201,11 +3277,35 @@ export function computeInterCashSummary(
       ? Number(((1 - shoppbudReferenceNet / grossSalesShoppbud) * 100).toFixed(2))
       : 0;
 
+  // Visual-only divergence check: Confirmed Inter sum vs Previous Month Checkpoint (Disp. + PagBank)
+  const prevCompetencia = addMonthsToCompetencia(competencia, -1);
+  const prevCheckpoint = getLatestCheckpointForCompetencia(db, prevCompetencia);
+  const toleranceBRL = getReconciliationToleranceBRL(db);
+  const prevExpectedDispPlusPagbank = prevCheckpoint
+    ? Number(
+        ((prevCheckpoint.availableShoppbud || 0) + (prevCheckpoint.pagbankBalance || 0)).toFixed(2)
+      )
+    : 0;
+  const prevDiffBRL = prevCheckpoint
+    ? Number((interGrossDeposited - prevExpectedDispPlusPagbank).toFixed(2))
+    : 0;
+  const prevAbsDiffBRL = Number(Math.abs(prevDiffBRL).toFixed(2));
+  const previousCheckpointComparison: PreviousCheckpointDivergence = {
+    hasPreviousCheckpoint: Boolean(prevCheckpoint),
+    prevCompetencia,
+    prevExpectedDispPlusPagbank,
+    confirmedInterTotal: interGrossDeposited,
+    diffBRL: prevDiffBRL,
+    absDiffBRL: prevAbsDiffBRL,
+    matches: Boolean(prevCheckpoint) && prevAbsDiffBRL <= toleranceBRL + 0.0001,
+    toleranceBRL,
+  };
+
   // Detect unexpected drop in "Disponível para saque (Shoppbud)" without a day-01 Shoppbud -> Inter withdrawal
   const chronoCheckpoints = getCheckpointsForCompetencia(db, competencia).slice().reverse();
   let shoppbudDropAlert: ShoppbudDropAlert | null = null;
   if (chronoCheckpoints.length >= 2) {
-    const hasDay1ShoppbudWithdrawal = transfers.some((t) => {
+    const hasDay1ShoppbudWithdrawal = confirmedTransfers.some((t) => {
       if (t.origin !== 'Shoppbud -> Inter') return false;
       const day = Number.parseInt(t.date.slice(8, 10), 10);
       return day === 1;
@@ -3215,7 +3315,7 @@ export function computeInterCashSummary(
       const prev = chronoCheckpoints[i - 1];
       if (curr.availableShoppbud < prev.availableShoppbud - 0.01) {
         const dropAmount = Number((prev.availableShoppbud - curr.availableShoppbud).toFixed(2));
-        const hasMatchingWithdrawalBetween = transfers.some(
+        const hasMatchingWithdrawalBetween = confirmedTransfers.some(
           (t) =>
             t.origin === 'Shoppbud -> Inter' &&
             t.date >= prev.recordedAt.slice(0, 10) &&
@@ -3238,6 +3338,10 @@ export function computeInterCashSummary(
   return {
     competencia,
     transfers,
+    pendingTransfers,
+    confirmedTransfers,
+    pendingCount: pendingTransfers.length,
+    pendingTotalGross,
     pagbankToInter,
     shoppbudToInter,
     zeuGrossToInter,
@@ -3255,6 +3359,7 @@ export function computeInterCashSummary(
     shoppbudRetentionBRL,
     shoppbudRetentionPct,
     shoppbudDropAlert,
+    previousCheckpointComparison,
   };
 }
 
@@ -3373,6 +3478,9 @@ export function computeMasterEvolutionSeries(
     const locked = isCycleLocked(db, comp);
 
     const grossSales = saved?.grossSales || inter.grossSalesShoppbud || 0;
+    const hasCheckpoint = Boolean(
+      getLatestCheckpointForCompetencia(db, comp) || (saved && saved.grossSales > 0)
+    );
     const shoppbudRetentionPct =
       grossSales > 0
         ? inter.grossSalesShoppbud > 0
@@ -3403,6 +3511,7 @@ export function computeMasterEvolutionSeries(
       label: formatCompetenciaShort(comp),
       grossSales: Number(grossSales.toFixed(2)),
       shoppbudRetentionPct,
+      hasCheckpoint,
       netProfit: Number(netProfit.toFixed(2)),
       masterShare70: Number(masterShare70.toFixed(2)),
       evandroShare30: Number(evandroShare30.toFixed(2)),

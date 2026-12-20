@@ -1,11 +1,13 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Lock,
   Pencil,
@@ -100,6 +102,11 @@ export function BoletosPixTab({
   const [subFilter, setSubFilter] = useState<StatusSubFilter>('todos');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
+  const [alertsExpanded, setAlertsExpanded] = useState(false);
+
+  useEffect(() => {
+    setAlertsExpanded(false);
+  }, [selectedCompetencia]);
 
   // Edit modal state
   const [editingTx, setEditingTx] = useState<FinanceTransaction | null>(null);
@@ -484,60 +491,109 @@ export function BoletosPixTab({
         </button>
       </section>
 
-      {/* Urgent Quick Action Strip: 1-click "Marcar como Pago" for Vencidos / Hoje / Próximos 3 dias */}
-      {dueAlerts.allUrgent.length > 0 && (
-        <section className="bg-white dark:bg-[#141B29] border border-[#B45309]/35 dark:border-[#F59E0B]/35 rounded-2xl p-4 space-y-2.5">
-          <h2 className="text-xs font-bold uppercase tracking-wider text-[#B45309] dark:text-[#F59E0B]">
-            Alertas de Vencimento ({dueAlerts.allUrgent.length}) — Ação rápida
-          </h2>
-          <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-            {dueAlerts.allUrgent.map((tx) => {
-              const st = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked);
-              const label =
-                st === 'vencido'
-                  ? 'Vencido'
-                  : st === 'hoje'
-                    ? 'Vence hoje'
-                    : 'Próximos 3 dias';
-              const toneClass =
-                st === 'vencido'
-                  ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                  : st === 'hoje'
-                    ? 'text-[#B45309] dark:text-[#F59E0B]'
-                    : 'text-[#0284C7] dark:text-[#38BDF8]';
-              return (
-                <div
-                  key={tx.id}
-                  className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+      {/* Urgent Quick Action Strip: 1-click "Marcar como Pago" for Vencidos / Hoje / Próximos 3 dias (collapsible when > 3) */}
+      {dueAlerts.allUrgent.length > 0 && (() => {
+        const isCollapsible = dueAlerts.allUrgent.length > 3;
+        const showAlertItems = !isCollapsible || alertsExpanded;
+        const urgentTotalAmount = dueAlerts.allUrgent.reduce((s, t) => s + t.amount, 0);
+        return (
+          <section className="bg-white dark:bg-[#141B29] border border-[#B45309]/35 dark:border-[#F59E0B]/35 rounded-2xl p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#B45309] dark:text-[#F59E0B]">
+                  Alertas de Vencimento ({dueAlerts.allUrgent.length}) — Ação rápida
+                </h2>
+                {isCollapsible && !showAlertItems && (
+                  <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                    {dueAlerts.vencidos.length > 0 ? `${dueAlerts.vencidos.length} vencido(s)` : ''}
+                    {dueAlerts.vencidos.length > 0 &&
+                    (dueAlerts.hoje.length > 0 || dueAlerts.proximos3.length > 0)
+                      ? ' · '
+                      : ''}
+                    {dueAlerts.hoje.length > 0 ? `${dueAlerts.hoje.length} hoje` : ''}
+                    {dueAlerts.hoje.length > 0 && dueAlerts.proximos3.length > 0 ? ' · ' : ''}
+                    {dueAlerts.proximos3.length > 0
+                      ? `${dueAlerts.proximos3.length} próx. 3 dias`
+                      : ''}{' '}
+                    · Total{' '}
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(urgentTotalAmount, hideValues)}
+                    </strong>
+                  </p>
+                )}
+              </div>
+              {isCollapsible && (
+                <button
+                  type="button"
+                  onClick={() => setAlertsExpanded((v) => !v)}
+                  aria-expanded={showAlertItems}
+                  className="min-h-[36px] px-3 rounded-xl border border-[#B45309]/35 dark:border-[#F59E0B]/35 text-xs font-bold text-[#B45309] dark:text-[#F59E0B] hover:bg-[#FEF3C7]/60 dark:hover:bg-[#F59E0B]/15 inline-flex items-center gap-1.5 shrink-0 transition-colors"
                 >
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                      {tx.description}
-                    </p>
-                    <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                      <span className={`font-bold ${toneClass}`}>{label}</span> · Vencimento{' '}
-                      {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
-                      {tx.boletoPixType || tx.paymentMethod} ·{' '}
-                      <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatMoney(tx.amount, hideValues)}
-                      </strong>
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={cycleLocked}
-                    onClick={() => onToggleChecked(tx)}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Marcar como Pago</span>
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
+                  <span>
+                    {showAlertItems
+                      ? 'Recolher alertas'
+                      : `Mostrar ${dueAlerts.allUrgent.length} alertas`}
+                  </span>
+                  {showAlertItems ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            {showAlertItems && (
+              <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
+                {dueAlerts.allUrgent.map((tx) => {
+                  const st = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked);
+                  const label =
+                    st === 'vencido'
+                      ? 'Vencido'
+                      : st === 'hoje'
+                        ? 'Vence hoje'
+                        : 'Próximos 3 dias';
+                  const toneClass =
+                    st === 'vencido'
+                      ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                      : st === 'hoje'
+                        ? 'text-[#B45309] dark:text-[#F59E0B]'
+                        : 'text-[#0284C7] dark:text-[#38BDF8]';
+                  return (
+                    <div
+                      key={tx.id}
+                      className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                          {tx.description}
+                        </p>
+                        <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                          <span className={`font-bold ${toneClass}`}>{label}</span> · Vencimento{' '}
+                          {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
+                          {tx.boletoPixType || tx.paymentMethod} ·{' '}
+                          <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                            {formatMoney(tx.amount, hideValues)}
+                          </strong>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={cycleLocked}
+                        onClick={() => onToggleChecked(tx)}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Marcar como Pago</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Main 2-column grid: New Boleto/Pix Form + Bills List */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -1165,7 +1221,8 @@ export function BoletosPixTab({
                   {(editScope === 'future' || editScope === 'all') && (
                     <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                       Nos demais meses afetados, o dia do vencimento informado será replicado
-                      mantendo a competência de cada mês.
+                      mantendo a competência de cada mês, e a data da alteração com o valor anterior
+                      será gravada automaticamente na observação/histórico do item.
                     </p>
                   )}
                 </div>

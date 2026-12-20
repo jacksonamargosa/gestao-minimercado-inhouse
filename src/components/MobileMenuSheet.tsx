@@ -238,21 +238,23 @@ export function MobileMenuSheet({
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenSync();
-              }}
-              className="w-full min-h-[48px] px-4 flex items-center justify-between gap-3 text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-            >
-              <span className="inline-flex items-center gap-3">
-                <RefreshCw
-                  className={`w-4 h-4 text-[#047857] dark:text-[#10B981] ${isSyncing ? 'animate-spin' : ''}`}
-                />
-                <span>Sincronizar com Google Sheets</span>
-              </span>
-            </button>
+            {isMasterView && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenSync();
+                }}
+                className="w-full min-h-[48px] px-4 flex items-center justify-between gap-3 text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                <span className="inline-flex items-center gap-3">
+                  <RefreshCw
+                    className={`w-4 h-4 text-[#047857] dark:text-[#10B981] ${isSyncing ? 'animate-spin' : ''}`}
+                  />
+                  <span>Sincronizar com Google Sheets</span>
+                </span>
+              </button>
+            )}
 
             <button
               type="button"

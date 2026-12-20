@@ -12,7 +12,12 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { FinanceTransaction, LocalFinanceDB, RecurringExpenseRule } from '../types/finance';
+import type {
+  FinanceTransaction,
+  LocalFinanceDB,
+  RecurringExpenseRule,
+  UserRole,
+} from '../types/finance';
 import {
   computeCardFirstCompetencia,
   computeCardInstallmentImpactPreview,
@@ -58,6 +63,7 @@ interface QuickCaptureModalProps {
   open: boolean;
   initialMode: QuickCaptureMode;
   db: LocalFinanceDB;
+  effectiveRole?: UserRole;
   currentUserEmail: string;
   selectedCompetencia: string;
   onClose: () => void;
@@ -73,12 +79,14 @@ export function QuickCaptureModal({
   open,
   initialMode,
   db,
+  effectiveRole = 'master',
   currentUserEmail,
   selectedCompetencia,
   onClose,
   onRequestAddTransactions,
   onNotify,
 }: QuickCaptureModalProps) {
+  const isOperationalUser = effectiveRole !== 'master';
   const activeCards = useMemo(() => {
     const all = getActiveCards(db);
     // Keep the 3 operational cards upfront (Atacadão, Inter, Evandro)
@@ -86,7 +94,9 @@ export function QuickCaptureModal({
   }, [db]);
   const categories = useMemo(() => getCategories(db), [db]);
 
-  const [mode, setMode] = useState<QuickCaptureMode>(initialMode);
+  const resolvedInitialMode: QuickCaptureMode =
+    isOperationalUser && initialMode === 'audio' ? 'manual' : initialMode;
+  const [mode, setMode] = useState<QuickCaptureMode>(resolvedInitialMode);
 
   // Editable review fields (NEVER auto-saved without user confirmation)
   const [cardName, setCardName] = useState<string>(activeCards[0]?.name || 'Cartão Atacadão');
@@ -130,8 +140,10 @@ export function QuickCaptureModal({
       setIsListening(false);
       return;
     }
-    setMode(initialMode);
-    setCaptureOrigin(initialMode);
+    const nextMode: QuickCaptureMode =
+      isOperationalUser && initialMode === 'audio' ? 'manual' : initialMode;
+    setMode(nextMode);
+    setCaptureOrigin(nextMode);
     setCardName(activeCards[0]?.name || 'Cartão Atacadão');
     setDescription('');
     setAmountInput('');
@@ -420,13 +432,20 @@ export function QuickCaptureModal({
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]">
+          <div
+            className={`grid ${isOperationalUser ? 'grid-cols-2' : 'grid-cols-3'} gap-1.5 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]`}
+          >
             {(
-              [
-                { id: 'manual', label: 'Manual', icon: CreditCard },
-                { id: 'foto', label: 'Por foto', icon: Camera },
-                { id: 'audio', label: 'Por áudio', icon: Mic },
-              ] as const
+              isOperationalUser
+                ? ([
+                    { id: 'manual', label: 'Compra no cartão', icon: CreditCard },
+                    { id: 'foto', label: 'Comprovante / foto', icon: Camera },
+                  ] as const)
+                : ([
+                    { id: 'manual', label: 'Manual', icon: CreditCard },
+                    { id: 'foto', label: 'Por foto', icon: Camera },
+                    { id: 'audio', label: 'Por áudio', icon: Mic },
+                  ] as const)
             ).map((opt) => {
               const Icon = opt.icon;
               const active = mode === opt.id;
@@ -621,8 +640,9 @@ export function QuickCaptureModal({
             <div className="p-3 rounded-xl bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15 text-xs font-semibold text-[#B45309] dark:text-[#FCD34D] flex items-center gap-2">
               <Lock className="w-4 h-4 shrink-0" />
               <span>
-                O ciclo {formatCompetenciaShort(previewFirstComp)} está fechado. Use "Reabrir para
-                ajuste" no Fechamento (com motivo) para lançar.
+                {isOperationalUser
+                  ? `A fatura de ${formatCompetenciaShort(previewFirstComp)} está fechada pelo Master.`
+                  : `O ciclo ${formatCompetenciaShort(previewFirstComp)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) para lançar.`}
               </span>
             </div>
           )}
@@ -866,8 +886,9 @@ export function QuickCaptureModal({
                 </p>
               )}
               <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                Parcelas 1/N seguem o fechamento/vencimento do cartão sem alterar a competência do
-                Checkpoint.
+                {isOperationalUser
+                  ? 'Parcelas 1/N seguem a data de fechamento de cada cartão.'
+                  : 'Parcelas 1/N seguem o fechamento/vencimento do cartão sem alterar a competência do Checkpoint.'}
               </p>
             </div>
           </div>

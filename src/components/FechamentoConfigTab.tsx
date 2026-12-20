@@ -63,6 +63,7 @@ interface FechamentoConfigTabProps {
   isGoogleTokenValid: boolean;
   isOnline: boolean;
   onNavigateTab: (tab: MainTab) => void;
+  onOpenInterExtract?: () => void;
   onSaveClosing: (record: MonthlyClosingRecord) => void;
   onSaveReportSnapshot: (snapshot: EvandroReportSnapshot) => void;
   onToggleCycleLock: (competencia: string, lock: boolean, reason?: string) => void;
@@ -105,6 +106,7 @@ export function FechamentoConfigTab({
   isGoogleTokenValid,
   isOnline,
   onNavigateTab,
+  onOpenInterExtract,
   onSaveClosing,
   onSaveReportSnapshot,
   onToggleCycleLock,
@@ -158,6 +160,7 @@ export function FechamentoConfigTab({
   const [shoppbudAvailInput, setShoppbudAvailInput] = useState('');
   const [pagbankInput, setPagbankInput] = useState('');
   const [extraZeuInput, setExtraZeuInput] = useState('');
+  const [zeuAdjustmentReason, setZeuAdjustmentReason] = useState('');
   const [advancesInput, setAdvancesInput] = useState('');
   const [notesInput, setNotesInput] = useState('');
   const [includeEvolution3Cycles, setIncludeEvolution3Cycles] = useState(false);
@@ -205,11 +208,10 @@ export function FechamentoConfigTab({
         : latestCheckpoint?.pagbankBalance ??
           savedClosing?.pagbankBalance ??
           0;
-    const zeuVal = Math.max(
-      interSummary.zeuGrossToInter,
-      savedClosing?.totalRecoveredByZeu ?? savedClosing?.extraRecoveredByZeu ?? 0,
-      totals.zeuRecoveredMonthTotal
-    );
+    const hasSavedManualZeu = Boolean(savedClosing?.zeuManualAdjustmentReason?.trim());
+    const zeuVal = hasSavedManualZeu
+      ? (savedClosing?.extraRecoveredByZeu ?? savedClosing?.totalRecoveredByZeu ?? interSummary.zeuGrossToInter)
+      : interSummary.zeuGrossToInter;
     const advVal =
       savedClosing?.evandroAdvances !== undefined ? savedClosing.evandroAdvances : autoAdvances;
 
@@ -217,6 +219,7 @@ export function FechamentoConfigTab({
     setShoppbudAvailInput(shoppbudVal > 0 ? shoppbudVal.toFixed(2).replace('.', ',') : '');
     setPagbankInput(pagbankVal > 0 ? pagbankVal.toFixed(2).replace('.', ',') : '');
     setExtraZeuInput(zeuVal > 0 ? zeuVal.toFixed(2).replace('.', ',') : '');
+    setZeuAdjustmentReason(savedClosing?.zeuManualAdjustmentReason || '');
     setAdvancesInput(advVal > 0 ? advVal.toFixed(2).replace('.', ',') : '');
     setNotesInput(savedClosing?.notes || '');
   }, [
@@ -224,7 +227,6 @@ export function FechamentoConfigTab({
     latestCheckpoint,
     savedClosing,
     totals.faturamento,
-    totals.zeuRecoveredMonthTotal,
     interSummary.shoppbudToInter,
     interSummary.pagbankToInter,
     interSummary.zeuGrossToInter,
@@ -241,6 +243,11 @@ export function FechamentoConfigTab({
     grossSales > 0 ? Number(((1 - shoppbudEntry / grossSales) * 100).toFixed(2)) : 0;
 
   const zeuGrossVal = parseBRL(extraZeuInput);
+  const confirmedZeuEntriesCount = useMemo(
+    () => interSummary.confirmedTransfers.filter((t) => t.origin === 'Zeu -> Inter').length,
+    [interSummary.confirmedTransfers]
+  );
+  const isZeuManuallyAdjusted = Math.abs(zeuGrossVal - interSummary.zeuGrossToInter) > 0.005;
   const zeuSplit = computeZeuRecoverySplit(zeuGrossVal);
   const zeuNetCash = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
 
@@ -304,6 +311,14 @@ export function FechamentoConfigTab({
       return;
     }
 
+    if (isZeuManuallyAdjusted && zeuAdjustmentReason.trim().length < 5) {
+      onNotify(
+        'O valor "Zeu → Inter Bruto" difere do somatório confirmado no extrato Inter. Informe o motivo do ajuste manual (mín. 5 caracteres) ou use o somatório real.',
+        'warning'
+      );
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     const record: MonthlyClosingRecord = {
       competencia: selectedCompetencia,
@@ -321,6 +336,7 @@ export function FechamentoConfigTab({
       otherReceipts: savedClosing?.otherReceipts || [],
       otherReceiptsTotal: savedClosing?.otherReceiptsTotal || 0,
       extraRecoveredByZeu: Number(zeuGrossVal.toFixed(2)),
+      zeuManualAdjustmentReason: isZeuManuallyAdjusted ? zeuAdjustmentReason.trim() : undefined,
       totalRecoveredByZeu: zeuSplit.totalRecovered,
       zeuCommission20: zeuSplit.zeuCommission20,
       restock50: zeuSplit.restock50,
@@ -432,59 +448,6 @@ export function FechamentoConfigTab({
         </div>
       </div>
 
-      {/* Trava de Sincronização & Backup antes do Fechamento */}
-      {hasSyncAlert && (
-        <section
-          className={`print:hidden rounded-2xl border-2 p-4 space-y-3 ${
-            localBackupDoneAt
-              ? 'border-[#047857]/45 dark:border-[#10B981]/45 bg-[#ECFDF5]/60 dark:bg-[#10B981]/10'
-              : 'border-[#B91C1C]/45 dark:border-[#EF4444]/45 bg-[#FEE2E2]/60 dark:bg-[#EF4444]/10'
-          }`}
-        >
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle
-                className={`w-5 h-5 shrink-0 mt-0.5 ${
-                  localBackupDoneAt
-                    ? 'text-[#047857] dark:text-[#10B981]'
-                    : 'text-[#B91C1C] dark:text-[#EF4444]'
-                }`}
-              />
-              <div className="text-xs space-y-1">
-                <p className="font-bold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-                  {localBackupDoneAt
-                    ? 'Backup JSON local garantido — fechamento liberado (sincronize assim que possível)'
-                    : 'Atenção: Sincronização pendente ou sessão Google expirada'}
-                </p>
-                <p className="text-[#475569] dark:text-[#94A3B8]">
-                  {syncAlertReasons.join(' · ')}. Para evitar perda de dados ao fechar o ciclo,
-                  sincronize com o Google Sheets ou salve um Backup JSON em 1 clique.
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={onOpenSyncModal}
-                disabled={isSyncing}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>Sincronizar agora</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleOneClickBackup}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Backup em 1 clique</span>
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
-
       {/* Anti-Duplicity Audit Before Closing */}
       {cycleDuplicatePairs.length > 0 && (
         <section className="print:hidden rounded-2xl border-2 border-[#B45309]/50 dark:border-[#F59E0B]/50 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 p-4 space-y-3">
@@ -505,7 +468,7 @@ export function FechamentoConfigTab({
             {cycleDuplicatePairs.map((pair) => (
               <div
                 key={pair.id}
-                className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
               >
                 <div className="space-y-0.5 min-w-0">
                   <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -513,18 +476,28 @@ export function FechamentoConfigTab({
                   </p>
                   <p className="text-[#475569] dark:text-[#94A3B8]">
                     {formatISOToBR(pair.incomingTx.purchaseDate)} ·{' '}
-                    {getPaymentChannelLabel(pair.incomingTx)} · Similar a "
+                    {getPaymentChannelLabel(pair.incomingTx)} · Cópia similar: "
                     {pair.existingTx.description}" ({formatISOToBR(pair.existingTx.purchaseDate)})
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onTrashDuplicate(pair.incomingTx.id)}
-                  className="min-h-[38px] px-3 rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] font-semibold inline-flex items-center gap-1.5 shrink-0 hover:bg-[#B91C1C]/10"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Remover duplicata</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onTrashDuplicate(pair.existingTx.id)}
+                    className="min-h-[38px] px-3 rounded-xl border border-[#047857]/40 dark:border-[#10B981]/40 text-[#047857] dark:text-[#10B981] font-semibold inline-flex items-center gap-1.5 hover:bg-[#047857]/10 transition-colors"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Manter este e remover cópia</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onTrashDuplicate(pair.incomingTx.id)}
+                    className="min-h-[38px] px-3 rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] font-semibold inline-flex items-center gap-1.5 hover:bg-[#B91C1C]/10 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remover duplicata</span>
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -599,7 +572,11 @@ export function FechamentoConfigTab({
             <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[#475569] dark:text-[#94A3B8]">
-                  Entradas de caixa no ciclo (Inter) · {interSummary.transfers.length} transf.
+                  Entradas de caixa no ciclo (Inter) · {interSummary.confirmedTransfers.length}{' '}
+                  confirmada(s)
+                  {interSummary.pendingCount > 0
+                    ? ` · ${interSummary.pendingCount} pendente(s)`
+                    : ''}
                 </span>
                 <strong className="num-value text-[#047857] dark:text-[#10B981]">
                   {formatMoney(interSummary.interTotalAvailable, hideValues)}
@@ -615,6 +592,33 @@ export function FechamentoConfigTab({
                     : 'Sem checkpoint no ciclo'}
                 </strong>
               </div>
+              {interSummary.previousCheckpointComparison.hasPreviousCheckpoint && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Conferência visual vs. Checkpoint{' '}
+                    {formatCompetenciaShort(
+                      interSummary.previousCheckpointComparison.prevCompetencia
+                    )}{' '}
+                    (Disp. + PagBank:{' '}
+                    {formatMoney(
+                      interSummary.previousCheckpointComparison.prevExpectedDispPlusPagbank,
+                      hideValues
+                    )}
+                    )
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold border ${
+                      interSummary.previousCheckpointComparison.matches
+                        ? 'bg-[#047857]/10 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] border-[#047857]/25 dark:border-[#10B981]/30'
+                        : 'bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24] border-[#B45309]/30 dark:border-[#F59E0B]/35'
+                    }`}
+                  >
+                    {interSummary.previousCheckpointComparison.matches
+                      ? 'Bate com o Checkpoint anterior'
+                      : `Diferença de ${formatMoney(interSummary.previousCheckpointComparison.absDiffBRL, hideValues)}`}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -711,18 +715,59 @@ export function FechamentoConfigTab({
             </label>
           </div>
 
+          {/* Mandatory reason when Zeu -> Inter Bruto is manually adjusted */}
+          {isZeuManuallyAdjusted && (
+            <div className="rounded-xl bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/12 border border-[#B45309]/40 dark:border-[#F59E0B]/40 p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-[#92400E] dark:text-[#FBBF24]">
+                  Ajuste manual detectado no Zeu → Inter (Extrato real:{' '}
+                  {formatMoney(interSummary.zeuGrossToInter, hideValues)})
+                </span>
+                {!cycleLocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExtraZeuInput(
+                        interSummary.zeuGrossToInter > 0
+                          ? interSummary.zeuGrossToInter.toFixed(2).replace('.', ',')
+                          : ''
+                      );
+                      setZeuAdjustmentReason('');
+                    }}
+                    className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                  >
+                    Usar somatório real do Inter
+                  </button>
+                )}
+              </div>
+              <label className="block space-y-1">
+                <span className="text-[11px] font-semibold text-[#78350F] dark:text-[#FCD34D]">
+                  Motivo do ajuste manual do Zeu (obrigatório para salvar) *
+                </span>
+                <input
+                  type="text"
+                  disabled={cycleLocked}
+                  value={zeuAdjustmentReason}
+                  onChange={(e) => setZeuAdjustmentReason(e.target.value)}
+                  placeholder="Ex.: Acerto de repasse Zeu ainda não lançado no extrato..."
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#B45309]/35 dark:border-[#F59E0B]/35 text-xs text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+                />
+              </label>
+            </div>
+          )}
+
           {/* Live Bloco Zeu 50 / 20 / 30 Preview linked to Entradas no Inter */}
           <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                Bloco Zeu no Fechamento (50% / 20% / 30%)
+                Bloco Zeu no Fechamento (50% / 20% / 30%) · {confirmedZeuEntriesCount} repasse(s)
               </p>
               <button
                 type="button"
-                onClick={() => onNavigateTab('fluxo')}
+                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('fluxo'))}
                 className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
               >
-                Ver entradas Zeu → Inter ({formatMoney(interSummary.zeuGrossToInter, hideValues)})
+                Abrir extrato Zeu → Inter ({formatMoney(interSummary.zeuGrossToInter, hideValues)})
               </button>
             </div>
             <div className="grid grid-cols-3 gap-2">
@@ -739,14 +784,15 @@ export function FechamentoConfigTab({
                 </p>
               </div>
               <div>
-                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">30% Líq. Resultado</p>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">30% Saldo p/ o mês</p>
                 <p className="font-extrabold num-value text-[#047857] dark:text-[#10B981]">
                   {formatMoney(zeuSplit.surplus30, hideValues)}
                 </p>
               </div>
             </div>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              Comissão Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00). 80% empresa (50% + 30%) entra no caixa líquido do ciclo.
+              Reflete automaticamente o somatório real dos repasses confirmados Zeu → Inter no ciclo.
+              Comissão Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00).
             </p>
           </div>
 
@@ -877,8 +923,21 @@ export function FechamentoConfigTab({
                   <span>Fechar e Travar Ciclo</span>
                 </button>
                 {lockBlockedBySync && (
-                  <p className="text-[11px] font-semibold text-[#B91C1C] dark:text-[#FCA5A5] text-center">
-                    Bloqueado até sincronizar ou clicar em "Backup em 1 clique".
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] text-center">
+                    Para travar o ciclo com segurança, sincronize com a planilha ou clique em{' '}
+                    <button
+                      type="button"
+                      onClick={handleOneClickBackup}
+                      className="font-bold text-[#047857] dark:text-[#10B981] hover:underline"
+                    >
+                      Backup em 1 clique
+                    </button>
+                    .
+                  </p>
+                )}
+                {localBackupDoneAt && hasSyncAlert && (
+                  <p className="text-[11px] font-semibold text-[#047857] dark:text-[#10B981] text-center">
+                    Backup JSON local salvo — fechamento liberado.
                   </p>
                 )}
               </>

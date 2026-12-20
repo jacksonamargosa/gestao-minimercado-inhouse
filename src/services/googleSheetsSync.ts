@@ -1397,13 +1397,18 @@ export async function pullFromGoogleSheets(
         rawOrigin === 'PagBank -> Inter'
           ? rawOrigin
           : 'PagBank -> Inter';
-      const [notePart, createdByPart, updatedAtPart] = (row[5] || '').split('|');
+      const [notePart, createdByPart, updatedAtPart, statusPart, confirmedAtPart, confirmedByPart] =
+        (row[5] || '').split('|');
+      const status = statusPart === 'pendente' ? 'pendente' : 'confirmada';
       remoteInterTransfers.push({
         id,
         competencia: comp,
         date: normalizeToISODate(datePart) || `${comp}-01`,
         origin,
         grossAmount: Number(grossAmount.toFixed(2)),
+        status,
+        confirmedAt: (confirmedAtPart || '').trim() || undefined,
+        confirmedBy: (confirmedByPart || '').trim() || undefined,
         note: (notePart || '').trim() || undefined,
         createdBy: (createdByPart || '').trim() || undefined,
         updatedAt: (updatedAtPart || '').trim() || undefined,
@@ -1745,7 +1750,7 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
       `'${trf.competencia}|${trf.date}`,
       trf.origin,
       trf.grossAmount,
-      `${(trf.note || '').replace(/\|/g, ' ')}|${trf.createdBy || ''}|${trf.updatedAt || ''}`,
+      `${(trf.note || '').replace(/\|/g, ' ')}|${trf.createdBy || ''}|${trf.updatedAt || ''}|${trf.status === 'pendente' ? 'pendente' : 'confirmada'}|${trf.confirmedAt || ''}|${trf.confirmedBy || ''}`,
     ]),
     ...Object.values(db.reportSnapshots || {}).map((snap) => [
       'RELATORIO_EVANDRO',
