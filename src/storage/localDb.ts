@@ -4723,9 +4723,9 @@ export function determineCycleConsolidationOrigin(
 // HISTORICO_FECHAMENTO — FALLBACK SOMENTE LEITURA & ANÁLISE HISTÓRICA (2022–2026+)
 // ============================================================================
 
-export const PARTNERSHIP_START_COMPETENCIA = '2026-05';
+export const PARTNERSHIP_START_COMPETENCIA = '2026-03';
 export const PRE_PARTNERSHIP_START_COMPETENCIA = '2026-01';
-export const PRE_PARTNERSHIP_END_COMPETENCIA = '2026-04';
+export const PRE_PARTNERSHIP_END_COMPETENCIA = '2026-02';
 
 export type HistoricalPhaseKey = 'legado' | 'pre_parceria' | 'parceria';
 
@@ -4733,6 +4733,38 @@ export function classifyHistoricalPhase(competencia: string): HistoricalPhaseKey
   if (competencia >= PARTNERSHIP_START_COMPETENCIA) return 'parceria';
   if (competencia >= PRE_PARTNERSHIP_START_COMPETENCIA) return 'pre_parceria';
   return 'legado';
+}
+
+/**
+ * Official 70/30 partnership rule (effective from 2026-03 onwards):
+ * - Ciclo < "2026-03": Legacy (Retido_Loja_70 = 0, Repasse_Evandro_30 = 0)
+ * - Ciclo >= "2026-03": 70/30 applied ONLY when Liquido_Total > 0 (deficits = 0)
+ */
+export function computePartnership7030Split(
+  competencia: string,
+  liquidoTotal: number
+): {
+  isPartnership: boolean;
+  retidoLoja70: number;
+  repasseEvandro30: number;
+  semDistribuicaoDeficit: boolean;
+} {
+  const isPartnership = competencia >= PARTNERSHIP_START_COMPETENCIA;
+  const isPositive = liquidoTotal > 0.0001;
+  if (!isPartnership || !isPositive) {
+    return {
+      isPartnership,
+      retidoLoja70: 0,
+      repasseEvandro30: 0,
+      semDistribuicaoDeficit: !isPositive,
+    };
+  }
+  return {
+    isPartnership: true,
+    retidoLoja70: Number((liquidoTotal * 0.7).toFixed(2)),
+    repasseEvandro30: Number((liquidoTotal * 0.3).toFixed(2)),
+    semDistribuicaoDeficit: false,
+  };
 }
 
 export function buildHistoricalSummaryFromClosing(
@@ -4899,7 +4931,7 @@ export interface HistoricalCyclePoint {
   saldoLiquido: number;
   retidoLoja70: number;
   repasseEvandro30: number;
-  /** Used in the 70/30 chart: only cycles >= 2026-05 (0 on deficit, null prior to partnership) */
+  /** Used in the 70/30 chart: only cycles >= 2026-03 (0 on deficit, null prior to partnership) */
   partnershipNetProfit: number | null;
   partnershipRepasse30: number | null;
   retencaoPct: number;
@@ -4961,10 +4993,10 @@ export interface HistoricalBusinessAnalysis {
   worstDeficitCiclo: string | null;
   bestSurplusBRL: number;
   bestSurplusCiclo: string | null;
-  // 4. Governança 70/30 (Parceria >= 2026-05)
+  // 4. Governança 70/30 (Parceria >= 2026-03)
   parceriaRepasses30Total: number;
   parceriaRetido70Total: number;
-  parceriaDeficitsTotal: number; // positive magnitude of accumulated deficits in >= 2026-05
+  parceriaDeficitsTotal: number; // positive magnitude of accumulated deficits in >= 2026-03
   parceriaDeficitMonthsCount: number;
   parceriaLiquidoAcumulado: number;
   governanceAlertLevel: 'ok' | 'atencao' | 'critico';
@@ -5003,9 +5035,15 @@ export function getConsolidatedHistoricalSeries(db: LocalFinanceDB): HistoricalC
       entradasInter = r.totalEntradasInter;
       debitos = r.totalCompromissos;
       saldoLiquido = r.liquidoTotal;
-      retidoLoja70 = saldoLiquido > 0 && comp >= PARTNERSHIP_START_COMPETENCIA ? r.retidoLoja70 : 0;
-      repasseEvandro30 =
-        saldoLiquido > 0 && comp >= PARTNERSHIP_START_COMPETENCIA ? r.repasseEvandro30 : 0;
+      const rule7030 = computePartnership7030Split(comp, saldoLiquido);
+      if (rule7030.isPartnership && saldoLiquido > 0) {
+        const hasStoredSplit = r.retidoLoja70 > 0 || r.repasseEvandro30 > 0;
+        retidoLoja70 = hasStoredSplit ? r.retidoLoja70 : rule7030.retidoLoja70;
+        repasseEvandro30 = hasStoredSplit ? r.repasseEvandro30 : rule7030.repasseEvandro30;
+      } else {
+        retidoLoja70 = 0;
+        repasseEvandro30 = 0;
+      }
       retencaoPct = r.retencaoShoppbudPct;
       status = r.status || (fallback.isTravado ? 'Travado' : 'Aberto');
     } else {
@@ -5168,9 +5206,9 @@ export function computeHistoricalBusinessAnalysis(
   const parceriaItems = series.filter((p) => p.phase === 'parceria');
 
   const phases: Record<HistoricalPhaseKey, HistoricalPhaseMetrics> = {
-    legado: summarizePhase('legado', 'Legado', '2022–2025', legadoItems),
-    pre_parceria: summarizePhase('pre_parceria', 'Pré-Parceria', 'Jan–Abr 2026', preItems),
-    parceria: summarizePhase('parceria', 'Parceria 70/30', 'Mai/2026+', parceriaItems),
+    legado: summarizePhase('legado', 'Legado', '2022-09 a 2025-12', legadoItems),
+    pre_parceria: summarizePhase('pre_parceria', 'Pré-Parceria', '2026-01 a 2026-02', preItems),
+    parceria: summarizePhase('parceria', 'Parceria 70/30', '2026-03+', parceriaItems),
   };
 
   // Year-by-year aggregation (2023, 2024, 2025, 2026+ and 2022 if present)
@@ -5270,7 +5308,7 @@ export function computeHistoricalBusinessAnalysis(
   const positiveRatePct =
     series.length > 0 ? Number(((positiveMonthsCount / series.length) * 100).toFixed(1)) : 0;
 
-  // 4. 70/30 Governance Alert (Partnership >= 2026-05)
+  // 4. 70/30 Governance Alert (Partnership >= 2026-03)
   const parceriaRepasses30Total = Number(
     parceriaItems.reduce((acc, p) => acc + (p.saldoLiquido > 0 ? p.repasseEvandro30 : 0), 0).toFixed(2)
   );
@@ -5290,7 +5328,7 @@ export function computeHistoricalBusinessAnalysis(
 
   if (parceriaItems.length === 0) {
     governanceRecommendation =
-      'Sincronize o histórico a partir de Mai/2026 para monitorar repasses 30% frente a eventuais déficits da parceria.';
+      'Sincronize o histórico a partir de Mar/2026 para monitorar repasses 30% frente a eventuais déficits da parceria.';
   } else if (parceriaDeficitsTotal > 0 && parceriaRepasses30Total >= parceriaDeficitsTotal * 0.5) {
     governanceAlertLevel = parceriaDeficitsTotal > parceriaRetido70Total ? 'critico' : 'atencao';
     governanceRecommendation =

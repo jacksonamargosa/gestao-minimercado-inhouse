@@ -7,6 +7,7 @@ import type {
 import {
   computeInterCashSummary,
   computeMonthTotals,
+  computePartnership7030Split,
   computeZeuRecoverySplit,
   getAllCards,
   getCardCycle,
@@ -146,6 +147,13 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
 
     // Preserve historical consolidated record intact when no individual entries exist for that cycle
     if (histRec && !hasDetailedSaidas && !hasDetailedEntradas) {
+      const split7030 = computePartnership7030Split(ciclo, histRec.liquidoTotal);
+      const retido70 = split7030.isPartnership && histRec.liquidoTotal > 0
+        ? (histRec.retidoLoja70 > 0 || histRec.repasseEvandro30 > 0 ? histRec.retidoLoja70 : split7030.retidoLoja70)
+        : 0;
+      const repasse30 = split7030.isPartnership && histRec.liquidoTotal > 0
+        ? (histRec.retidoLoja70 > 0 || histRec.repasseEvandro30 > 0 ? histRec.repasseEvandro30 : split7030.repasseEvandro30)
+        : 0;
       historicoRows.push([
         ciclo,
         histRec.dataFechamento || (rec?.closedAt ? rec.closedAt.slice(0, 10) : ''),
@@ -160,10 +168,10 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
         Number(histRec.pagoNoCiclo.toFixed(2)),
         Number(histRec.pendenteNoCiclo.toFixed(2)),
         Number(histRec.liquidoTotal.toFixed(2)),
-        Number(histRec.retidoLoja70.toFixed(2)),
-        Number(histRec.repasseEvandro30.toFixed(2)),
+        Number(retido70.toFixed(2)),
+        Number(repasse30.toFixed(2)),
         Number(histRec.adiantamentosEvandro.toFixed(2)),
-        histRec.semDistribuicaoDeficit ? 'Sim' : 'Nao',
+        histRec.liquidoTotal <= 0 ? 'Sim' : 'Nao',
         histRec.observacoes || rec?.notes || '',
       ]);
       continue;
@@ -195,10 +203,15 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
         ? Number(rec.netProfit.toFixed(2))
         : Number((totalEntradasInter - totalCompromissos).toFixed(2));
     const isDeficit = liquidoTotal <= 0;
-    const retido70 = isDeficit ? 0 : Number((rec?.masterShare70 ?? liquidoTotal * 0.7).toFixed(2));
-    const repasse30 = isDeficit
-      ? 0
-      : Number((rec?.evandroProLabore30 ?? liquidoTotal * 0.3).toFixed(2));
+    const rule7030 = computePartnership7030Split(ciclo, liquidoTotal);
+    const retido70 =
+      !rule7030.isPartnership || isDeficit
+        ? 0
+        : Number((rec?.masterShare70 ?? rule7030.retidoLoja70).toFixed(2));
+    const repasse30 =
+      !rule7030.isPartnership || isDeficit
+        ? 0
+        : Number((rec?.evandroProLabore30 ?? rule7030.repasseEvandro30).toFixed(2));
     const adiantamentos = Number((rec?.evandroAdvances ?? 0).toFixed(2));
 
     const obsParts: string[] = [];

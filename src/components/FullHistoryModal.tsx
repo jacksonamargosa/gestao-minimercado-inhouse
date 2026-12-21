@@ -1,19 +1,35 @@
-import { useMemo, useState } from 'react';
-import { Database, Lock, Search, X } from 'lucide-react';
-import type { LocalFinanceDB } from '../types/finance';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
+  Database,
+  Loader2,
+  Lock,
+  Pencil,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { HistoricalClosingSummary, LocalFinanceDB } from '../types/finance';
+import {
+  computePartnership7030Split,
   getConsolidatedHistoricalSeries,
+  PARTNERSHIP_START_COMPETENCIA,
   type HistoricalCyclePoint,
   type HistoricalPhaseKey,
 } from '../storage/localDb';
-import { formatCompetenciaShort, formatMoney } from '../utils/format';
+import { formatCompetenciaShort, formatMoney, parseBRL } from '../utils/format';
 
 interface FullHistoryModalProps {
   open: boolean;
   db: LocalFinanceDB;
   selectedCompetencia: string;
   hideValues: boolean;
+  isMaster?: boolean;
   onSelectCompetencia: (comp: string) => void;
+  onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
+  onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -24,32 +40,69 @@ const PHASE_META: Record<
   { label: string; shortLabel: string; badgeClass: string }
 > = {
   legado: {
-    label: 'Legado (2022–2025)',
+    label: 'Legado (2022-09 a 2025-12)',
     shortLabel: 'Legado',
     badgeClass: 'bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]',
   },
   pre_parceria: {
-    label: 'Pré-Parceria (2026-01..04)',
+    label: 'Pré-Parceria (2026-01 a 2026-02)',
     shortLabel: 'Pré-Parceria',
     badgeClass: 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]',
   },
   parceria: {
-    label: 'Parceria 70/30 (2026-05+)',
+    label: 'Parceria 70/30 (2026-03+)',
     shortLabel: 'Parceria 70/30',
     badgeClass: 'bg-[#DBEAFE] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD]',
   },
 };
+
+function formatInputMoney(val: number): string {
+  if (!Number.isFinite(val)) return '0,00';
+  return val.toFixed(2).replace('.', ',');
+}
+
+function parseSignedBRL(raw: string): number {
+  const clean = (raw || '').trim().replace(/−/g, '-');
+  if (!clean) return 0;
+  const isNeg = clean.startsWith('-');
+  const absVal = parseBRL(clean.replace(/^-/, ''));
+  return Number((isNeg ? -absVal : absVal).toFixed(2));
+}
 
 export function FullHistoryModal({
   open,
   db,
   selectedCompetencia,
   hideValues,
+  isMaster = false,
   onSelectCompetencia,
+  onSaveHistoricalCycle,
+  onDeleteHistoricalCycle,
   onClose,
 }: FullHistoryModalProps) {
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>('todos');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Edit modal state
+  const [editingPoint, setEditingPoint] = useState<HistoricalCyclePoint | null>(null);
+  const [editStatus, setEditStatus] = useState<'Aberto' | 'Travado'>('Travado');
+  const [editVendaBruta, setEditVendaBruta] = useState('');
+  const [editEntradas, setEditEntradas] = useState('');
+  const [editCompromissos, setEditCompromissos] = useState('');
+  const [editLiquido, setEditLiquido] = useState('');
+  const [editLiquidoManual, setEditLiquidoManual] = useState(false);
+  const [editObservacoes, setEditObservacoes] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  // Delete confirmation modal state
+  const [deletingPoint, setDeletingPoint] = useState<HistoricalCyclePoint | null>(null);
+  const [deleteCodeInput, setDeleteCodeInput] = useState('');
+  const [deleteLockedConfirmed, setDeleteLockedConfirmed] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const canManageHistory = Boolean(
+    isMaster && onSaveHistoricalCycle && onDeleteHistoricalCycle
+  );
 
   const allSeries = useMemo(() => getConsolidatedHistoricalSeries(db), [db]);
 
@@ -106,6 +159,138 @@ export function FullHistoryModal({
 
   if (!open) return null;
 
+  const openEditModal = (pt: HistoricalCyclePoint) => {
+    const existing = db.historicoFechamento?.[pt.competencia];
+    const venda = existing ? existing.vendaBrutaRefMesAnt : pt.vendaBruta;
+    const entradas = existing ? existing.totalEntradasInter : pt.entradasInter;
+    const compromissos = existing ? existing.totalCompromissos : pt.debitos;
+    const liquido = existing ? existing.liquidoTotal : pt.saldoLiquido;
+    const autoCalc = Number((entradas - compromissos).toFixed(2));
+    const statusLower = (existing?.status || pt.status || '').toLowerCase();
+    const normalizedStatus: 'Aberto' | 'Travado' =
+      statusLower === 'travado' || statusLower === 'fechado' ? 'Travado' : 'Aberto';
+
+    setEditingPoint(pt);
+    setEditStatus(normalizedStatus);
+    setEditVendaBruta(formatInputMoney(venda));
+    setEditEntradas(formatInputMoney(entradas));
+    setEditCompromissos(formatInputMoney(compromissos));
+    setEditLiquido(formatInputMoney(liquido));
+    setEditLiquidoManual(Math.abs(liquido - autoCalc) > 0.01);
+    setEditObservacoes(existing?.observacoes || db.monthlyClosings?.[pt.competencia]?.notes || '');
+  };
+
+  const handleEntradasChange = (val: string) => {
+    setEditEntradas(val);
+    if (!editLiquidoManual) {
+      const nextLiq = Number((parseSignedBRL(val) - parseSignedBRL(editCompromissos)).toFixed(2));
+      setEditLiquido(formatInputMoney(nextLiq));
+    }
+  };
+
+  const handleCompromissosChange = (val: string) => {
+    setEditCompromissos(val);
+    if (!editLiquidoManual) {
+      const nextLiq = Number((parseSignedBRL(editEntradas) - parseSignedBRL(val)).toFixed(2));
+      setEditLiquido(formatInputMoney(nextLiq));
+    }
+  };
+
+  const handleResetAutoLiquido = () => {
+    const nextLiq = Number(
+      (parseSignedBRL(editEntradas) - parseSignedBRL(editCompromissos)).toFixed(2)
+    );
+    setEditLiquido(formatInputMoney(nextLiq));
+    setEditLiquidoManual(false);
+  };
+
+  const parsedEditVenda = Math.max(0, parseSignedBRL(editVendaBruta));
+  const parsedEditEntradas = parseSignedBRL(editEntradas);
+  const parsedEditCompromissos = Math.max(0, parseSignedBRL(editCompromissos));
+  const parsedEditLiquido = parseSignedBRL(editLiquido);
+  const editRule7030 = editingPoint
+    ? computePartnership7030Split(editingPoint.competencia, parsedEditLiquido)
+    : null;
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingPoint || !onSaveHistoricalCycle) return;
+    setIsSavingEdit(true);
+    try {
+      const existing = db.historicoFechamento?.[editingPoint.competencia];
+      const split = computePartnership7030Split(editingPoint.competencia, parsedEditLiquido);
+      const retencaoPct =
+        parsedEditVenda > 0
+          ? Number(
+              Math.max(0, ((parsedEditVenda - parsedEditEntradas) / parsedEditVenda) * 100).toFixed(
+                2
+              )
+            )
+          : existing?.retencaoShoppbudPct ?? 0;
+
+      const updated: HistoricalClosingSummary = {
+        ciclo: editingPoint.competencia,
+        dataFechamento:
+          editStatus === 'Travado'
+            ? existing?.dataFechamento || new Date().toISOString().slice(0, 10)
+            : existing?.dataFechamento || '',
+        status: editStatus,
+        vendaBrutaRefMesAnt: Number(parsedEditVenda.toFixed(2)),
+        retencaoShoppbudPct: existing?.retencaoShoppbudPct ?? retencaoPct,
+        entradaShoppbudInter: existing?.entradaShoppbudInter ?? 0,
+        entradaPagBankInter: existing?.entradaPagBankInter ?? 0,
+        entradaZeuConfirmada: existing?.entradaZeuConfirmada ?? 0,
+        totalEntradasInter: Number(parsedEditEntradas.toFixed(2)),
+        totalCompromissos: Number(parsedEditCompromissos.toFixed(2)),
+        pagoNoCiclo: existing ? existing.pagoNoCiclo : Number(parsedEditCompromissos.toFixed(2)),
+        pendenteNoCiclo: existing ? existing.pendenteNoCiclo : 0,
+        liquidoTotal: Number(parsedEditLiquido.toFixed(2)),
+        retidoLoja70: split.retidoLoja70,
+        repasseEvandro30: split.repasseEvandro30,
+        adiantamentosEvandro: existing?.adiantamentosEvandro ?? 0,
+        semDistribuicaoDeficit: split.semDistribuicaoDeficit,
+        observacoes: editObservacoes.trim() || undefined,
+        source: existing?.source || 'sheets_historico',
+      };
+
+      await onSaveHistoricalCycle(updated);
+      setEditingPoint(null);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  const openDeleteModal = (pt: HistoricalCyclePoint) => {
+    setDeletingPoint(pt);
+    setDeleteCodeInput('');
+    setDeleteLockedConfirmed(false);
+  };
+
+  const isDeletingLocked = Boolean(
+    deletingPoint &&
+      (deletingPoint.status.toLowerCase() === 'travado' ||
+        deletingPoint.status.toLowerCase() === 'fechado')
+  );
+  const canConfirmDelete = Boolean(
+    deletingPoint &&
+      (!isDeletingLocked ||
+        deleteLockedConfirmed ||
+        deleteCodeInput.trim() === deletingPoint.competencia)
+  );
+
+  const handleConfirmDelete = async () => {
+    if (!deletingPoint || !onDeleteHistoricalCycle || !canConfirmDelete) return;
+    setIsDeleting(true);
+    try {
+      await onDeleteHistoricalCycle(deletingPoint.competencia);
+      setDeletingPoint(null);
+      setDeleteCodeInput('');
+      setDeleteLockedConfirmed(false);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   const handleRowClick = (pt: HistoricalCyclePoint) => {
     onSelectCompetencia(pt.competencia);
     onClose();
@@ -120,7 +305,7 @@ export function FullHistoryModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl max-h-[90vh] flex flex-col bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl shadow-2xl overflow-hidden"
+        className="w-full max-w-6xl max-h-[90vh] flex flex-col bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -134,8 +319,8 @@ export function FullHistoryModal({
               <span>Histórico Consolidado Completo (Historico_Fechamento)</span>
             </h2>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-              Clique em qualquer ciclo para abrir o mês diretamente · {counts.total} ciclo(s)
-              carregado(s)
+              Clique em qualquer ciclo para abrir o mês · {counts.total} ciclo(s) · Corte oficial
+              Parceria 70/30: <strong>{PARTNERSHIP_START_COMPETENCIA}</strong>
             </p>
           </div>
           <button
@@ -155,9 +340,9 @@ export function FullHistoryModal({
               {(
                 [
                   { id: 'todos', label: `Todos (${counts.total})` },
-                  { id: 'legado', label: `Legado 2022–2025 (${counts.legado})` },
-                  { id: 'pre_parceria', label: `Pré-Parceria 2026-01..04 (${counts.pre})` },
-                  { id: 'parceria', label: `Parceria 70/30 2026-05+ (${counts.parceria})` },
+                  { id: 'legado', label: `Legado 2022-09 a 2025-12 (${counts.legado})` },
+                  { id: 'pre_parceria', label: `Pré-Parceria 2026-01 a 2026-02 (${counts.pre})` },
+                  { id: 'parceria', label: `Parceria 70/30 2026-03+ (${counts.parceria})` },
                 ] as const
               ).map((tab) => {
                 const active = phaseFilter === tab.id;
@@ -184,7 +369,7 @@ export function FullHistoryModal({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar ciclo (ex: 2024-08, Ago/25)..."
+                placeholder="Buscar ciclo (ex: 2024-08, Mar/26)..."
                 className="w-full min-h-[36px] pl-8 pr-8 rounded-lg bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] text-xs text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
               />
               {searchQuery && (
@@ -265,7 +450,8 @@ export function FullHistoryModal({
                   <th className="px-3 py-2.5 text-right">Débitos</th>
                   <th className="px-3 py-2.5 text-right">Saldo Líquido</th>
                   <th className="px-3 py-2.5 text-right">Repasse 30%</th>
-                  <th className="px-4 py-2.5 text-right">Status / Modo</th>
+                  <th className="px-3 py-2.5 text-right">Status / Modo</th>
+                  {canManageHistory && <th className="px-4 py-2.5 text-right">Ações</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
@@ -330,7 +516,7 @@ export function FullHistoryModal({
                           ? formatMoney(pt.partnershipRepasse30 ?? 0, hideValues)
                           : '—'}
                       </td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1.5">
                           {pt.isHistoricalFallback && (
                             <span className="px-1.5 py-0.5 rounded bg-[#E0E7FF] dark:bg-[#4338CA]/30 text-[#3730A3] dark:text-[#A5B4FC] text-[10px] font-bold">
@@ -349,6 +535,39 @@ export function FullHistoryModal({
                           </span>
                         </div>
                       </td>
+                      {canManageHistory && (
+                        <td
+                          className="px-4 py-2 text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center justify-end gap-1">
+                            <button
+                              type="button"
+                              title={`Editar ciclo ${pt.competencia}`}
+                              aria-label={`Editar ciclo ${pt.competencia}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditModal(pt);
+                              }}
+                              className="p-1.5 rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#0057B8] dark:hover:text-[#3B82F6] hover:bg-[#EFF6FF] dark:hover:bg-[#3B82F6]/15 transition-colors"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title={`Apagar ciclo ${pt.competencia}`}
+                              aria-label={`Apagar ciclo ${pt.competencia}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDeleteModal(pt);
+                              }}
+                              className="p-1.5 rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#B91C1C] dark:hover:text-[#EF4444] hover:bg-[#FEE2E2]/70 dark:hover:bg-[#EF4444]/15 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -357,6 +576,381 @@ export function FullHistoryModal({
           )}
         </div>
       </div>
+
+      {/* Sub-modal 1: Editar Ciclo Histórico */}
+      {editingPoint && editRule7030 && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-historical-cycle-title"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!isSavingEdit) setEditingPoint(null);
+          }}
+        >
+          <form
+            onSubmit={handleSaveEdit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="edit-historical-cycle-title"
+                  className="text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2"
+                >
+                  <Pencil className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
+                  <span>Editar Ciclo Histórico</span>
+                </h3>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  Atualiza o app local, a linha correspondente em{' '}
+                  <strong>Historico_Fechamento</strong> no Google Sheets e o Log de Auditoria.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingEdit}
+                onClick={() => setEditingPoint(null)}
+                aria-label="Fechar edição"
+                className="p-1.5 rounded-lg text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1">
+                  Ciclo (somente leitura)
+                </label>
+                <input
+                  type="text"
+                  readOnly
+                  value={`${editingPoint.competencia} (${formatCompetenciaShort(
+                    editingPoint.competencia
+                  )})`}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#F1F5F9] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-extrabold text-[#475569] dark:text-[#CBD5E1] cursor-not-allowed"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-hist-status"
+                  className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1"
+                >
+                  Status
+                </label>
+                <select
+                  id="edit-hist-status"
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as 'Aberto' | 'Travado')}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
+                >
+                  <option value="Travado">Travado</option>
+                  <option value="Aberto">Aberto</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="edit-hist-venda"
+                  className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1"
+                >
+                  Venda_Bruta_Ref_Mes_Ant (R$)
+                </label>
+                <input
+                  id="edit-hist-venda"
+                  type="text"
+                  inputMode="decimal"
+                  value={editVendaBruta}
+                  onChange={(e) => setEditVendaBruta(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-hist-entradas"
+                  className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1"
+                >
+                  Total_Entradas_Inter (R$)
+                </label>
+                <input
+                  id="edit-hist-entradas"
+                  type="text"
+                  inputMode="decimal"
+                  value={editEntradas}
+                  onChange={(e) => handleEntradasChange(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-hist-compromissos"
+                  className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1"
+                >
+                  Total_Compromissos (R$)
+                </label>
+                <input
+                  id="edit-hist-compromissos"
+                  type="text"
+                  inputMode="decimal"
+                  value={editCompromissos}
+                  onChange={(e) => handleCompromissosChange(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="edit-hist-liquido"
+                    className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]"
+                  >
+                    Liquido_Total (R$)
+                  </label>
+                  {editLiquidoManual && (
+                    <button
+                      type="button"
+                      onClick={handleResetAutoLiquido}
+                      className="inline-flex items-center gap-1 text-[10px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      Auto
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="edit-hist-liquido"
+                  type="text"
+                  inputMode="decimal"
+                  value={editLiquido}
+                  onChange={(e) => {
+                    setEditLiquido(e.target.value);
+                    setEditLiquidoManual(true);
+                  }}
+                  className={`w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs font-extrabold num-value focus:outline-none focus:ring-2 focus:ring-[#0057B8] ${
+                    parsedEditLiquido >= 0
+                      ? 'text-[#047857] dark:text-[#10B981]'
+                      : 'text-[#B91C1C] dark:text-[#EF4444]'
+                  }`}
+                />
+                <p className="text-[10px] text-[#64748B] mt-0.5">
+                  {editLiquidoManual
+                    ? 'Ajuste manual ativo (clique em Auto para Entradas − Compromissos)'
+                    : 'Calculado automaticamente: Entradas − Compromissos'}
+                </p>
+              </div>
+            </div>
+
+            {/* Automatic 70/30 Rule Preview */}
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Regra 70/30 automática ao salvar
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                    editRule7030.isPartnership
+                      ? 'bg-[#DBEAFE] dark:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#93C5FD]'
+                      : 'bg-[#E2E8F0] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]'
+                  }`}
+                >
+                  {editRule7030.isPartnership
+                    ? `Parceria (${PARTNERSHIP_START_COMPETENCIA}+)`
+                    : `Legado (< ${PARTNERSHIP_START_COMPETENCIA})`}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 num-value text-[11px] pt-1">
+                <div>
+                  <span className="text-[#64748B] block">Retido_Loja_70</span>
+                  <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(editRule7030.retidoLoja70, hideValues)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-[#64748B] block">Repasse_Evandro_30</span>
+                  <strong className="text-[#0057B8] dark:text-[#3B82F6]">
+                    {formatMoney(editRule7030.repasseEvandro30, hideValues)}
+                  </strong>
+                </div>
+              </div>
+              {!editRule7030.isPartnership ? (
+                <p className="text-[10px] text-[#64748B]">
+                  Ciclo anterior a {PARTNERSHIP_START_COMPETENCIA}: Retido_Loja_70 e
+                  Repasse_Evandro_30 mantidos em R$ 0,00.
+                </p>
+              ) : parsedEditLiquido <= 0 ? (
+                <p className="text-[10px] text-[#B45309] dark:text-[#F59E0B]">
+                  Saldo zerado ou negativo: trava de saldo positivo mantém 70/30 em R$ 0,00.
+                </p>
+              ) : null}
+            </div>
+
+            <div>
+              <label
+                htmlFor="edit-hist-obs"
+                className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1"
+              >
+                Observacoes
+              </label>
+              <textarea
+                id="edit-hist-obs"
+                rows={2}
+                value={editObservacoes}
+                onChange={(e) => setEditObservacoes(e.target.value)}
+                placeholder="Notas do fechamento ou motivo da correção..."
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+              <button
+                type="button"
+                disabled={isSavingEdit}
+                onClick={() => setEditingPoint(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingEdit}
+                className="min-h-[40px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {isSavingEdit ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Save className="w-4 h-4" />
+                )}
+                <span>Salvar alterações</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Sub-modal 2: Confirmar Exclusão de Ciclo Histórico */}
+      {deletingPoint && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-historical-cycle-title"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!isDeleting) setDeletingPoint(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white dark:bg-[#141B29] border border-[#B91C1C]/40 rounded-2xl shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#FEE2E2] dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#EF4444] flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3
+                  id="delete-historical-cycle-title"
+                  className="text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Apagar ciclo {deletingPoint.competencia}?
+                </h3>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-1 leading-relaxed">
+                  Remove este registro da memória local do app e exclui apenas a linha{' '}
+                  <strong>{deletingPoint.competencia}</strong> na aba{' '}
+                  <strong>Historico_Fechamento</strong> do Google Sheets (mantendo todos os outros
+                  ciclos intactos).
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 grid grid-cols-3 gap-2 text-[11px] num-value">
+              <div>
+                <span className="block text-[10px] text-[#64748B]">Entradas</span>
+                <strong className="text-[#0057B8] dark:text-[#3B82F6]">
+                  {formatMoney(deletingPoint.entradasInter, hideValues)}
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[#64748B]">Débitos</span>
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(deletingPoint.debitos, hideValues)}
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[#64748B]">Líquido</span>
+                <strong
+                  className={
+                    deletingPoint.saldoLiquido >= 0
+                      ? 'text-[#047857] dark:text-[#10B981]'
+                      : 'text-[#B91C1C] dark:text-[#EF4444]'
+                  }
+                >
+                  {formatMoney(deletingPoint.saldoLiquido, hideValues)}
+                </strong>
+              </div>
+            </div>
+
+            {isDeletingLocked && (
+              <div className="rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#F59E0B]/50 p-3.5 space-y-2.5">
+                <div className="flex items-start gap-2 text-xs font-bold text-[#92400E] dark:text-[#FCD34D]">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    Este ciclo está Travado. Digite o código do ciclo {deletingPoint.competencia} ou
+                    confirme para remover.
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  value={deleteCodeInput}
+                  onChange={(e) => setDeleteCodeInput(e.target.value)}
+                  placeholder={`Digite ${deletingPoint.competencia}`}
+                  className="w-full min-h-[38px] px-3 rounded-lg bg-white dark:bg-[#0B0F17] border border-[#F59E0B]/60 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#F59E0B]"
+                />
+                <label className="flex items-center gap-2 text-[11px] font-semibold text-[#92400E] dark:text-[#FCD34D] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={deleteLockedConfirmed}
+                    onChange={(e) => setDeleteLockedConfirmed(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#B91C1C]"
+                  />
+                  <span>Confirmo a exclusão deste ciclo Travado ({deletingPoint.competencia})</span>
+                </label>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeletingPoint(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!canConfirmDelete || isDeleting}
+                onClick={() => void handleConfirmDelete()}
+                className="min-h-[40px] px-4 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45"
+              >
+                {isDeleting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+                <span>Confirmar exclusão</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -19,6 +19,7 @@ import {
 import type {
   CategoryConfig,
   EvandroReportSnapshot,
+  HistoricalClosingSummary,
   LocalFinanceDB,
   MainTab,
   MonthlyClosingRecord,
@@ -29,6 +30,7 @@ import {
   computeEvandroAdvancesForCompetencia,
   computeInterCashSummary,
   computeMonthTotals,
+  computePartnership7030Split,
   computeZeuRecoverySplit,
   createDatedBackupSnapshot,
   determineCycleConsolidationOrigin,
@@ -92,6 +94,8 @@ interface FechamentoConfigTabProps {
   onCompareWithSheets?: (
     competencia?: string
   ) => Promise<{ report?: SheetComparisonReport; error?: string }>;
+  onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
+  onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -133,6 +137,8 @@ export function FechamentoConfigTab({
   onOpenSyncModal,
   onOpenSettings,
   onCompareWithSheets,
+  onSaveHistoricalCycle,
+  onDeleteHistoricalCycle,
   onNotify,
 }: FechamentoConfigTabProps) {
   const totals = useMemo(
@@ -395,20 +401,9 @@ export function FechamentoConfigTab({
     : Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
   const hasProfit = netProfit > 0;
   const semDistribuicaoDeficit = !hasProfit;
-  const masterShare70 = histRec
-    ? histRec.liquidoTotal > 0
-      ? histRec.retidoLoja70
-      : 0
-    : hasProfit
-      ? Number((netProfit * 0.7).toFixed(2))
-      : 0;
-  const evandroShare30 = histRec
-    ? histRec.liquidoTotal > 0
-      ? histRec.repasseEvandro30
-      : 0
-    : hasProfit
-      ? Number((netProfit * 0.3).toFixed(2))
-      : 0;
+  const closingSplit = computePartnership7030Split(selectedCompetencia, netProfit);
+  const masterShare70 = closingSplit.retidoLoja70;
+  const evandroShare30 = closingSplit.repasseEvandro30;
   const evandroAdvances = Math.max(0, parseBRL(advancesInput));
   const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
 
@@ -658,6 +653,9 @@ export function FechamentoConfigTab({
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={onChangeCompetencia}
             hideValues={hideValues}
+            isMaster={true}
+            onSaveHistoricalCycle={onSaveHistoricalCycle}
+            onDeleteHistoricalCycle={onDeleteHistoricalCycle}
           />
         </div>
 

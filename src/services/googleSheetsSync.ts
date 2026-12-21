@@ -37,6 +37,7 @@ import {
   clampDay,
   computeInterCashSummary,
   computeMonthTotals,
+  computePartnership7030Split,
   DEFAULT_CARDS,
   findMonthDuplicateMap,
   formatCategoryCell,
@@ -1883,9 +1884,22 @@ export async function pullFromGoogleSheets(
       const liquidoTotal = parseSheetNumber(
         getCell(row, ['liquido_total', 'saldo_liquido', 'lucro_liquido', 'saldo'], 12)
       );
-      const retidoLoja70 = parseSheetNumber(getCell(row, ['retido_loja_70', 'loja_70'], 13));
-      const repasseEvandro30 = parseSheetNumber(getCell(row, ['repasse_evandro_30', 'evandro_30'], 14));
+      const rawRetidoLoja70 = parseSheetNumber(getCell(row, ['retido_loja_70', 'loja_70'], 13));
+      const rawRepasseEvandro30 = parseSheetNumber(getCell(row, ['repasse_evandro_30', 'evandro_30'], 14));
       const adiantamentosEvandro = parseSheetNumber(getCell(row, ['adiantamentos_evandro'], 15));
+      const split7030 = computePartnership7030Split(ciclo, liquidoTotal);
+      const retidoLoja70 =
+        split7030.isPartnership && liquidoTotal > 0
+          ? rawRetidoLoja70 > 0 || rawRepasseEvandro30 > 0
+            ? rawRetidoLoja70
+            : split7030.retidoLoja70
+          : 0;
+      const repasseEvandro30 =
+        split7030.isPartnership && liquidoTotal > 0
+          ? rawRetidoLoja70 > 0 || rawRepasseEvandro30 > 0
+            ? rawRepasseEvandro30
+            : split7030.repasseEvandro30
+          : 0;
       const deficitRaw = (getCell(row, ['sem_distribuicao_deficit'], 16) || '').trim().toLowerCase();
       const semDistribuicaoDeficit =
         deficitRaw === 'sim' || deficitRaw === 'true' || liquidoTotal <= 0;
@@ -2794,3 +2808,186 @@ export async function compareAppWithGoogleSheets(
     duplicateAppItems,
   };
 }
+
+function normalizeCicloKeyForSheet(raw: string): string {
+  const clean = (raw || '').trim().replace(/^'/, '');
+  if (!clean) return '';
+  if (/^\d{4}-\d{2}$/.test(clean)) return clean;
+  const iso = /^(\d{4})-(\d{1,2})-\d{1,2}/.exec(clean);
+  if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}`;
+  const yyyySlash = /^(\d{4})\/(\d{1,2})$/.exec(clean);
+  if (yyyySlash) return `${yyyySlash[1]}-${yyyySlash[2].padStart(2, '0')}`;
+  const mmYyyy = /^(\d{1,2})\/(\d{4})$/.exec(clean);
+  if (mmYyyy) return `${mmYyyy[2]}-${mmYyyy[1].padStart(2, '0')}`;
+  const ddMmYyyy = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(clean);
+  if (ddMmYyyy) return `${ddMmYyyy[3]}-${ddMmYyyy[2].padStart(2, '0')}`;
+  return '';
+}
+
+async function resolveHistoricoSheetMeta(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<{ title: string; sheetId: number } | null> {
+  const norm = (t: string) =>
+    (t || '')
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_');
+
+  const meta = await googleFetch<{
+    sheets?: Array<{ properties?: { title?: string; sheetId?: number } }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(title,sheetId)`,
+    accessToken
+  );
+
+  const sheets = meta.sheets || [];
+  const exact =
+    sheets.find((s) => norm(s.properties?.title || '') === 'historico_fechamento') ||
+    sheets.find((s) => {
+      const n = norm(s.properties?.title || '');
+      return n.includes('historico') && n.includes('fechamento');
+    });
+
+  if (!exact?.properties?.title || exact.properties.sheetId === undefined) return null;
+  return { title: exact.properties.title, sheetId: exact.properties.sheetId };
+}
+
+/**
+ * Surgically updates (or inserts) a single cycle row in the `Historico_Fechamento` tab
+ * of Google Sheets, keeping all other historical rows intact.
+ */
+export async function upsertHistoricoFechamentoRowBackground(
+  accessToken: string,
+  spreadsheetId: string,
+  summary: HistoricalClosingSummary
+): Promise<{ action: 'updated' | 'appended'; rowNumber: number }> {
+  await ensureRequiredTabsAndHeaders(accessToken, spreadsheetId);
+  const sheetMeta = await resolveHistoricoSheetMeta(accessToken, spreadsheetId);
+  const tabTitle = sheetMeta?.title || STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO;
+  const escapedTab = `'${tabTitle.replace(/'/g, "''")}'`;
+
+  const existing = await googleFetch<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${escapedTab}!A1:R5000`
+    )}`,
+    accessToken
+  );
+  const rows = existing.values || [];
+
+  const split7030 = computePartnership7030Split(summary.ciclo, summary.liquidoTotal);
+  const rowValues: Array<string | number> = [
+    summary.ciclo,
+    summary.dataFechamento || '',
+    summary.status || 'Aberto',
+    Number(summary.vendaBrutaRefMesAnt.toFixed(2)),
+    Number(summary.retencaoShoppbudPct.toFixed(2)),
+    Number(summary.entradaShoppbudInter.toFixed(2)),
+    Number(summary.entradaPagBankInter.toFixed(2)),
+    Number(summary.entradaZeuConfirmada.toFixed(2)),
+    Number(summary.totalEntradasInter.toFixed(2)),
+    Number(summary.totalCompromissos.toFixed(2)),
+    Number(summary.pagoNoCiclo.toFixed(2)),
+    Number(summary.pendenteNoCiclo.toFixed(2)),
+    Number(summary.liquidoTotal.toFixed(2)),
+    split7030.retidoLoja70,
+    split7030.repasseEvandro30,
+    Number(summary.adiantamentosEvandro.toFixed(2)),
+    split7030.semDistribuicaoDeficit ? 'Sim' : 'Nao',
+    summary.observacoes || '',
+  ];
+
+  // Find existing row index (skipping header row 0)
+  let matchedRowIndex = -1;
+  for (let i = 1; i < rows.length; i += 1) {
+    if (normalizeCicloKeyForSheet(rows[i]?.[0] || '') === summary.ciclo) {
+      matchedRowIndex = i;
+      break;
+    }
+  }
+
+  if (matchedRowIndex >= 1) {
+    const rowNumber = matchedRowIndex + 1;
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${escapedTab}!A${rowNumber}:R${rowNumber}`
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [rowValues] }),
+      }
+    );
+    return { action: 'updated', rowNumber };
+  }
+
+  const nextRowNumber = Math.max(2, rows.length + 1);
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${escapedTab}!A${nextRowNumber}:R${nextRowNumber}`
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return { action: 'appended', rowNumber: nextRowNumber };
+}
+
+/**
+ * Surgically deletes ONLY the matching cycle row(s) from the `Historico_Fechamento` tab
+ * in Google Sheets using `deleteDimension`, leaving every other cycle untouched.
+ */
+export async function deleteHistoricoFechamentoRowBackground(
+  accessToken: string,
+  spreadsheetId: string,
+  ciclo: string
+): Promise<{ deletedRows: number }> {
+  const sheetMeta = await resolveHistoricoSheetMeta(accessToken, spreadsheetId);
+  if (!sheetMeta) return { deletedRows: 0 };
+
+  const escapedTab = `'${sheetMeta.title.replace(/'/g, "''")}'`;
+  const existing = await googleFetch<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${escapedTab}!A1:B5000`
+    )}`,
+    accessToken
+  );
+  const rows = existing.values || [];
+
+  // Collect all matching 0-based indices (excluding row 0 header) in descending order
+  const matchingIndices: number[] = [];
+  for (let i = 1; i < rows.length; i += 1) {
+    if (normalizeCicloKeyForSheet(rows[i]?.[0] || '') === ciclo) {
+      matchingIndices.push(i);
+    }
+  }
+  if (matchingIndices.length === 0) return { deletedRows: 0 };
+
+  matchingIndices.sort((a, b) => b - a);
+  const requests = matchingIndices.map((idx) => ({
+    deleteDimension: {
+      range: {
+        sheetId: sheetMeta.sheetId,
+        dimension: 'ROWS',
+        startIndex: idx,
+        endIndex: idx + 1,
+      },
+    },
+  }));
+
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ requests }),
+    }
+  );
+
+  return { deletedRows: matchingIndices.length };
+}
+

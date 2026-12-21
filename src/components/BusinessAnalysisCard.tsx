@@ -307,7 +307,7 @@ export function BusinessAnalysisCard({
               ) : (
                 <CheckCircle2 className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
               )}
-              <span>Alerta de Governança 70/30 (Mai/26+)</span>
+              <span>Alerta de Governança 70/30 (Mar/26+)</span>
             </span>
             <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
               {analysis.phases.parceria.monthsCount} ciclo(s)

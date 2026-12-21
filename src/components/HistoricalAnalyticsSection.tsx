@@ -57,7 +57,7 @@ export function HistoricalAnalyticsSection({
   const series = analysis.series;
   const partnershipSeries = analysis.partnershipSeries;
 
-  // Find the exact label for the 2026-05 partnership vertical marker if within series
+  // Find the exact label for the 2026-03 partnership vertical marker if within series
   const partnershipMarkerLabel = useMemo(() => {
     const exact = series.find((p) => p.competencia === PARTNERSHIP_START_COMPETENCIA);
     if (exact) return exact.label;
@@ -76,14 +76,14 @@ export function HistoricalAnalyticsSection({
         saldo: analysis.phases.legado.avgSaldo,
       },
       {
-        fase: 'Pré-Parceria (26/01–04)',
+        fase: 'Pré-Parceria (26/01–02)',
         vendaBruta: analysis.phases.pre_parceria.avgVendaBruta,
         entradas: analysis.phases.pre_parceria.avgEntradas,
         debitos: analysis.phases.pre_parceria.avgDebitos,
         saldo: analysis.phases.pre_parceria.avgSaldo,
       },
       {
-        fase: 'Parceria 70/30 (26/05+)',
+        fase: 'Parceria 70/30 (26/03+)',
         vendaBruta: analysis.phases.parceria.avgVendaBruta,
         entradas: analysis.phases.parceria.avgEntradas,
         debitos: analysis.phases.parceria.avgDebitos,
@@ -99,7 +99,7 @@ export function HistoricalAnalyticsSection({
     return filtered.length > 0 ? filtered : analysis.years;
   }, [analysis.years]);
 
-  // 70/30 chart: ONLY cycles >= 2026-05, plotting Líquido Total vs. Repasse 30% (0 on deficit)
+  // 70/30 chart: ONLY cycles >= 2026-03, plotting Líquido Total vs. Repasse 30% (0 on deficit)
   const partnership7030ChartData = useMemo(
     () =>
       partnershipSeries.map((pt) => ({
@@ -131,7 +131,7 @@ export function HistoricalAnalyticsSection({
               <span>Evolução Histórica — Análise Separada e em Conjunto</span>
             </h2>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
-              {rangeSubtitle} · Corte da Parceria 70/30 em Mai/26
+              {rangeSubtitle} · Corte da Parceria 70/30 em Mar/26
             </p>
           </div>
 
@@ -224,7 +224,7 @@ export function HistoricalAnalyticsSection({
                           strokeWidth={2}
                           strokeDasharray="5 4"
                           label={{
-                            value: 'Parceria 70/30 (Mai/26)',
+                            value: 'Parceria 70/30 (Mar/26)',
                             position: 'insideTopRight',
                             fill: colors.warning,
                             fontSize: 10,
@@ -269,7 +269,7 @@ export function HistoricalAnalyticsSection({
                 </div>
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                   Linha vertical tracejada destaca o início da <strong>Parceria 70/30</strong> em{' '}
-                  <strong>2026-05</strong>. Clique em qualquer ciclo na tabela abaixo para abrir o
+                  <strong>2026-03</strong>. Clique em qualquer ciclo na tabela abaixo para abrir o
                   mês.
                 </p>
               </div>
@@ -586,16 +586,16 @@ export function HistoricalAnalyticsSection({
         )}
       </section>
 
-      {/* Bloco 70/30: Líquido vs. Repasse 30% apenas nos ciclos >= 2026-05 (déficits zerados) */}
+      {/* Bloco 70/30: Líquido vs. Repasse 30% apenas nos ciclos >= 2026-03 (déficits zerados) */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
-              <span>Bloco Parceria 70/30 — Líquido vs. Repasse 30% (2026-05+)</span>
+              <span>Bloco Parceria 70/30 — Líquido vs. Repasse 30% (2026-03+)</span>
             </h2>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Plota apenas ciclos a partir de Mai/2026 · Repasse 30% aplicado somente quando Saldo
+              Plota apenas ciclos a partir de Mar/2026 · Repasse 30% aplicado somente quando Saldo
               &gt; 0 (déficits mantidos em R$ 0,00)
             </p>
           </div>
@@ -611,7 +611,7 @@ export function HistoricalAnalyticsSection({
 
         {partnership7030ChartData.length === 0 ? (
           <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-4 text-center border border-dashed border-[#CBD5E1] dark:border-[#334155] rounded-xl">
-            Nenhum ciclo a partir de 2026-05 disponível ainda.
+            Nenhum ciclo a partir de 2026-03 disponível ainda.
           </p>
         ) : (
           <div className="h-60 w-full">

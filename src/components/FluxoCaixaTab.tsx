@@ -37,6 +37,7 @@ import {
   INTER_TRANSFER_ORIGINS,
   PALETTE,
   type CashflowCheckpoint,
+  type HistoricalClosingSummary,
   type InterTransferEntry,
   type InterTransferOrigin,
   type InterTransferStatus,
@@ -51,6 +52,7 @@ import {
   computeInterCashSummary,
   computeMonthTotals,
   computeNextCycleOperationalSummary,
+  computePartnership7030Split,
   computeRestockCeilingSummary,
   computeZeuRecoverySplit,
   createCashflowCheckpoint,
@@ -59,6 +61,7 @@ import {
   getCycleHistoricalFallback,
   isCycleCloseWindowOpen,
   isCycleLocked,
+  PARTNERSHIP_START_COMPETENCIA,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -97,6 +100,8 @@ interface FluxoCaixaTabProps {
   onUpdateShoppbud: (tracker: ShoppbudTracker) => void;
   onNavigateTab: (tab: MainTab) => void;
   onOpenAuditDrawer?: (section?: AuditDrawerSection) => void;
+  onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
+  onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -129,6 +134,8 @@ export function FluxoCaixaTab({
   onUpdateShoppbud,
   onNavigateTab,
   onOpenAuditDrawer,
+  onSaveHistoricalCycle,
+  onDeleteHistoricalCycle,
   onNotify,
 }: FluxoCaixaTabProps) {
   const isMaster = effectiveRole === 'master';
@@ -774,22 +781,9 @@ export function FluxoCaixaTab({
     : savedClosing && cycleLocked
       ? savedClosing.netProfit
       : liveNetResult;
-  const effectiveMaster70 = histRec
-    ? histRec.liquidoTotal > 0
-      ? histRec.retidoLoja70
-      : 0
-    : savedClosing && cycleLocked
-      ? (savedClosing.masterShare70 ?? Number((Math.max(0, effectiveNetResult) * 0.7).toFixed(2)))
-      : Number((Math.max(0, effectiveNetResult) * 0.7).toFixed(2));
-  const effectiveEvandro30 = histRec
-    ? histRec.liquidoTotal > 0
-      ? histRec.repasseEvandro30
-      : 0
-    : savedClosing && cycleLocked
-      ? effectiveNetResult > 0
-        ? savedClosing.evandroProLabore30
-        : 0
-      : Number((Math.max(0, effectiveNetResult) * 0.3).toFixed(2));
+  const effectiveSplit = computePartnership7030Split(selectedCompetencia, effectiveNetResult);
+  const effectiveMaster70 = effectiveSplit.retidoLoja70;
+  const effectiveEvandro30 = effectiveSplit.repasseEvandro30;
   const effectiveEvandroAdvances = histRec ? histRec.adiantamentosEvandro : evandroAdvances;
   const evandroBalanceAfterAdvances = Number(
     (effectiveEvandro30 - effectiveEvandroAdvances).toFixed(2)
@@ -903,6 +897,9 @@ export function FluxoCaixaTab({
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={onChangeCompetencia}
             hideValues={hideValues}
+            isMaster={isMaster}
+            onSaveHistoricalCycle={onSaveHistoricalCycle}
+            onDeleteHistoricalCycle={onDeleteHistoricalCycle}
           />
         </div>
 
@@ -1803,8 +1800,8 @@ export function FluxoCaixaTab({
 
               {!hasProfitDistribution ? (
                 <p className="text-xs text-[#92400E] dark:text-[#FCD34D] bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/10 border border-[#B45309]/25 dark:border-[#F59E0B]/30 rounded-xl px-3 py-2">
-                  {isHistoricalFallback && selectedCompetencia < '2026-05'
-                    ? 'Ciclo anterior à parceria 70/30 (início em 2026-05): distribuição mantida em R$ 0,00.'
+                  {selectedCompetencia < PARTNERSHIP_START_COMPETENCIA
+                    ? 'Ciclo anterior à parceria 70/30 (início oficial em 2026-03): distribuição mantida em R$ 0,00.'
                     : 'Resultado líquido zerado ou negativo no ciclo: divisão 70/30 mantida em R$ 0,00 (sem distribuição em déficit).'}
                 </p>
               ) : effectiveEvandroAdvances > 0 ? (

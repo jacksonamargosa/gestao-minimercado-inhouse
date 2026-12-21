@@ -33,6 +33,7 @@ import type {
   DuplicateConflictPair,
   EvandroReportSnapshot,
   FinanceTransaction,
+  HistoricalClosingSummary,
   InterTransferDuplicatePair,
   InterTransferEntry,
   LocalFinanceDB,
@@ -66,6 +67,7 @@ import {
 import {
   compareAppWithGoogleSheets,
   connectExistingSpreadsheet,
+  deleteHistoricoFechamentoRowBackground,
   ensureDriveSpreadsheet,
   fetchAuthorizedUsersFromSheets,
   listDriveSpreadsheets,
@@ -73,6 +75,7 @@ import {
   pushToGoogleSheets,
   syncConfigUsuariosBackground,
   syncFechamentoMensalBackground,
+  upsertHistoricoFechamentoRowBackground,
   verifySpreadsheetLink,
   WorkspaceAuthError,
   type DriveSpreadsheetCandidate,
@@ -82,6 +85,7 @@ import {
   appendAuditLog,
   applyBillOrPixEdit,
   buildCardCyclesFromCards,
+  computePartnership7030Split,
   createInitialDB,
   DB_STORAGE_KEY,
   enqueuePendingSync,
@@ -1414,6 +1418,178 @@ export default function App() {
         }
       }
     })();
+  };
+
+  const handleSaveHistoricalCycle = async (summary: HistoricalClosingSummary) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    const split = computePartnership7030Split(summary.ciclo, summary.liquidoTotal);
+    const normalizedSummary: HistoricalClosingSummary = {
+      ...summary,
+      retidoLoja70: split.retidoLoja70,
+      repasseEvandro30: split.repasseEvandro30,
+      semDistribuicaoDeficit: summary.liquidoTotal <= 0,
+      dataFechamento: summary.dataFechamento || nowIso.slice(0, 10),
+    };
+
+    setDb((prev) => {
+      const nextHistorico = {
+        ...(prev.historicoFechamento || {}),
+        [normalizedSummary.ciclo]: normalizedSummary,
+      };
+      const nextLockedCycles = { ...(prev.lockedCycles || {}) };
+      if (normalizedSummary.status === 'Travado') {
+        nextLockedCycles[normalizedSummary.ciclo] = nextLockedCycles[normalizedSummary.ciclo] || {
+          competencia: normalizedSummary.ciclo,
+          locked: true,
+          lockedAt: nowIso,
+          lockedBy: actor,
+          reason: normalizedSummary.observacoes || 'Travado via Histórico Consolidado',
+        };
+      } else {
+        delete nextLockedCycles[normalizedSummary.ciclo];
+      }
+
+      const nextMonthlyClosings = { ...(prev.monthlyClosings || {}) };
+      const existingClosing = nextMonthlyClosings[normalizedSummary.ciclo];
+      if (existingClosing) {
+        nextMonthlyClosings[normalizedSummary.ciclo] = {
+          ...existingClosing,
+          grossSales: normalizedSummary.vendaBrutaRefMesAnt,
+          netReceived: normalizedSummary.totalEntradasInter,
+          netProfit: normalizedSummary.liquidoTotal,
+          masterShare70: normalizedSummary.retidoLoja70,
+          evandroProLabore30: normalizedSummary.repasseEvandro30,
+          semDistribuicaoDeficit: normalizedSummary.semDistribuicaoDeficit,
+          closedAt: nowIso,
+        };
+      }
+
+      return appendAuditLog(
+        {
+          ...prev,
+          historicoFechamento: nextHistorico,
+          lockedCycles: nextLockedCycles,
+          monthlyClosings: nextMonthlyClosings,
+        },
+        actor,
+        `Ciclo histórico editado: ${normalizedSummary.ciclo}`,
+        `Status ${normalizedSummary.status} · Entradas R$ ${normalizedSummary.totalEntradasInter.toFixed(2)} · Compromissos R$ ${normalizedSummary.totalCompromissos.toFixed(2)} · Líquido R$ ${normalizedSummary.liquidoTotal.toFixed(2)}`
+      );
+    });
+
+    const spreadsheetId = dbRef.current.sheetsMeta.spreadsheetId?.trim();
+    const token = accessToken || getCachedAccessToken();
+    if (!spreadsheetId || !isOnline || !token) {
+      setDb((prev) =>
+        enqueuePendingSync(prev, 'closing', `Histórico editado ${normalizedSummary.ciclo}`)
+      );
+      notify(
+        !isOnline
+          ? `Ciclo ${normalizedSummary.ciclo} editado localmente e colocado na fila de sincronização.`
+          : `Ciclo ${normalizedSummary.ciclo} editado localmente. Sincronize com o Google Sheets para atualizar a planilha.`
+      );
+      return;
+    }
+
+    if (!accessToken) {
+      setAccessToken(token);
+    }
+
+    try {
+      await upsertHistoricoFechamentoRowBackground(token, spreadsheetId, normalizedSummary);
+      const syncedIso = new Date().toISOString();
+      setDb((prev) => ({
+        ...prev,
+        sheetsMeta: {
+          ...prev.sheetsMeta,
+          linkStatus: 'linked',
+          lastSyncedAt: syncedIso,
+          lastCheckedAt: syncedIso,
+        },
+      }));
+      notify(`Ciclo ${normalizedSummary.ciclo} salvo no app e atualizado em Historico_Fechamento.`);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        clearCachedAccessToken();
+        setAccessToken(null);
+      }
+      setDb((prev) =>
+        enqueuePendingSync(prev, 'closing', `Histórico editado ${normalizedSummary.ciclo}`)
+      );
+      notify(
+        `Ciclo ${normalizedSummary.ciclo} salvo localmente, mas não foi possível atualizar o Google Sheets agora (adicionado à fila).`,
+        'warning'
+      );
+    }
+  };
+
+  const handleDeleteHistoricalCycle = async (ciclo: string) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+
+    setDb((prev) => {
+      const nextHistorico = { ...(prev.historicoFechamento || {}) };
+      delete nextHistorico[ciclo];
+      const nextLockedCycles = { ...(prev.lockedCycles || {}) };
+      delete nextLockedCycles[ciclo];
+      const nextMonthlyClosings = { ...(prev.monthlyClosings || {}) };
+      delete nextMonthlyClosings[ciclo];
+
+      return appendAuditLog(
+        {
+          ...prev,
+          historicoFechamento: nextHistorico,
+          lockedCycles: nextLockedCycles,
+          monthlyClosings: nextMonthlyClosings,
+        },
+        actor,
+        `Ciclo histórico removido: ${ciclo}`,
+        'Linha removida do Histórico Consolidado'
+      );
+    });
+
+    const spreadsheetId = dbRef.current.sheetsMeta.spreadsheetId?.trim();
+    const token = accessToken || getCachedAccessToken();
+    if (!spreadsheetId || !isOnline || !token) {
+      setDb((prev) => enqueuePendingSync(prev, 'closing', `Histórico removido ${ciclo}`));
+      notify(
+        !isOnline
+          ? `Ciclo ${ciclo} removido localmente e enfileirado para sincronização.`
+          : `Ciclo ${ciclo} removido localmente. Sincronize com o Google Sheets para refletir na planilha.`
+      );
+      return;
+    }
+
+    if (!accessToken) {
+      setAccessToken(token);
+    }
+
+    try {
+      await deleteHistoricoFechamentoRowBackground(token, spreadsheetId, ciclo);
+      const syncedIso = new Date().toISOString();
+      setDb((prev) => ({
+        ...prev,
+        sheetsMeta: {
+          ...prev.sheetsMeta,
+          linkStatus: 'linked',
+          lastSyncedAt: syncedIso,
+          lastCheckedAt: syncedIso,
+        },
+      }));
+      notify(`Ciclo ${ciclo} removido do app e apagado da aba Historico_Fechamento.`);
+    } catch (err) {
+      if (err instanceof WorkspaceAuthError) {
+        clearCachedAccessToken();
+        setAccessToken(null);
+      }
+      setDb((prev) => enqueuePendingSync(prev, 'closing', `Histórico removido ${ciclo}`));
+      notify(
+        `Ciclo ${ciclo} removido localmente, mas não foi possível apagar a linha no Google Sheets agora (adicionado à fila).`,
+        'warning'
+      );
+    }
   };
 
   const handleAddTransactions = (
@@ -3084,6 +3260,10 @@ export default function App() {
             onUpdateShoppbud={handleUpdateShoppbud}
             onNavigateTab={setActiveTab}
             onOpenAuditDrawer={effectiveRole === 'master' ? openAuditDrawer : undefined}
+            onSaveHistoricalCycle={effectiveRole === 'master' ? handleSaveHistoricalCycle : undefined}
+            onDeleteHistoricalCycle={
+              effectiveRole === 'master' ? handleDeleteHistoricalCycle : undefined
+            }
             onNotify={notify}
           />
         )}
@@ -3109,6 +3289,8 @@ export default function App() {
             onUpdateShoppbud={handleUpdateShoppbud}
             onNavigateTab={setActiveTab}
             onOpenAuditDrawer={openAuditDrawer}
+            onSaveHistoricalCycle={handleSaveHistoricalCycle}
+            onDeleteHistoricalCycle={handleDeleteHistoricalCycle}
             onNotify={notify}
           />
         )}
@@ -3166,6 +3348,8 @@ export default function App() {
             onOpenSyncModal={handleOpenSyncModal}
             onOpenSettings={() => setSettingsOpen(true)}
             onCompareWithSheets={handleCompareWithSheets}
+            onSaveHistoricalCycle={handleSaveHistoricalCycle}
+            onDeleteHistoricalCycle={handleDeleteHistoricalCycle}
             onNotify={notify}
           />
         )}
