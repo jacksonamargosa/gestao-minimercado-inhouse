@@ -22,6 +22,7 @@ import {
   type EvandroReportSnapshot,
   type ExpenseCategory,
   type FinanceTransaction,
+  type HistoricalClosingSummary,
   type InterTransferDuplicatePair,
   type InterTransferEntry,
   type InterTransferOrigin,
@@ -345,6 +346,7 @@ export function createInitialDB(): LocalFinanceDB {
     monthlyPaymentStates: {},
     zeuRecoveries: [],
     monthlyClosings: {},
+    historicoFechamento: {},
     shoppbudByMonth: {},
     auditLog: [],
     pendingSyncQueue: [],
@@ -686,6 +688,10 @@ export function loadLocalDB(): LocalFinanceDB {
       reconciliationToleranceBRL: normalizeReconciliationToleranceBRL(
         parsed.reconciliationToleranceBRL
       ),
+      historicoFechamento:
+        parsed.historicoFechamento && typeof parsed.historicoFechamento === 'object'
+          ? parsed.historicoFechamento
+          : {},
       ignoredDuplicatePairs: Array.isArray(parsed.ignoredDuplicatePairs)
         ? parsed.ignoredDuplicatePairs.filter((x): x is string => typeof x === 'string')
         : [],
@@ -3855,7 +3861,13 @@ export function buildEvandroAccountabilitySnapshot(
 }
 
 export function isCycleLocked(db: LocalFinanceDB, competencia: string): boolean {
-  return Boolean(db.lockedCycles?.[competencia] || db.monthlyClosings?.[competencia]?.cycleLocked);
+  const histStatus = (db.historicoFechamento?.[competencia]?.status || '').trim().toLowerCase();
+  const histLocked = histStatus === 'travado' || histStatus === 'fechado';
+  return Boolean(
+    db.lockedCycles?.[competencia] ||
+      db.monthlyClosings?.[competencia]?.cycleLocked ||
+      histLocked
+  );
 }
 
 /**
@@ -4324,6 +4336,9 @@ export function buildSelectableCycles(
   for (const comp of Object.keys(db.monthlyClosings || {})) {
     if (/^\d{4}-\d{2}$/.test(comp)) set.add(comp);
   }
+  for (const comp of Object.keys(db.historicoFechamento || {})) {
+    if (/^\d{4}-\d{2}$/.test(comp)) set.add(comp);
+  }
   for (const tx of db.transactions || []) {
     if (/^\d{4}-\d{2}$/.test(tx.competencia)) set.add(tx.competencia);
   }
@@ -4703,6 +4718,626 @@ export function determineCycleConsolidationOrigin(
     isManualRetroactive: false,
   };
 }
+
+// ============================================================================
+// HISTORICO_FECHAMENTO — FALLBACK SOMENTE LEITURA & ANÁLISE HISTÓRICA (2022–2026+)
+// ============================================================================
+
+export const PARTNERSHIP_START_COMPETENCIA = '2026-05';
+export const PRE_PARTNERSHIP_START_COMPETENCIA = '2026-01';
+export const PRE_PARTNERSHIP_END_COMPETENCIA = '2026-04';
+
+export type HistoricalPhaseKey = 'legado' | 'pre_parceria' | 'parceria';
+
+export function classifyHistoricalPhase(competencia: string): HistoricalPhaseKey {
+  if (competencia >= PARTNERSHIP_START_COMPETENCIA) return 'parceria';
+  if (competencia >= PRE_PARTNERSHIP_START_COMPETENCIA) return 'pre_parceria';
+  return 'legado';
+}
+
+export function buildHistoricalSummaryFromClosing(
+  rec: MonthlyClosingRecord,
+  isLocked: boolean
+): HistoricalClosingSummary {
+  const zeuSplit = computeZeuRecoverySplit(rec.totalRecoveredByZeu ?? rec.interZeuGrossTotal ?? 0);
+  const pwaIn = rec.interPwaInhouseTotal ?? 0;
+  const shoppbudIn = rec.interShoppbudTotal ?? rec.shoppbudAvailable ?? rec.netReceived ?? 0;
+  const pagbankIn = rec.interPagBankTotal ?? rec.pagbankBalance ?? 0;
+  const totalEntradas = Number(
+    (pwaIn + shoppbudIn + pagbankIn + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2)
+  );
+  const totalCompromissos = Number(
+    (
+      (rec.totalCards || 0) +
+      (rec.totalBillsFixed || 0) +
+      (rec.zeuMonitoringAmount || 0) +
+      (rec.fuelTotal || 0)
+    ).toFixed(2)
+  );
+  // If individual cost fields are 0 but netProfit and totalEntradas imply commitments, derive cleanly
+  const derivedCompromissos =
+    totalCompromissos > 0
+      ? totalCompromissos
+      : totalEntradas > 0 && Number.isFinite(rec.netProfit)
+        ? Number(Math.max(0, totalEntradas - rec.netProfit).toFixed(2))
+        : 0;
+  const liquidoTotal = Number((rec.netProfit ?? totalEntradas - derivedCompromissos).toFixed(2));
+  const isDeficit = liquidoTotal <= 0;
+  const isPartnership = rec.competencia >= PARTNERSHIP_START_COMPETENCIA;
+  const retido70 =
+    isDeficit || !isPartnership
+      ? 0
+      : Number((rec.masterShare70 ?? liquidoTotal * 0.7).toFixed(2));
+  const repasse30 =
+    isDeficit || !isPartnership
+      ? 0
+      : Number((rec.evandroProLabore30 ?? liquidoTotal * 0.3).toFixed(2));
+
+  return {
+    ciclo: rec.competencia,
+    dataFechamento: rec.closedAt ? rec.closedAt.slice(0, 10) : '',
+    status: isLocked || rec.cycleLocked || rec.status === 'Fechado' ? 'Travado' : 'Aberto',
+    vendaBrutaRefMesAnt: Number((rec.grossSales || 0).toFixed(2)),
+    retencaoShoppbudPct: Number((rec.franchiseCostPct || 0).toFixed(2)),
+    entradaShoppbudInter: Number(shoppbudIn.toFixed(2)),
+    entradaPagBankInter: Number(pagbankIn.toFixed(2)),
+    entradaZeuConfirmada: Number((rec.interZeuGrossTotal ?? rec.totalRecoveredByZeu ?? 0).toFixed(2)),
+    totalEntradasInter: totalEntradas,
+    totalCompromissos: derivedCompromissos,
+    pagoNoCiclo: derivedCompromissos,
+    pendenteNoCiclo: 0,
+    liquidoTotal,
+    retidoLoja70: retido70,
+    repasseEvandro30: repasse30,
+    adiantamentosEvandro: Number((rec.evandroAdvances || 0).toFixed(2)),
+    semDistribuicaoDeficit: isDeficit,
+    observacoes: rec.notes,
+    source: 'monthly_closing',
+  };
+}
+
+export interface CycleHistoricalFallbackInfo {
+  isHistoricalConsolidatedFallback: boolean;
+  hasDetailedSaidas: boolean;
+  hasDetailedEntradas: boolean;
+  hasDetailedData: boolean;
+  isTravado: boolean;
+  record: HistoricalClosingSummary | null;
+}
+
+/**
+ * Checks whether a cycle lacks individual entries in Lancamentos_Entradas / Lancamentos_Saidas
+ * and should fall back (read-only) to consolidated figures from Historico_Fechamento.
+ */
+export function getCycleHistoricalFallback(
+  db: LocalFinanceDB,
+  competencia: string
+): CycleHistoricalFallbackInfo {
+  const hasDetailedSaidas = (db.transactions || []).some(
+    (tx) => tx.competencia === competencia && !tx.id.startsWith('REC_')
+  );
+  const hasDetailedEntradas = (db.interTransfers || []).some(
+    (trf) => trf.competencia === competencia
+  );
+  const hasDetailedData = hasDetailedSaidas || hasDetailedEntradas;
+
+  const directHist = db.historicoFechamento?.[competencia] || null;
+  let record: HistoricalClosingSummary | null = directHist;
+
+  if (!record && db.monthlyClosings?.[competencia]) {
+    const rec = db.monthlyClosings[competencia];
+    const hasMeaningfulNumbers =
+      Math.abs(rec.grossSales || 0) > 0.005 ||
+      Math.abs(rec.netReceived || 0) > 0.005 ||
+      Math.abs(rec.netProfit || 0) > 0.005 ||
+      Math.abs(rec.totalCards || 0) > 0.005 ||
+      Math.abs(rec.totalBillsFixed || 0) > 0.005;
+    if (hasMeaningfulNumbers) {
+      record = buildHistoricalSummaryFromClosing(rec, Boolean(db.lockedCycles?.[competencia]));
+    }
+  }
+
+  const statusLower = (record?.status || '').trim().toLowerCase();
+  const isTravado =
+    statusLower === 'travado' ||
+    statusLower === 'fechado' ||
+    isCycleLocked(db, competencia);
+
+  return {
+    isHistoricalConsolidatedFallback: Boolean(!hasDetailedData && record),
+    hasDetailedSaidas,
+    hasDetailedEntradas,
+    hasDetailedData,
+    isTravado,
+    record,
+  };
+}
+
+/**
+ * Returns chronological list of all navigable cycles covering Historico_Fechamento
+ * (e.g., 2022-09 up to current/future cycles) plus current/future horizon.
+ */
+export function getNavigableCycles(
+  db: LocalFinanceDB,
+  selectedCompetencia: string
+): string[] {
+  const todayComp = getCurrentCompetencia();
+  const known = new Set<string>([selectedCompetencia, todayComp]);
+
+  Object.keys(db.historicoFechamento || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && known.add(c));
+  Object.keys(db.monthlyClosings || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && known.add(c));
+  (db.checkpoints || []).forEach((cp) => /^\d{4}-\d{2}$/.test(cp.competencia) && known.add(cp.competencia));
+  (db.interTransfers || []).forEach((t) => /^\d{4}-\d{2}$/.test(t.competencia) && known.add(t.competencia));
+  (db.transactions || []).forEach((tx) => /^\d{4}-\d{2}$/.test(tx.competencia) && known.add(tx.competencia));
+
+  const sortedKnown = Array.from(known).sort((a, b) => a.localeCompare(b));
+  const minComp = sortedKnown[0] || selectedCompetencia;
+  const maxBase = sortedKnown[sortedKnown.length - 1] || todayComp;
+  const maxComp = addMonthsToCompetencia(maxBase > todayComp ? maxBase : todayComp, 3);
+
+  const continuous: string[] = [];
+  let cursor = minComp;
+  let guard = 0;
+  while (cursor <= maxComp && guard < 180) {
+    continuous.push(cursor);
+    cursor = addMonthsToCompetencia(cursor, 1);
+    guard += 1;
+  }
+  return continuous;
+}
+
+export interface HistoricalCyclePoint {
+  competencia: string;
+  label: string;
+  year: string;
+  phase: HistoricalPhaseKey;
+  status: string;
+  isHistoricalFallback: boolean;
+  vendaBruta: number;
+  entradasInter: number;
+  debitos: number;
+  saldoLiquido: number;
+  retidoLoja70: number;
+  repasseEvandro30: number;
+  /** Used in the 70/30 chart: only cycles >= 2026-05 (0 on deficit, null prior to partnership) */
+  partnershipNetProfit: number | null;
+  partnershipRepasse30: number | null;
+  retencaoPct: number;
+}
+
+export interface HistoricalPhaseMetrics {
+  key: HistoricalPhaseKey;
+  title: string;
+  periodLabel: string;
+  monthsCount: number;
+  avgVendaBruta: number;
+  avgEntradas: number;
+  avgDebitos: number;
+  avgSaldo: number;
+  minSaldo: number;
+  minSaldoCiclo: string | null;
+  maxSaldo: number;
+  maxSaldoCiclo: string | null;
+  totalVendaBruta: number;
+  totalEntradas: number;
+  totalDebitos: number;
+  totalSaldoAcumulado: number;
+}
+
+export interface HistoricalYearMetrics {
+  year: string;
+  monthsCount: number;
+  faturamentoBruto: number;
+  entradas: number;
+  debitos: number;
+  saldo: number;
+}
+
+export interface HistoricalBusinessAnalysis {
+  totalCycles: number;
+  earliestCycle: string | null;
+  latestCycle: string | null;
+  series: HistoricalCyclePoint[];
+  partnershipSeries: HistoricalCyclePoint[];
+  phases: Record<HistoricalPhaseKey, HistoricalPhaseMetrics>;
+  years: HistoricalYearMetrics[];
+  // 1. Crescimento de receita (Parceria vs. Legado e vs. Pré-Parceria)
+  growthVsLegadoBRL: number;
+  growthVsLegadoPct: number | null;
+  growthVsPreParceriaBRL: number;
+  growthVsPreParceriaPct: number | null;
+  growthBasisLabel: 'Venda Bruta' | 'Entradas Inter';
+  // 2. Eficiência de caixa
+  entradasSobreBrutaPct: number | null;
+  debitosSobreEntradasPct: number | null;
+  parceriaEntradasSobreBrutaPct: number | null;
+  parceriaDebitosSobreEntradasPct: number | null;
+  // 3. Consistência de lucro
+  positiveMonthsCount: number;
+  negativeMonthsCount: number;
+  zeroMonthsCount: number;
+  positiveRatePct: number;
+  worstDeficitBRL: number;
+  worstDeficitCiclo: string | null;
+  bestSurplusBRL: number;
+  bestSurplusCiclo: string | null;
+  // 4. Governança 70/30 (Parceria >= 2026-05)
+  parceriaRepasses30Total: number;
+  parceriaRetido70Total: number;
+  parceriaDeficitsTotal: number; // positive magnitude of accumulated deficits in >= 2026-05
+  parceriaDeficitMonthsCount: number;
+  parceriaLiquidoAcumulado: number;
+  governanceAlertLevel: 'ok' | 'atencao' | 'critico';
+  governanceRecommendation: string;
+}
+
+/**
+ * Builds the unified chronological historical series combining Historico_Fechamento
+ * (consolidated fallback for historical cycles) with live detailed cycles.
+ */
+export function getConsolidatedHistoricalSeries(db: LocalFinanceDB): HistoricalCyclePoint[] {
+  const cycleSet = new Set<string>();
+  Object.keys(db.historicoFechamento || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && cycleSet.add(c));
+  Object.keys(db.monthlyClosings || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && cycleSet.add(c));
+  (db.checkpoints || []).forEach((cp) => /^\d{4}-\d{2}$/.test(cp.competencia) && cycleSet.add(cp.competencia));
+  (db.interTransfers || []).forEach((t) => /^\d{4}-\d{2}$/.test(t.competencia) && cycleSet.add(t.competencia));
+  (db.transactions || []).forEach((tx) => /^\d{4}-\d{2}$/.test(tx.competencia) && cycleSet.add(tx.competencia));
+
+  const sorted = Array.from(cycleSet).sort((a, b) => a.localeCompare(b));
+  const points: HistoricalCyclePoint[] = [];
+
+  for (const comp of sorted) {
+    const fallback = getCycleHistoricalFallback(db, comp);
+    let vendaBruta = 0;
+    let entradasInter = 0;
+    let debitos = 0;
+    let saldoLiquido = 0;
+    let retidoLoja70 = 0;
+    let repasseEvandro30 = 0;
+    let retencaoPct = 0;
+    let status = 'Aberto';
+
+    if (fallback.isHistoricalConsolidatedFallback && fallback.record) {
+      const r = fallback.record;
+      vendaBruta = r.vendaBrutaRefMesAnt;
+      entradasInter = r.totalEntradasInter;
+      debitos = r.totalCompromissos;
+      saldoLiquido = r.liquidoTotal;
+      retidoLoja70 = saldoLiquido > 0 && comp >= PARTNERSHIP_START_COMPETENCIA ? r.retidoLoja70 : 0;
+      repasseEvandro30 =
+        saldoLiquido > 0 && comp >= PARTNERSHIP_START_COMPETENCIA ? r.repasseEvandro30 : 0;
+      retencaoPct = r.retencaoShoppbudPct;
+      status = r.status || (fallback.isTravado ? 'Travado' : 'Aberto');
+    } else {
+      const saved = db.monthlyClosings?.[comp];
+      const inter = computeInterCashSummary(db, comp);
+      const totals = computeMonthTotals(db, comp);
+      const locked = isCycleLocked(db, comp);
+
+      vendaBruta = Number((inter.grossSalesShoppbud || saved?.grossSales || 0).toFixed(2));
+      const zeuGross = Math.max(inter.zeuGrossToInter, totals.zeuRecoveredMonthTotal);
+      const zeuSplit = computeZeuRecoverySplit(zeuGross);
+      const liveEntradas =
+        inter.interTotalAvailable > 0
+          ? inter.interTotalAvailable
+          : Number(
+              (
+                (saved?.interPwaInhouseTotal || 0) +
+                (saved?.interShoppbudTotal ?? saved?.shoppbudAvailable ?? saved?.netReceived ?? 0) +
+                (saved?.interPagBankTotal ?? saved?.pagbankBalance ?? 0) +
+                zeuSplit.restock50 +
+                zeuSplit.surplus30
+              ).toFixed(2)
+            );
+      entradasInter = Number(liveEntradas.toFixed(2));
+      debitos = Number(totals.totalContasPagar.toFixed(2));
+      saldoLiquido =
+        saved && locked
+          ? Number(saved.netProfit.toFixed(2))
+          : Number((entradasInter - debitos).toFixed(2));
+
+      const isPartnership = comp >= PARTNERSHIP_START_COMPETENCIA;
+      if (isPartnership && saldoLiquido > 0) {
+        retidoLoja70 =
+          saved && locked && saved.masterShare70 !== undefined
+            ? Number(saved.masterShare70.toFixed(2))
+            : Number((saldoLiquido * 0.7).toFixed(2));
+        repasseEvandro30 =
+          saved && locked && saved.evandroProLabore30 !== undefined
+            ? Number(saved.evandroProLabore30.toFixed(2))
+            : Number((saldoLiquido * 0.3).toFixed(2));
+      } else {
+        retidoLoja70 = 0;
+        repasseEvandro30 = 0;
+      }
+
+      retencaoPct =
+        inter.grossSalesShoppbud > 0
+          ? inter.shoppbudRetentionPct
+          : saved?.franchiseCostPct ?? 0;
+      status = locked ? 'Travado' : saved?.status || 'Aberto';
+    }
+
+    // Skip completely zeroed future cycles that have no historical record
+    const hasAnyValue =
+      Math.abs(vendaBruta) > 0.005 ||
+      Math.abs(entradasInter) > 0.005 ||
+      Math.abs(debitos) > 0.005 ||
+      Math.abs(saldoLiquido) > 0.005;
+    if (!hasAnyValue && !fallback.record) continue;
+
+    const isPartnership = comp >= PARTNERSHIP_START_COMPETENCIA;
+    points.push({
+      competencia: comp,
+      label: formatCompetenciaShort(comp),
+      year: comp.slice(0, 4),
+      phase: classifyHistoricalPhase(comp),
+      status,
+      isHistoricalFallback: fallback.isHistoricalConsolidatedFallback,
+      vendaBruta: Number(vendaBruta.toFixed(2)),
+      entradasInter: Number(entradasInter.toFixed(2)),
+      debitos: Number(debitos.toFixed(2)),
+      saldoLiquido: Number(saldoLiquido.toFixed(2)),
+      retidoLoja70: Number(retidoLoja70.toFixed(2)),
+      repasseEvandro30: Number(repasseEvandro30.toFixed(2)),
+      partnershipNetProfit: isPartnership ? Number(saldoLiquido.toFixed(2)) : null,
+      partnershipRepasse30: isPartnership
+        ? saldoLiquido > 0
+          ? Number(repasseEvandro30.toFixed(2))
+          : 0
+        : null,
+      retencaoPct: Number(retencaoPct.toFixed(2)),
+    });
+  }
+
+  return points;
+}
+
+function summarizePhase(
+  key: HistoricalPhaseKey,
+  title: string,
+  periodLabel: string,
+  items: HistoricalCyclePoint[]
+): HistoricalPhaseMetrics {
+  const count = items.length;
+  if (count === 0) {
+    return {
+      key,
+      title,
+      periodLabel,
+      monthsCount: 0,
+      avgVendaBruta: 0,
+      avgEntradas: 0,
+      avgDebitos: 0,
+      avgSaldo: 0,
+      minSaldo: 0,
+      minSaldoCiclo: null,
+      maxSaldo: 0,
+      maxSaldoCiclo: null,
+      totalVendaBruta: 0,
+      totalEntradas: 0,
+      totalDebitos: 0,
+      totalSaldoAcumulado: 0,
+    };
+  }
+  let totalVendaBruta = 0;
+  let totalEntradas = 0;
+  let totalDebitos = 0;
+  let totalSaldo = 0;
+  let minItem = items[0];
+  let maxItem = items[0];
+
+  for (const pt of items) {
+    totalVendaBruta += pt.vendaBruta;
+    totalEntradas += pt.entradasInter;
+    totalDebitos += pt.debitos;
+    totalSaldo += pt.saldoLiquido;
+    if (pt.saldoLiquido < minItem.saldoLiquido) minItem = pt;
+    if (pt.saldoLiquido > maxItem.saldoLiquido) maxItem = pt;
+  }
+
+  return {
+    key,
+    title,
+    periodLabel,
+    monthsCount: count,
+    avgVendaBruta: Number((totalVendaBruta / count).toFixed(2)),
+    avgEntradas: Number((totalEntradas / count).toFixed(2)),
+    avgDebitos: Number((totalDebitos / count).toFixed(2)),
+    avgSaldo: Number((totalSaldo / count).toFixed(2)),
+    minSaldo: Number(minItem.saldoLiquido.toFixed(2)),
+    minSaldoCiclo: minItem.competencia,
+    maxSaldo: Number(maxItem.saldoLiquido.toFixed(2)),
+    maxSaldoCiclo: maxItem.competencia,
+    totalVendaBruta: Number(totalVendaBruta.toFixed(2)),
+    totalEntradas: Number(totalEntradas.toFixed(2)),
+    totalDebitos: Number(totalDebitos.toFixed(2)),
+    totalSaldoAcumulado: Number(totalSaldo.toFixed(2)),
+  };
+}
+
+/**
+ * Executive business analysis dynamically calculated from Historico_Fechamento + active cycles.
+ */
+export function computeHistoricalBusinessAnalysis(
+  db: LocalFinanceDB
+): HistoricalBusinessAnalysis {
+  const series = getConsolidatedHistoricalSeries(db);
+  const legadoItems = series.filter((p) => p.phase === 'legado');
+  const preItems = series.filter((p) => p.phase === 'pre_parceria');
+  const parceriaItems = series.filter((p) => p.phase === 'parceria');
+
+  const phases: Record<HistoricalPhaseKey, HistoricalPhaseMetrics> = {
+    legado: summarizePhase('legado', 'Legado', '2022–2025', legadoItems),
+    pre_parceria: summarizePhase('pre_parceria', 'Pré-Parceria', 'Jan–Abr 2026', preItems),
+    parceria: summarizePhase('parceria', 'Parceria 70/30', 'Mai/2026+', parceriaItems),
+  };
+
+  // Year-by-year aggregation (2023, 2024, 2025, 2026+ and 2022 if present)
+  const yearMap = new Map<string, HistoricalYearMetrics>();
+  for (const pt of series) {
+    const existing = yearMap.get(pt.year) || {
+      year: pt.year,
+      monthsCount: 0,
+      faturamentoBruto: 0,
+      entradas: 0,
+      debitos: 0,
+      saldo: 0,
+    };
+    existing.monthsCount += 1;
+    existing.faturamentoBruto = Number((existing.faturamentoBruto + pt.vendaBruta).toFixed(2));
+    existing.entradas = Number((existing.entradas + pt.entradasInter).toFixed(2));
+    existing.debitos = Number((existing.debitos + pt.debitos).toFixed(2));
+    existing.saldo = Number((existing.saldo + pt.saldoLiquido).toFixed(2));
+    yearMap.set(pt.year, existing);
+  }
+  const years = Array.from(yearMap.values()).sort((a, b) => a.year.localeCompare(b.year));
+
+  // 1. Revenue growth: prefer Venda Bruta when populated across phases, fallback to Entradas Inter
+  const useGrossForGrowth =
+    phases.parceria.avgVendaBruta > 0 &&
+    (phases.legado.avgVendaBruta > 0 || phases.pre_parceria.avgVendaBruta > 0);
+  const growthBasisLabel: 'Venda Bruta' | 'Entradas Inter' = useGrossForGrowth
+    ? 'Venda Bruta'
+    : 'Entradas Inter';
+  const parcRev = useGrossForGrowth ? phases.parceria.avgVendaBruta : phases.parceria.avgEntradas;
+  const legRev = useGrossForGrowth ? phases.legado.avgVendaBruta : phases.legado.avgEntradas;
+  const preRev = useGrossForGrowth
+    ? phases.pre_parceria.avgVendaBruta
+    : phases.pre_parceria.avgEntradas;
+
+  const growthVsLegadoBRL = Number((parcRev - legRev).toFixed(2));
+  const growthVsLegadoPct =
+    legRev > 0 && phases.parceria.monthsCount > 0
+      ? Number((((parcRev - legRev) / legRev) * 100).toFixed(1))
+      : null;
+
+  const growthVsPreParceriaBRL = Number((parcRev - preRev).toFixed(2));
+  const growthVsPreParceriaPct =
+    preRev > 0 && phases.parceria.monthsCount > 0
+      ? Number((((parcRev - preRev) / preRev) * 100).toFixed(1))
+      : null;
+
+  // 2. Cash efficiency (overall & partnership)
+  const grossValidCycles = series.filter((p) => p.vendaBruta > 0);
+  const sumBrutaValid = grossValidCycles.reduce((acc, p) => acc + p.vendaBruta, 0);
+  const sumEntradasForBruta = grossValidCycles.reduce((acc, p) => acc + p.entradasInter, 0);
+  const entradasSobreBrutaPct =
+    sumBrutaValid > 0 ? Number(((sumEntradasForBruta / sumBrutaValid) * 100).toFixed(1)) : null;
+
+  const sumEntradasAll = series.reduce((acc, p) => acc + p.entradasInter, 0);
+  const sumDebitosAll = series.reduce((acc, p) => acc + p.debitos, 0);
+  const debitosSobreEntradasPct =
+    sumEntradasAll > 0 ? Number(((sumDebitosAll / sumEntradasAll) * 100).toFixed(1)) : null;
+
+  const parcGrossValid = parceriaItems.filter((p) => p.vendaBruta > 0);
+  const parcBrutaSum = parcGrossValid.reduce((acc, p) => acc + p.vendaBruta, 0);
+  const parcEntradasGrossSum = parcGrossValid.reduce((acc, p) => acc + p.entradasInter, 0);
+  const parceriaEntradasSobreBrutaPct =
+    parcBrutaSum > 0 ? Number(((parcEntradasGrossSum / parcBrutaSum) * 100).toFixed(1)) : null;
+
+  const parceriaDebitosSobreEntradasPct =
+    phases.parceria.totalEntradas > 0
+      ? Number(((phases.parceria.totalDebitos / phases.parceria.totalEntradas) * 100).toFixed(1))
+      : null;
+
+  // 3. Profit consistency
+  let positiveMonthsCount = 0;
+  let negativeMonthsCount = 0;
+  let zeroMonthsCount = 0;
+  let worstDeficitBRL = 0;
+  let worstDeficitCiclo: string | null = null;
+  let bestSurplusBRL = 0;
+  let bestSurplusCiclo: string | null = null;
+
+  for (const pt of series) {
+    if (pt.saldoLiquido > 0.005) {
+      positiveMonthsCount += 1;
+      if (pt.saldoLiquido > bestSurplusBRL) {
+        bestSurplusBRL = pt.saldoLiquido;
+        bestSurplusCiclo = pt.competencia;
+      }
+    } else if (pt.saldoLiquido < -0.005) {
+      negativeMonthsCount += 1;
+      if (pt.saldoLiquido < worstDeficitBRL) {
+        worstDeficitBRL = pt.saldoLiquido;
+        worstDeficitCiclo = pt.competencia;
+      }
+    } else {
+      zeroMonthsCount += 1;
+    }
+  }
+  const positiveRatePct =
+    series.length > 0 ? Number(((positiveMonthsCount / series.length) * 100).toFixed(1)) : 0;
+
+  // 4. 70/30 Governance Alert (Partnership >= 2026-05)
+  const parceriaRepasses30Total = Number(
+    parceriaItems.reduce((acc, p) => acc + (p.saldoLiquido > 0 ? p.repasseEvandro30 : 0), 0).toFixed(2)
+  );
+  const parceriaRetido70Total = Number(
+    parceriaItems.reduce((acc, p) => acc + (p.saldoLiquido > 0 ? p.retidoLoja70 : 0), 0).toFixed(2)
+  );
+  const parceriaDeficitItems = parceriaItems.filter((p) => p.saldoLiquido < -0.005);
+  const parceriaDeficitsTotal = Number(
+    parceriaDeficitItems.reduce((acc, p) => acc + Math.abs(p.saldoLiquido), 0).toFixed(2)
+  );
+  const parceriaDeficitMonthsCount = parceriaDeficitItems.length;
+  const parceriaLiquidoAcumulado = phases.parceria.totalSaldoAcumulado;
+
+  let governanceAlertLevel: 'ok' | 'atencao' | 'critico' = 'ok';
+  let governanceRecommendation =
+    'Operação equilibrada na parceria 70/30. Mantenha reserva técnica de 10% a 15% na loja para absorver meses de reposição mais alta.';
+
+  if (parceriaItems.length === 0) {
+    governanceRecommendation =
+      'Sincronize o histórico a partir de Mai/2026 para monitorar repasses 30% frente a eventuais déficits da parceria.';
+  } else if (parceriaDeficitsTotal > 0 && parceriaRepasses30Total >= parceriaDeficitsTotal * 0.5) {
+    governanceAlertLevel = parceriaDeficitsTotal > parceriaRetido70Total ? 'critico' : 'atencao';
+    governanceRecommendation =
+      parceriaDeficitsTotal > parceriaRetido70Total
+        ? 'Déficits da parceria superam o retido 70% da loja: adote regra de compensação acumulada (abater déficit antes do próximo repasse 30%) e crie reserva de caixa.'
+        : 'Houve repasse 30% em meses positivos enquanto a loja absorveu déficits em outros ciclos: recomenda-se compensar déficits acumulados ou reter 15% como fundo de reserva antes da distribuição.';
+  } else if (parceriaDeficitsTotal > 0) {
+    governanceAlertLevel = 'atencao';
+    governanceRecommendation =
+      'Existem meses deficitários na parceria: valide se a reserva retida pela loja (70%) cobre a reposição futura antes de liberar novos repasses.';
+  }
+
+  return {
+    totalCycles: series.length,
+    earliestCycle: series[0]?.competencia || null,
+    latestCycle: series[series.length - 1]?.competencia || null,
+    series,
+    partnershipSeries: parceriaItems,
+    phases,
+    years,
+    growthVsLegadoBRL,
+    growthVsLegadoPct,
+    growthVsPreParceriaBRL,
+    growthVsPreParceriaPct,
+    growthBasisLabel,
+    entradasSobreBrutaPct,
+    debitosSobreEntradasPct,
+    parceriaEntradasSobreBrutaPct,
+    parceriaDebitosSobreEntradasPct,
+    positiveMonthsCount,
+    negativeMonthsCount,
+    zeroMonthsCount,
+    positiveRatePct,
+    worstDeficitBRL: Number(worstDeficitBRL.toFixed(2)),
+    worstDeficitCiclo,
+    bestSurplusBRL: Number(bestSurplusBRL.toFixed(2)),
+    bestSurplusCiclo,
+    parceriaRepasses30Total,
+    parceriaRetido70Total,
+    parceriaDeficitsTotal,
+    parceriaDeficitMonthsCount,
+    parceriaLiquidoAcumulado,
+    governanceAlertLevel,
+    governanceRecommendation,
+  };
+}
+
 
 
 

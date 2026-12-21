@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Database,
   Download,
   FileSpreadsheet,
   History,
@@ -34,8 +35,10 @@ import {
   createDatedBackupSnapshot,
   determineCycleConsolidationOrigin,
   findCycleDuplicatePairs,
+  getCycleHistoricalFallback,
   getEffectiveTransactionsForCompetencia,
   getLatestCheckpointForCompetencia,
+  getNavigableCycles,
   getPaymentChannelLabel,
   getReconciliationToleranceBRL,
   isCycleCloseWindowOpen,
@@ -54,6 +57,7 @@ import type { ThemeMode } from '../hooks/useTheme';
 import { CardsRecurringChart } from './CardsRecurringChart';
 import { CategoryManagerSection } from './CategoryManagerSection';
 import { EvandroAccountabilityReport } from './EvandroAccountabilityReport';
+import { BusinessAnalysisCard } from './BusinessAnalysisCard';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 
 interface FechamentoConfigTabProps {
@@ -87,7 +91,9 @@ interface FechamentoConfigTabProps {
   }) => void;
   onOpenSyncModal: () => void;
   onOpenSettings: () => void;
-  onCompareWithSheets?: () => Promise<{ report?: SheetComparisonReport; error?: string }>;
+  onCompareWithSheets?: (
+    competencia?: string
+  ) => Promise<{ report?: SheetComparisonReport; error?: string }>;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -149,9 +155,21 @@ export function FechamentoConfigTab({
   );
   const savedClosing = db.monthlyClosings[selectedCompetencia];
   const savedReportSnapshot = db.reportSnapshots?.[selectedCompetencia];
-  const cycleLocked = useMemo(
-    () => isCycleLocked(db, selectedCompetencia),
+  const historicalFallback = useMemo(
+    () => getCycleHistoricalFallback(db, selectedCompetencia),
     [db, selectedCompetencia]
+  );
+  const isHistoricalFallback = Boolean(
+    historicalFallback.isHistoricalConsolidatedFallback && historicalFallback.record
+  );
+  const histRec = isHistoricalFallback ? historicalFallback.record! : null;
+  const navigableCycles = useMemo(
+    () => getNavigableCycles(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+  const cycleLocked = useMemo(
+    () => isCycleLocked(db, selectedCompetencia) || historicalFallback.isTravado,
+    [db, selectedCompetencia, historicalFallback.isTravado]
   );
   const closeWindowOpen = useMemo(
     () => isCycleCloseWindowOpen(selectedCompetencia),
@@ -271,6 +289,7 @@ export function FechamentoConfigTab({
 
   useEffect(() => {
     const gross =
+      histRec?.vendaBrutaRefMesAnt ??
       latestCheckpoint?.grossSalesShoppbud ??
       savedClosing?.grossSales ??
       0;
@@ -278,26 +297,35 @@ export function FechamentoConfigTab({
       interSummary.pwaInhouseToInter > 0
         ? interSummary.pwaInhouseToInter
         : savedClosing?.interPwaInhouseTotal ?? 0;
-    const shoppbudVal =
-      interSummary.shoppbudToInter > 0
+    const shoppbudVal = histRec
+      ? histRec.entradaShoppbudInter > 0
+        ? histRec.entradaShoppbudInter
+        : histRec.totalEntradasInter
+      : interSummary.shoppbudToInter > 0
         ? interSummary.shoppbudToInter
         : latestCheckpoint?.availableShoppbud ??
           savedClosing?.shoppbudAvailable ??
           savedClosing?.netReceived ??
           totals.faturamento ??
           0;
-    const pagbankVal =
-      interSummary.pagbankToInter > 0
+    const pagbankVal = histRec
+      ? histRec.entradaPagBankInter
+      : interSummary.pagbankToInter > 0
         ? interSummary.pagbankToInter
         : latestCheckpoint?.pagbankBalance ??
           savedClosing?.pagbankBalance ??
           0;
     const hasSavedManualZeu = Boolean(savedClosing?.zeuManualAdjustmentReason?.trim());
-    const zeuVal = hasSavedManualZeu
-      ? (savedClosing?.extraRecoveredByZeu ?? savedClosing?.totalRecoveredByZeu ?? interSummary.zeuGrossToInter)
-      : interSummary.zeuGrossToInter;
-    const advVal =
-      savedClosing?.evandroAdvances !== undefined ? savedClosing.evandroAdvances : autoAdvances;
+    const zeuVal = histRec
+      ? histRec.entradaZeuConfirmada
+      : hasSavedManualZeu
+        ? (savedClosing?.extraRecoveredByZeu ?? savedClosing?.totalRecoveredByZeu ?? interSummary.zeuGrossToInter)
+        : interSummary.zeuGrossToInter;
+    const advVal = histRec
+      ? histRec.adiantamentosEvandro
+      : savedClosing?.evandroAdvances !== undefined
+        ? savedClosing.evandroAdvances
+        : autoAdvances;
 
     setGrossInput(gross > 0 ? gross.toFixed(2).replace('.', ',') : '');
     setPwaInhouseInput(pwaVal > 0 ? pwaVal.toFixed(2).replace('.', ',') : '');
@@ -306,10 +334,11 @@ export function FechamentoConfigTab({
     setExtraZeuInput(zeuVal > 0 ? zeuVal.toFixed(2).replace('.', ',') : '');
     setZeuAdjustmentReason(savedClosing?.zeuManualAdjustmentReason || '');
     setAdvancesInput(advVal > 0 ? advVal.toFixed(2).replace('.', ',') : '');
-    setNotesInput(savedClosing?.notes || '');
+    setNotesInput(histRec?.observacoes || savedClosing?.notes || '');
     setDivergenceJustification(savedClosing?.sheetDivergenceJustification || '');
   }, [
     selectedCompetencia,
+    histRec,
     latestCheckpoint,
     savedClosing,
     totals.faturamento,
@@ -363,23 +392,43 @@ export function FechamentoConfigTab({
     };
   }, [cycleTxs, totals.boletosPixFixosTotal]);
 
-  const totalDespesasCiclo = totals.totalContasPagar;
-  const totalEntradasLiquidas = Number((netReceived + zeuNetCash).toFixed(2));
-  const netProfit = Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
+  const totalDespesasCiclo = histRec ? histRec.totalCompromissos : totals.totalContasPagar;
+  const totalEntradasLiquidas = histRec
+    ? histRec.totalEntradasInter
+    : Number((netReceived + zeuNetCash).toFixed(2));
+  const netProfit = histRec
+    ? histRec.liquidoTotal
+    : Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
   const hasProfit = netProfit > 0;
   const semDistribuicaoDeficit = !hasProfit;
-  const masterShare70 = hasProfit ? Number((netProfit * 0.7).toFixed(2)) : 0;
-  const evandroShare30 = hasProfit ? Number((netProfit * 0.3).toFixed(2)) : 0;
+  const masterShare70 = histRec
+    ? histRec.liquidoTotal > 0
+      ? histRec.retidoLoja70
+      : 0
+    : hasProfit
+      ? Number((netProfit * 0.7).toFixed(2))
+      : 0;
+  const evandroShare30 = histRec
+    ? histRec.liquidoTotal > 0
+      ? histRec.repasseEvandro30
+      : 0
+    : hasProfit
+      ? Number((netProfit * 0.3).toFixed(2))
+      : 0;
   const evandroAdvances = Math.max(0, parseBRL(advancesInput));
   const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
 
-  // Quick App vs. Sheets divergence check
+  // Quick App vs. Sheets (Historico_Fechamento + legacy tabs) divergence check
+  const cycleComp = compareReport?.cycleComparison;
   const hasSheetDivergence = Boolean(
     compareReport &&
-      (compareReport.withinTolerance === false ||
-        compareReport.conflictsCount > 0 ||
-        Math.abs(compareReport.totalDiffBRL ?? (compareReport.appTxTotal - compareReport.sheetTxTotal)) >
-          (compareReport.toleranceBRL ?? toleranceBRL))
+      !(cycleComp?.isConsolidatedMode && cycleComp.hasHistoricoRow) &&
+      (cycleComp && cycleComp.hasHistoricoRow
+        ? !cycleComp.matchesWithinTolerance
+        : compareReport.withinTolerance === false ||
+          compareReport.conflictsCount > 0 ||
+          Math.abs(compareReport.totalDiffBRL ?? (compareReport.appTxTotal - compareReport.sheetTxTotal)) >
+            (compareReport.toleranceBRL ?? toleranceBRL))
   );
   const lockBlockedByDivergence =
     hasSheetDivergence && divergenceJustification.trim().length < 5;
@@ -389,7 +438,7 @@ export function FechamentoConfigTab({
     setIsComparing(true);
     setCompareError(null);
     try {
-      const res = await onCompareWithSheets();
+      const res = await onCompareWithSheets(selectedCompetencia);
       if (res.error) {
         setCompareError(res.error);
       } else if (res.report) {
@@ -440,6 +489,32 @@ export function FechamentoConfigTab({
   );
 
   const handleSaveAndLock = (lockAfterSave: boolean) => {
+    if (cycleLocked || historicalFallback.isTravado) {
+      onNotify(
+        `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está travado (Historico_Fechamento / Fechamento). Reabra com motivo para evitar sobrescrita acidental.`,
+        'warning'
+      );
+      return;
+    }
+    if (isHistoricalFallback && !historicalFallback.hasDetailedData) {
+      onNotify(
+        'Ciclo em Modo Histórico/Consolidado (sem lançamentos individuais). Protegido contra fechamento acidental com R$ 0,00.',
+        'warning'
+      );
+      return;
+    }
+    if (
+      lockAfterSave &&
+      !historicalFallback.hasDetailedData &&
+      totalEntradasLiquidas === 0 &&
+      totalDespesasCiclo === 0
+    ) {
+      onNotify(
+        'Não é permitido fechar e travar um ciclo completamente zerado (R$ 0,00) sem lançamentos.',
+        'warning'
+      );
+      return;
+    }
     if (lockAfterSave && lockBlockedBySync) {
       onNotify(
         'Sincronize com o Google Sheets ou faça o Backup em 1 clique antes de fechar e travar o ciclo.',
@@ -449,7 +524,7 @@ export function FechamentoConfigTab({
     }
     if (lockAfterSave && lockBlockedByDivergence) {
       onNotify(
-        'Há divergência entre App e Planilha (RESUMO / Pagamentos Mês). Informe uma justificativa obrigatória (mín. 5 caracteres) antes de travar o ciclo.',
+        'Há divergência entre App e Planilha (Historico_Fechamento). Informe uma justificativa obrigatória (mín. 5 caracteres) antes de travar o ciclo.',
         'warning'
       );
       return;
@@ -573,12 +648,34 @@ export function FechamentoConfigTab({
             <ChevronLeft className="w-5 h-5" />
           </button>
           <div className="text-center sm:text-left">
-            <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center sm:justify-start gap-2">
-              <Calculator className="w-5 h-5 text-[#0057B8] dark:text-[#3B82F6]" />
-              <span>Fechamento — {formatCompetenciaLong(selectedCompetencia)}</span>
-            </h1>
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+              <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center sm:justify-start gap-2">
+                <Calculator className="w-5 h-5 text-[#0057B8] dark:text-[#3B82F6]" />
+                <span>Fechamento — {formatCompetenciaLong(selectedCompetencia)}</span>
+              </h1>
+              {navigableCycles.length > 0 && (
+                <select
+                  aria-label="Selecionar ciclo no Fechamento"
+                  value={selectedCompetencia}
+                  onChange={(e) => onChangeCompetencia(e.target.value)}
+                  className="min-h-[30px] px-2 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  {[...navigableCycles].reverse().map((comp) => {
+                    const hasHist = Boolean(db.historicoFechamento?.[comp]);
+                    return (
+                      <option key={comp} value={comp}>
+                        {formatCompetenciaShort(comp)}
+                        {hasHist ? ' · Hist.' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
+            </div>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Consolidação do ciclo, regra 70/30, Prestação de Contas Evandro, categorias e backup
+              {isHistoricalFallback
+                ? 'Modo Histórico/Consolidado (Historico_Fechamento) · visualização protegida contra sobrescrita'
+                : 'Consolidação do ciclo, regra 70/30, Prestação de Contas Evandro, categorias e backup'}
             </p>
           </div>
           <button
@@ -630,6 +727,27 @@ export function FechamentoConfigTab({
           </button>
         </div>
       </div>
+
+      {/* Read-Only Fallback Banner for Historico_Fechamento Consolidated Cycles */}
+      {isHistoricalFallback && histRec && (
+        <div className="print:hidden rounded-2xl p-3.5 border border-[#0057B8]/40 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-start gap-2.5">
+            <Database className="w-4 h-4 shrink-0 mt-0.5 text-[#0057B8] dark:text-[#3B82F6]" />
+            <div>
+              <p className="font-bold flex flex-wrap items-center gap-2">
+                <span>Modo Histórico/Consolidado (Historico_Fechamento)</span>
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white dark:bg-[#141B29] border border-[#0057B8]/30 text-[#0057B8] dark:text-[#3B82F6]">
+                  Status: {histRec.status}
+                </span>
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                Sem lançamentos individuais neste ciclo — exibindo totais consolidados de
+                Historico_Fechamento. Fechamento acidental com R$ 0,00 bloqueado automaticamente.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Anti-Duplicity Audit Before Closing */}
       {cycleDuplicatePairs.length > 0 && (
@@ -1247,12 +1365,12 @@ export function FechamentoConfigTab({
             </div>
           )}
 
-          {/* Comparativo Rápido App vs. Planilha (RESUMO / Pagamentos Mês) */}
+          {/* Comparativo Rápido App vs. Planilha (Historico_Fechamento + abas detalhadas) */}
           {onCompareWithSheets && (
             <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Comparativo App vs. Planilha
+                  Comparativo App vs. Planilha (Historico_Fechamento)
                 </span>
                 <button
                   type="button"
@@ -1264,8 +1382,9 @@ export function FechamentoConfigTab({
                 </button>
               </div>
               <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Confronta totais do App com a planilha Google Sheets (RESUMO / Pagamentos Mês) antes
-                de travar o ciclo.
+                Confronta os lançamentos detalhados do ciclo com a aba{' '}
+                <strong>Historico_Fechamento</strong> e sinaliza quando o ciclo está em modo
+                consolidado.
               </p>
               {compareError && (
                 <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B]">
@@ -1274,14 +1393,98 @@ export function FechamentoConfigTab({
               )}
               {compareReport && (
                 <div className="space-y-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044]">
+                  {/* Cycle-specific Historico_Fechamento Comparison */}
+                  {compareReport.cycleComparison && (
+                    <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5 space-y-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                          Ciclo {formatCompetenciaShort(compareReport.cycleComparison.competencia)}{' '}
+                          × Historico_Fechamento
+                        </span>
+                        {compareReport.cycleComparison.isConsolidatedMode && (
+                          <span className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
+                            Modo Consolidado
+                          </span>
+                        )}
+                      </div>
+
+                      {compareReport.cycleComparison.hasHistoricoRow ? (
+                        <div className="grid grid-cols-3 gap-1.5 pt-1">
+                          <div>
+                            <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
+                              Entradas (App × Hist.)
+                            </span>
+                            <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                              {formatMoney(compareReport.cycleComparison.appEntradas, hideValues)}
+                            </strong>
+                            <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                              {formatMoney(
+                                compareReport.cycleComparison.sheetHistoricoEntradas,
+                                hideValues
+                              )}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
+                              Saídas (App × Hist.)
+                            </span>
+                            <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                              {formatMoney(compareReport.cycleComparison.appSaidas, hideValues)}
+                            </strong>
+                            <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                              {formatMoney(
+                                compareReport.cycleComparison.sheetHistoricoSaidas,
+                                hideValues
+                              )}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
+                              Líquido (App × Hist.)
+                            </span>
+                            <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                              {formatMoney(compareReport.cycleComparison.appLiquido, hideValues)}
+                            </strong>
+                            <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                              {formatMoney(
+                                compareReport.cycleComparison.sheetHistoricoLiquido,
+                                hideValues
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          compareReport.cycleComparison.isConsolidatedMode
+                            ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                            : compareReport.cycleComparison.matchesWithinTolerance
+                              ? 'text-[#047857] dark:text-[#10B981]'
+                              : 'text-[#B45309] dark:text-[#F59E0B]'
+                        }`}
+                      >
+                        {compareReport.cycleComparison.summaryMessage}
+                      </p>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2 text-[11px]">
                     <div>
-                      <span className="text-[#475569] dark:text-[#94A3B8]">App ({compareReport.appTxCount}):</span>{' '}
-                      <strong className="num-value">{formatMoney(compareReport.appTxTotal, hideValues)}</strong>
+                      <span className="text-[#475569] dark:text-[#94A3B8]">
+                        Lanç. App ({compareReport.appTxCount}):
+                      </span>{' '}
+                      <strong className="num-value">
+                        {formatMoney(compareReport.appTxTotal, hideValues)}
+                      </strong>
                     </div>
                     <div>
-                      <span className="text-[#475569] dark:text-[#94A3B8]">Planilha ({compareReport.sheetTxCount}):</span>{' '}
-                      <strong className="num-value">{formatMoney(compareReport.sheetTxTotal, hideValues)}</strong>
+                      <span className="text-[#475569] dark:text-[#94A3B8]">
+                        Lanç. Planilha ({compareReport.sheetTxCount}):
+                      </span>{' '}
+                      <strong className="num-value">
+                        {formatMoney(compareReport.sheetTxTotal, hideValues)}
+                      </strong>
                     </div>
                   </div>
                   {hasSheetDivergence ? (
@@ -1290,8 +1493,10 @@ export function FechamentoConfigTab({
                         Divergência detectada (dif.{' '}
                         {formatMoney(
                           Math.abs(
-                            compareReport.totalDiffBRL ??
-                              (compareReport.appTxTotal - compareReport.sheetTxTotal)
+                            compareReport.cycleComparison?.hasHistoricoRow
+                              ? compareReport.cycleComparison.liquidoDiff
+                              : (compareReport.totalDiffBRL ??
+                                  compareReport.appTxTotal - compareReport.sheetTxTotal)
                           ),
                           hideValues
                         )}
@@ -1312,7 +1517,11 @@ export function FechamentoConfigTab({
                   ) : (
                     <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981] flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>App e Planilha conferem dentro da tolerância (±{formatMoney(toleranceBRL, false)}).</span>
+                      <span>
+                        {compareReport.cycleComparison?.isConsolidatedMode
+                          ? 'Ciclo consolidado de Historico_Fechamento verificado.'
+                          : `App e Planilha conferem dentro da tolerância (±${formatMoney(toleranceBRL, false)}).`}
+                      </span>
                     </p>
                   )}
                 </div>
@@ -1469,6 +1678,13 @@ export function FechamentoConfigTab({
           )}
         </section>
       </div>
+
+      {/* Caixa Executiva: Análise do Negócio (Histórico) */}
+      <BusinessAnalysisCard
+        db={db}
+        hideValues={hideValues}
+        onSelectCompetencia={onChangeCompetencia}
+      />
 
       {/* Resumo Visual Compacto — Faturas por Cartão & Recorrentes (Ciclo Atual vs. Próximo — Exclusivo Master) */}
       <div className="print:hidden">

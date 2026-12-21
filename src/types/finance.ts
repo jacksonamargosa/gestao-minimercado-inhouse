@@ -411,6 +411,46 @@ export interface SheetDuplicateItem {
   reason: string;
 }
 
+export interface HistoricalClosingSummary {
+  ciclo: string; // YYYY-MM
+  dataFechamento?: string;
+  status: string; // 'Travado' | 'Fechado' | 'Aberto'
+  vendaBrutaRefMesAnt: number; // Venda_Bruta_Ref_Mes_Ant
+  retencaoShoppbudPct: number; // Retencao_Shoppbud_Pct
+  entradaShoppbudInter: number; // Entrada_Shoppbud_Inter
+  entradaPagBankInter: number; // Entrada_PagBank_Inter
+  entradaZeuConfirmada: number; // Entrada_Zeu_Confirmada
+  totalEntradasInter: number; // Total_Entradas_Inter
+  totalCompromissos: number; // Total_Compromissos
+  pagoNoCiclo: number; // Pago_No_Ciclo
+  pendenteNoCiclo: number; // Pendente_No_Ciclo
+  liquidoTotal: number; // Liquido_Total
+  retidoLoja70: number; // Retido_Loja_70
+  repasseEvandro30: number; // Repasse_Evandro_30
+  adiantamentosEvandro: number; // Adiantamentos_Evandro
+  semDistribuicaoDeficit: boolean; // Sem_Distribuicao_Deficit
+  observacoes?: string;
+  source?: 'sheets_historico' | 'monthly_closing';
+}
+
+export interface CycleHistoricoComparison {
+  competencia: string;
+  isConsolidatedMode: boolean;
+  hasHistoricoRow: boolean;
+  historicoStatus?: string;
+  appEntradas: number;
+  sheetHistoricoEntradas: number;
+  appSaidas: number;
+  sheetHistoricoSaidas: number;
+  appLiquido: number;
+  sheetHistoricoLiquido: number;
+  entradasDiff: number;
+  saidasDiff: number;
+  liquidoDiff: number;
+  matchesWithinTolerance: boolean;
+  summaryMessage: string;
+}
+
 export interface SheetComparisonReport {
   comparedAt: string;
   spreadsheetName: string;
@@ -428,6 +468,8 @@ export interface SheetComparisonReport {
   duplicateInAppCount: number;
   appClosingsCount: number;
   sheetClosingsCount: number;
+  sheetHistoricoCount?: number;
+  cycleComparison?: CycleHistoricoComparison;
   onlyInAppSamples: string[];
   onlyInSheetSamples: string[];
   onlyInAppItems: FinanceTransaction[];
@@ -494,6 +536,7 @@ export interface LocalFinanceDB {
   monthlyPaymentStates: Record<string, Record<string, MonthlyPaymentOverride>>;
   zeuRecoveries: CustomerRecoveryEntry[];
   monthlyClosings: Record<string, MonthlyClosingRecord>;
+  historicoFechamento?: Record<string, HistoricalClosingSummary>;
   shoppbudByMonth: Record<string, ShoppbudTracker>;
   auditLog: AuditLogEntry[];
   pendingSyncQueue: PendingSyncChange[];

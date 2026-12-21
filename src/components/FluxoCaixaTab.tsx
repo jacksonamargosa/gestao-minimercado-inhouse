@@ -9,10 +9,10 @@ import {
   ChevronRight,
   Clock,
   CreditCard,
+  Database,
   FileSearch,
   Info,
   Landmark,
-  LineChart as LineChartIcon,
   Lock,
   Pencil,
   Plus,
@@ -28,9 +28,6 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
-  ComposedChart,
-  Legend,
-  Line,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -52,7 +49,6 @@ import {
   buildSelectableCycles,
   computeEvandroAdvancesForCompetencia,
   computeInterCashSummary,
-  computeMasterEvolutionSeries,
   computeMonthTotals,
   computeNextCycleOperationalSummary,
   computeRestockCeilingSummary,
@@ -60,6 +56,8 @@ import {
   createCashflowCheckpoint,
   createInterTransferEntry,
   getCheckpointsForCompetencia,
+  getCycleHistoricalFallback,
+  getNavigableCycles,
   isCycleCloseWindowOpen,
   isCycleLocked,
 } from '../storage/localDb';
@@ -75,6 +73,8 @@ import {
 } from '../utils/format';
 import type { ThemeMode } from '../hooks/useTheme';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
+import { BusinessAnalysisCard } from './BusinessAnalysisCard';
+import { HistoricalAnalyticsSection } from './HistoricalAnalyticsSection';
 
 export type FluxoViewMode = 'balanco' | 'entradas';
 
@@ -160,8 +160,13 @@ export function FluxoCaixaTab({
     [db, selectedCompetencia]
   );
 
-  const evolutionSeries = useMemo(
-    () => (isMaster ? computeMasterEvolutionSeries(db, selectedCompetencia, 6) : []),
+  const historicalFallback = useMemo(
+    () => (isMaster ? getCycleHistoricalFallback(db, selectedCompetencia) : null),
+    [db, selectedCompetencia, isMaster]
+  );
+
+  const navigableCycles = useMemo(
+    () => (isMaster ? getNavigableCycles(db, selectedCompetencia) : []),
     [db, selectedCompetencia, isMaster]
   );
 
@@ -188,15 +193,6 @@ export function FluxoCaixaTab({
   const evandroAdvances = useMemo(
     () => (isMaster ? computeEvandroAdvancesForCompetencia(db, selectedCompetencia) : 0),
     [db, selectedCompetencia, isMaster]
-  );
-
-  const evolutionChartData = useMemo(
-    () =>
-      evolutionSeries.map((pt) => ({
-        ...pt,
-        retentionChartPct: pt.hasCheckpoint === false ? null : pt.shoppbudRetentionPct,
-      })),
-    [evolutionSeries]
   );
 
   // Checkpoint Modal State (Master-only)
@@ -757,72 +753,104 @@ export function FluxoCaixaTab({
   // MASTER VIEW — BALANÇO (mode === 'balanco') | ENTRADAS (mode === 'entradas')
   // ============================================================================
   const savedClosing = db.monthlyClosings[selectedCompetencia];
+  const isHistoricalFallback = Boolean(
+    historicalFallback?.isHistoricalConsolidatedFallback && historicalFallback.record
+  );
+  const histRec = isHistoricalFallback ? historicalFallback!.record! : null;
+
+  const displayEntradasInter = histRec
+    ? histRec.totalEntradasInter
+    : interSummary.interTotalAvailable;
+  const displayCompromissos = histRec ? histRec.totalCompromissos : monthTotals.totalContasPagar;
+  const displayPagoNoCiclo = histRec ? histRec.pagoNoCiclo : monthTotals.totalPago;
+  const displayPendenteNoCiclo = histRec ? histRec.pendenteNoCiclo : monthTotals.faltaPagar;
+  const displayGrossSales = histRec
+    ? histRec.vendaBrutaRefMesAnt
+    : interSummary.grossSalesShoppbud;
+  const displayRetentionPct = histRec
+    ? histRec.retencaoShoppbudPct
+    : interSummary.shoppbudRetentionPct;
+
   const liveNetResult = Number(
     (interSummary.interTotalAvailable - monthTotals.totalContasPagar).toFixed(2)
   );
-  const effectiveNetResult =
-    savedClosing && cycleLocked ? savedClosing.netProfit : liveNetResult;
-  const effectiveMaster70 =
-    savedClosing && cycleLocked
+  const effectiveNetResult = histRec
+    ? histRec.liquidoTotal
+    : savedClosing && cycleLocked
+      ? savedClosing.netProfit
+      : liveNetResult;
+  const effectiveMaster70 = histRec
+    ? histRec.liquidoTotal > 0
+      ? histRec.retidoLoja70
+      : 0
+    : savedClosing && cycleLocked
       ? (savedClosing.masterShare70 ?? Number((Math.max(0, effectiveNetResult) * 0.7).toFixed(2)))
       : Number((Math.max(0, effectiveNetResult) * 0.7).toFixed(2));
-  const effectiveEvandro30 =
-    savedClosing && cycleLocked
+  const effectiveEvandro30 = histRec
+    ? histRec.liquidoTotal > 0
+      ? histRec.repasseEvandro30
+      : 0
+    : savedClosing && cycleLocked
       ? effectiveNetResult > 0
         ? savedClosing.evandroProLabore30
         : 0
       : Number((Math.max(0, effectiveNetResult) * 0.3).toFixed(2));
-  const evandroBalanceAfterAdvances = Number((effectiveEvandro30 - evandroAdvances).toFixed(2));
-  const hasProfitDistribution = effectiveNetResult > 0;
+  const effectiveEvandroAdvances = histRec ? histRec.adiantamentosEvandro : evandroAdvances;
+  const evandroBalanceAfterAdvances = Number(
+    (effectiveEvandro30 - effectiveEvandroAdvances).toFixed(2)
+  );
+  const hasProfitDistribution = effectiveNetResult > 0 && (effectiveMaster70 > 0 || effectiveEvandro30 > 0);
 
   const chart1Data = [
     {
-      name: 'Caixa Ciclo',
-      valor: summary.totalLiquidoCiclo,
+      name: histRec ? 'Entradas Inter' : 'Caixa Ciclo',
+      valor: histRec ? displayEntradasInter : summary.totalLiquidoCiclo,
       fill: colors.accent,
     },
     {
       name: 'Compromissos',
-      valor: summary.totalParcelasBoletosFixos,
+      valor: histRec ? displayCompromissos : summary.totalParcelasBoletosFixos,
       fill: colors.fixos,
     },
     {
-      name: 'Teto Rep.',
-      valor: summary.tetoAtivo,
+      name: histRec ? 'Venda Bruta' : 'Teto Rep.',
+      valor: histRec ? displayGrossSales : summary.tetoAtivo,
       fill: colors.evandro,
     },
     {
-      name: 'Consumido',
-      valor: summary.consumidoReposicao,
-      fill: !summary.hasActiveCeiling
-        ? colors.muted
-        : summary.isExceeded
-          ? colors.negative
-          : summary.isWarning80
-            ? colors.warning
-            : colors.positive,
+      name: histRec ? 'Líquido' : 'Consumido',
+      valor: histRec ? Math.max(0, effectiveNetResult) : summary.consumidoReposicao,
+      fill: histRec
+        ? effectiveNetResult >= 0
+          ? colors.positive
+          : colors.negative
+        : !summary.hasActiveCeiling
+          ? colors.muted
+          : summary.isExceeded
+            ? colors.negative
+            : summary.isWarning80
+              ? colors.warning
+              : colors.positive,
     },
   ];
 
+  const chart2LeftVal = histRec ? displayCompromissos : summary.faltaPagarNoCiclo;
+  const chart2RightVal = histRec ? displayEntradasInter : summary.caixaDisponivelReceber;
+
   const chart2Data = [
     {
-      name: 'Falta pagar',
-      valor: summary.faltaPagarNoCiclo,
-      fill:
-        summary.faltaPagarNoCiclo > summary.caixaDisponivelReceber
-          ? colors.negative
-          : colors.warning,
+      name: histRec ? 'Compromissos' : 'Falta pagar',
+      valor: chart2LeftVal,
+      fill: chart2LeftVal > chart2RightVal ? colors.negative : colors.warning,
     },
     {
-      name: 'Caixa Inter / disp.',
-      valor: summary.caixaDisponivelReceber,
+      name: histRec ? 'Entradas Inter' : 'Caixa Inter / disp.',
+      valor: chart2RightVal,
       fill: colors.positive,
     },
   ];
 
-  const coverageGap = Number(
-    (summary.caixaDisponivelReceber - summary.faltaPagarNoCiclo).toFixed(2)
-  );
+  const coverageGap = Number((chart2RightVal - chart2LeftVal).toFixed(2));
 
   const handleOpenCheckpoint = () => {
     if (onOpenAuditDrawer) {
@@ -846,11 +874,29 @@ export function FluxoCaixaTab({
             <ChevronLeft className="w-5 h-5" />
           </button>
           <div className="text-center sm:text-left">
-            <div className="flex items-center justify-center sm:justify-start gap-2">
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
               <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                 {mode === 'entradas' ? 'Entradas' : 'Balanço'} ·{' '}
                 {formatCompetenciaLong(selectedCompetencia)}
               </h1>
+              {navigableCycles.length > 0 && (
+                <select
+                  aria-label="Selecionar ciclo histórico"
+                  value={selectedCompetencia}
+                  onChange={(e) => onChangeCompetencia(e.target.value)}
+                  className="min-h-[30px] px-2 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  {[...navigableCycles].reverse().map((comp) => {
+                    const hasHist = Boolean(db.historicoFechamento?.[comp]);
+                    return (
+                      <option key={comp} value={comp}>
+                        {formatCompetenciaShort(comp)}
+                        {hasHist ? ' · Hist.' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
               <span
                 className={`inline-flex items-center gap-1 text-[11px] font-bold ${
                   cycleLocked
@@ -859,19 +905,21 @@ export function FluxoCaixaTab({
                 }`}
               >
                 {cycleLocked && <Lock className="w-3.5 h-3.5" />}
-                {cycleLocked ? 'Fechado' : 'Aberto'}
+                {histRec?.status || (cycleLocked ? 'Fechado' : 'Aberto')}
               </span>
             </div>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              {mode === 'entradas'
-                ? `${interSummary.confirmedTransfers.length} confirmada(s)${
-                    interSummary.pendingCount > 0
-                      ? ` · ${interSummary.pendingCount} pendente(s) de conferência`
-                      : ' · regime de caixa Banco Inter'
-                  }`
-                : summary.latestCheckpoint
-                  ? `Checkpoint ref. ${formatDateTimeBR(summary.latestCheckpoint.recordedAt)} · caixa separado no Inter`
-                  : 'Visão consolidada do ciclo · caixa Inter separado da competência Shoppbud'}
+              {isHistoricalFallback
+                ? 'Modo Histórico/Consolidado (Historico_Fechamento) · visualização somente leitura'
+                : mode === 'entradas'
+                  ? `${interSummary.confirmedTransfers.length} confirmada(s)${
+                      interSummary.pendingCount > 0
+                        ? ` · ${interSummary.pendingCount} pendente(s) de conferência`
+                        : ' · regime de caixa Banco Inter'
+                    }`
+                  : summary.latestCheckpoint
+                    ? `Checkpoint ref. ${formatDateTimeBR(summary.latestCheckpoint.recordedAt)} · caixa separado no Inter`
+                    : 'Visão consolidada do ciclo · caixa Inter separado da competência Shoppbud'}
             </p>
           </div>
           <button
@@ -1390,8 +1438,31 @@ export function FluxoCaixaTab({
       {/* ======================================================================== */}
       {mode === 'balanco' && (
         <>
+          {/* Read-Only Fallback Banner for Historico_Fechamento Consolidated Cycles */}
+          {isHistoricalFallback && histRec && (
+            <div className="rounded-2xl p-3.5 border border-[#0057B8]/35 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+              <div className="flex items-start gap-2.5">
+                <Database className="w-4 h-4 shrink-0 mt-0.5 text-[#0057B8] dark:text-[#3B82F6]" />
+                <div>
+                  <p className="font-bold flex flex-wrap items-center gap-2">
+                    <span>Modo Histórico/Consolidado (Historico_Fechamento)</span>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white dark:bg-[#141B29] border border-[#0057B8]/30 text-[#0057B8] dark:text-[#3B82F6]">
+                      Status: {histRec.status}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                    Este ciclo não possui lançamentos individuais em Lancamentos_Entradas /
+                    Lancamentos_Saidas. Exibindo os totais consolidados somente leitura de
+                    Historico_Fechamento.
+                    {histRec.observacoes ? ` Obs.: ${histRec.observacoes}` : ''}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Shoppbud Drop Alert (when Disponível para saque drops without day-01 withdrawal) */}
-          {interSummary.shoppbudDropAlert && (
+          {!isHistoricalFallback && interSummary.shoppbudDropAlert && (
             <div className="rounded-2xl p-4 border border-[#B91C1C]/40 dark:border-[#EF4444]/40 bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
@@ -1436,17 +1507,22 @@ export function FluxoCaixaTab({
                   Entradas (Inter)
                 </p>
                 <p className="text-2xl font-extrabold num-value text-[#047857] dark:text-[#10B981] mt-1">
-                  {formatMoney(interSummary.interTotalAvailable, hideValues)}
+                  {formatMoney(displayEntradasInter, hideValues)}
                 </p>
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                  {interSummary.confirmedTransfers.length} confirmada(s)
-                  {interSummary.pendingCount > 0
-                    ? ` · ${interSummary.pendingCount} pendente(s)`
-                    : ' no caixa do ciclo'}
+                  {isHistoricalFallback
+                    ? 'Consolidado (Total_Entradas_Inter)'
+                    : `${interSummary.confirmedTransfers.length} confirmada(s)${
+                        interSummary.pendingCount > 0
+                          ? ` · ${interSummary.pendingCount} pendente(s)`
+                          : ' no caixa do ciclo'
+                      }`}
                 </p>
               </div>
               <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
-                <span className="text-[#475569] dark:text-[#94A3B8]">Regime de caixa</span>
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  {isHistoricalFallback ? 'Historico_Fechamento' : 'Regime de caixa'}
+                </span>
                 <button
                   type="button"
                   onClick={() => onNavigateTab('entradas')}
@@ -1465,15 +1541,21 @@ export function FluxoCaixaTab({
                   Compras / Custos
                 </p>
                 <p className="text-2xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
-                  {formatMoney(monthTotals.totalContasPagar, hideValues)}
+                  {formatMoney(displayCompromissos, hideValues)}
                 </p>
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5 num-value">
-                  Pago {formatMoney(monthTotals.totalPago, hideValues)} · Em aberto{' '}
-                  {formatMoney(monthTotals.faltaPagar, hideValues)}
+                  {isHistoricalFallback
+                    ? `Consolidado (Total_Compromissos)`
+                    : `Pago ${formatMoney(displayPagoNoCiclo, hideValues)} · Em aberto ${formatMoney(
+                        displayPendenteNoCiclo,
+                        hideValues
+                      )}`}
                 </p>
               </div>
               <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
-                <span className="text-[#475569] dark:text-[#94A3B8]">Cartões + Fixos/Pix</span>
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  {isHistoricalFallback ? 'Historico_Fechamento' : 'Cartões + Fixos/Pix'}
+                </span>
                 <button
                   type="button"
                   onClick={() => onNavigateTab('compras_custos')}
@@ -1502,9 +1584,11 @@ export function FluxoCaixaTab({
                   {formatMoney(Math.abs(effectiveNetResult), hideValues)}
                 </p>
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                  {savedClosing && cycleLocked
-                    ? 'Consolidado no fechamento'
-                    : 'Entradas (Inter) − Compras/Custos'}
+                  {isHistoricalFallback
+                    ? 'Consolidado (Liquido_Total)'
+                    : savedClosing && cycleLocked
+                      ? 'Consolidado no fechamento'
+                      : 'Entradas (Inter) − Compras/Custos'}
                 </p>
               </div>
               <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
@@ -1745,15 +1829,16 @@ export function FluxoCaixaTab({
 
               {!hasProfitDistribution ? (
                 <p className="text-xs text-[#92400E] dark:text-[#FCD34D] bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/10 border border-[#B45309]/25 dark:border-[#F59E0B]/30 rounded-xl px-3 py-2">
-                  Resultado líquido zerado ou negativo no ciclo: divisão 70/30 mantida em R$ 0,00
-                  (sem distribuição em déficit).
+                  {isHistoricalFallback && selectedCompetencia < '2026-05'
+                    ? 'Ciclo anterior à parceria 70/30 (início em 2026-05): distribuição mantida em R$ 0,00.'
+                    : 'Resultado líquido zerado ou negativo no ciclo: divisão 70/30 mantida em R$ 0,00 (sem distribuição em déficit).'}
                 </p>
-              ) : evandroAdvances > 0 ? (
+              ) : effectiveEvandroAdvances > 0 ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
                   <span className="text-[#475569] dark:text-[#94A3B8]">
                     Adiantamentos Evandro no ciclo:{' '}
                     <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                      {formatMoney(evandroAdvances, hideValues)}
+                      {formatMoney(effectiveEvandroAdvances, hideValues)}
                     </strong>
                   </span>
                   <span className="font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
@@ -1763,7 +1848,9 @@ export function FluxoCaixaTab({
               ) : (
                 <div className="flex items-center justify-between text-xs pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
                   <span className="text-[#475569] dark:text-[#94A3B8]">
-                    Base: caixa confirmado no Inter menos compromissos do ciclo
+                    {isHistoricalFallback
+                      ? 'Consolidado somente leitura de Historico_Fechamento'
+                      : 'Base: caixa confirmado no Inter menos compromissos do ciclo'}
                   </span>
                   <button
                     type="button"
@@ -1784,7 +1871,9 @@ export function FluxoCaixaTab({
                     Retenção Shoppbud · Referência Separada do Caixa
                   </h2>
                   <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                    Fotografia de competência (sem PagBank nem Zeu) — não substitui o extrato Inter
+                    {isHistoricalFallback
+                      ? 'Venda Bruta de referência (Venda_Bruta_Ref_Mes_Ant) carregada de Historico_Fechamento'
+                      : 'Fotografia de competência (sem PagBank nem Zeu) — não substitui o extrato Inter'}
                   </p>
                 </div>
                 <button
@@ -1810,15 +1899,17 @@ export function FluxoCaixaTab({
                   <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                     Retenção Shoppbud
                   </p>
-                  {interSummary.grossSalesShoppbud > 0 ? (
+                  {displayGrossSales > 0 ? (
                     <>
                       <p className="text-lg font-extrabold num-value text-[#B45309] dark:text-[#F59E0B] mt-0.5">
                         {hideValues
                           ? '•••%'
-                          : `${interSummary.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
+                          : `${displayRetentionPct.toFixed(1).replace('.', ',')}%`}
                       </p>
                       <p className="text-[11px] num-value text-[#475569] dark:text-[#94A3B8]">
-                        {formatMoney(interSummary.shoppbudRetentionBRL, hideValues)}
+                        {isHistoricalFallback
+                          ? 'Histórico consolidado'
+                          : formatMoney(interSummary.shoppbudRetentionBRL, hideValues)}
                       </p>
                     </>
                   ) : (
@@ -1833,10 +1924,12 @@ export function FluxoCaixaTab({
                     Venda Bruta ({formatCompetenciaShort(selectedCompetencia)})
                   </p>
                   <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
-                    {formatMoney(interSummary.grossSalesShoppbud, hideValues)}
+                    {formatMoney(displayGrossSales, hideValues)}
                   </p>
                   <p className="text-[11px] num-value text-[#047857] dark:text-[#10B981]">
-                    Disp.: {formatMoney(interSummary.shoppbudReferenceNet, hideValues)}
+                    {isHistoricalFallback
+                      ? `Inter: ${formatMoney(displayEntradasInter, hideValues)}`
+                      : `Disp.: ${formatMoney(interSummary.shoppbudReferenceNet, hideValues)}`}
                   </p>
                 </div>
 
@@ -1873,7 +1966,7 @@ export function FluxoCaixaTab({
                     </>
                   ) : (
                     <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] mt-1.5">
-                      Sem checkpoint ant.
+                      {isHistoricalFallback ? 'Modo consolidado' : 'Sem checkpoint ant.'}
                     </p>
                   )}
                 </div>
@@ -1881,7 +1974,9 @@ export function FluxoCaixaTab({
 
               <div className="flex items-center justify-between text-xs pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
                 <span className="text-[#475569] dark:text-[#94A3B8]">
-                  {checkpoints.length} checkpoint(s) registrado(s) neste ciclo
+                  {isHistoricalFallback
+                    ? 'Dados consolidados via Historico_Fechamento'
+                    : `${checkpoints.length} checkpoint(s) registrado(s) neste ciclo`}
                 </span>
                 <button
                   type="button"
@@ -2034,163 +2129,21 @@ export function FluxoCaixaTab({
         </section>
       </div>
 
-      {/* Painel Interno de Evolução do Master (Exclusivo Master — nunca exibido ao Usuário/WhatsApp) */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
-          <div>
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-              <LineChartIcon className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-              <span>Painel Interno de Evolução (Exclusivo Master)</span>
-            </h2>
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Histórico de Venda Bruta, Retenção Shoppbud (%), Resultado Líquido e Lucro 70/30 por
-              ciclo
-            </p>
-          </div>
-          <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-            Últimos {evolutionSeries.length} ciclos
-          </span>
-        </div>
+      {/* Caixa Executiva: Análise do Negócio (Histórico) */}
+      <BusinessAnalysisCard
+        db={db}
+        hideValues={hideValues}
+        onSelectCompetencia={onChangeCompetencia}
+      />
 
-        <div className="h-64 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart
-              data={evolutionChartData}
-              margin={{ top: 12, right: 14, left: 8, bottom: 4 }}
-            >
-              <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
-              <XAxis
-                dataKey="label"
-                tick={{ fill: colors.muted, fontSize: 11 }}
-                axisLine={false}
-                tickLine={false}
-              />
-              <YAxis
-                yAxisId="brl"
-                width={64}
-                tickMargin={8}
-                tick={{ fill: colors.muted, fontSize: 11 }}
-                axisLine={false}
-                tickLine={false}
-                tickFormatter={(v: number) => (hideValues ? '•••' : formatCompactBRL(v))}
-              />
-              <YAxis
-                yAxisId="pct"
-                orientation="right"
-                width={48}
-                tickMargin={8}
-                domain={[0, 'auto']}
-                tick={{ fill: colors.warning, fontSize: 11 }}
-                axisLine={false}
-                tickLine={false}
-                tickFormatter={(v: number) => (hideValues ? '••%' : `${v}%`)}
-              />
-              <Tooltip
-                formatter={(v, name) => {
-                  if (v === null || v === undefined) return 'Sem checkpoint';
-                  const num = Number(v);
-                  if (name === 'Retenção Shoppbud %') {
-                    return hideValues ? '•••%' : `${num.toFixed(1).replace('.', ',')}%`;
-                  }
-                  return formatMoney(num, hideValues);
-                }}
-                contentStyle={{
-                  backgroundColor: colors.card,
-                  borderColor: colors.border,
-                  borderRadius: 12,
-                  color: colors.text,
-                  fontSize: 12,
-                }}
-              />
-              <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Bar
-                yAxisId="brl"
-                dataKey="grossSales"
-                name="Venda Bruta"
-                fill={colors.accent}
-                radius={[6, 6, 0, 0]}
-                maxBarSize={28}
-              />
-              <Bar
-                yAxisId="brl"
-                dataKey="netProfit"
-                name="Resultado Líquido"
-                fill={colors.positive}
-                radius={[6, 6, 0, 0]}
-                maxBarSize={28}
-              />
-              <Bar
-                yAxisId="brl"
-                dataKey="evandroShare30"
-                name="30% Evandro"
-                fill={colors.evandro}
-                radius={[6, 6, 0, 0]}
-                maxBarSize={24}
-              />
-              <Line
-                yAxisId="pct"
-                type="monotone"
-                dataKey="retentionChartPct"
-                name="Retenção Shoppbud %"
-                stroke={colors.warning}
-                strokeWidth={2.5}
-                connectNulls={false}
-                dot={{ r: 3.5 }}
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        </div>
-
-        {/* Compact Historical Cycles Table */}
-        <div className="overflow-x-auto scroll-strip pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="text-[#475569] dark:text-[#94A3B8] border-b border-[#E2E8F0] dark:border-[#243044]">
-                <th className="py-2 pr-3 font-semibold">Ciclo</th>
-                <th className="py-2 px-2 font-semibold text-right">Venda Bruta</th>
-                <th className="py-2 px-2 font-semibold text-right">Ret. Shoppbud</th>
-                <th className="py-2 px-2 font-semibold text-right">Resultado Líq.</th>
-                <th className="py-2 pl-2 font-semibold text-right">70% / 30%</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E2E8F0]/70 dark:divide-[#243044]/70">
-              {evolutionSeries.map((pt) => (
-                <tr key={pt.competencia}>
-                  <td className="py-2 pr-3 font-semibold text-[#0F172A] dark:text-[#F8FAFC] whitespace-nowrap">
-                    {pt.label}{' '}
-                    <span className="text-[10px] font-normal text-[#475569] dark:text-[#94A3B8]">
-                      · {pt.status}
-                    </span>
-                  </td>
-                  <td className="py-2 px-2 text-right num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                    {formatMoney(pt.grossSales, hideValues)}
-                  </td>
-                  <td className="py-2 px-2 text-right num-value text-[#B45309] dark:text-[#F59E0B]">
-                    {pt.hasCheckpoint === false
-                      ? '—'
-                      : hideValues
-                        ? '••%'
-                        : `${pt.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
-                  </td>
-                  <td
-                    className={`py-2 px-2 text-right font-bold num-value ${
-                      pt.netProfit >= 0
-                        ? 'text-[#047857] dark:text-[#10B981]'
-                        : 'text-[#B91C1C] dark:text-[#EF4444]'
-                    }`}
-                  >
-                    {formatMoney(pt.netProfit, hideValues)}
-                  </td>
-                  <td className="py-2 pl-2 text-right num-value text-[#475569] dark:text-[#94A3B8] whitespace-nowrap">
-                    {formatMoney(pt.masterShare70, hideValues)} /{' '}
-                    {formatMoney(pt.evandroShare30, hideValues)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      {/* Gráficos Históricos em Conjunto, Separado por Fase, Ano a Ano + Bloco 70/30 */}
+      <HistoricalAnalyticsSection
+        db={db}
+        selectedCompetencia={selectedCompetencia}
+        onSelectCompetencia={onChangeCompetencia}
+        theme={theme}
+        hideValues={hideValues}
+      />
 
         </>
       )}

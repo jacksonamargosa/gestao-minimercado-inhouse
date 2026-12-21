@@ -124,8 +124,9 @@ export interface StructuredBackupTabsData {
 }
 
 export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBackupTabsData {
-  // Collect all known YYYY-MM cycles across closings, checkpoints, transfers, and transactions
+  // Collect all known YYYY-MM cycles across historicoFechamento, closings, checkpoints, transfers, and transactions
   const cycleSet = new Set<string>();
+  Object.keys(db.historicoFechamento || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && cycleSet.add(c));
   Object.keys(db.monthlyClosings || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && cycleSet.add(c));
   (db.checkpoints || []).forEach((cp) => /^\d{4}-\d{2}$/.test(cp.competencia) && cycleSet.add(cp.competencia));
   (db.interTransfers || []).forEach((t) => /^\d{4}-\d{2}$/.test(t.competencia) && cycleSet.add(t.competencia));
@@ -136,7 +137,38 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
   // 1. Historico_Fechamento
   const historicoRows: (string | number)[][] = [HISTORICO_FECHAMENTO_HEADERS];
   for (const ciclo of sortedCycles) {
+    const histRec = db.historicoFechamento?.[ciclo];
+    const hasDetailedSaidas = (db.transactions || []).some(
+      (tx) => tx.competencia === ciclo && !tx.id.startsWith('REC_')
+    );
+    const hasDetailedEntradas = (db.interTransfers || []).some((t) => t.competencia === ciclo);
     const rec = db.monthlyClosings?.[ciclo];
+
+    // Preserve historical consolidated record intact when no individual entries exist for that cycle
+    if (histRec && !hasDetailedSaidas && !hasDetailedEntradas) {
+      historicoRows.push([
+        ciclo,
+        histRec.dataFechamento || (rec?.closedAt ? rec.closedAt.slice(0, 10) : ''),
+        histRec.status || (isCycleLocked(db, ciclo) ? 'Travado' : 'Aberto'),
+        Number(histRec.vendaBrutaRefMesAnt.toFixed(2)),
+        Number(histRec.retencaoShoppbudPct.toFixed(2)),
+        Number(histRec.entradaShoppbudInter.toFixed(2)),
+        Number(histRec.entradaPagBankInter.toFixed(2)),
+        Number(histRec.entradaZeuConfirmada.toFixed(2)),
+        Number(histRec.totalEntradasInter.toFixed(2)),
+        Number(histRec.totalCompromissos.toFixed(2)),
+        Number(histRec.pagoNoCiclo.toFixed(2)),
+        Number(histRec.pendenteNoCiclo.toFixed(2)),
+        Number(histRec.liquidoTotal.toFixed(2)),
+        Number(histRec.retidoLoja70.toFixed(2)),
+        Number(histRec.repasseEvandro30.toFixed(2)),
+        Number(histRec.adiantamentosEvandro.toFixed(2)),
+        histRec.semDistribuicaoDeficit ? 'Sim' : 'Nao',
+        histRec.observacoes || rec?.notes || '',
+      ]);
+      continue;
+    }
+
     const inter = computeInterCashSummary(db, ciclo);
     const totals = computeMonthTotals(db, ciclo);
     const locked = isCycleLocked(db, ciclo);

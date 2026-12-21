@@ -10,9 +10,11 @@ import {
   type ClosingStatus,
   type CreditCardConfig,
   type CustomerRecoveryEntry,
+  type CycleHistoricoComparison,
   type CycleOtherReceipt,
   type EvandroReportSnapshot,
   type FinanceTransaction,
+  type HistoricalClosingSummary,
   type InterTransferEntry,
   type InterTransferOrigin,
   type LocalFinanceDB,
@@ -32,11 +34,14 @@ import {
   buildCanonicalKey,
   buildCardCyclesFromCards,
   clampDay,
+  computeInterCashSummary,
+  computeMonthTotals,
   DEFAULT_CARDS,
   findMonthDuplicateMap,
   formatCategoryCell,
   getAllCards,
   getCategories,
+  getCycleHistoricalFallback,
   getReconciliationToleranceBRL,
   getTransactionCanonicalKey,
   getTransactionCategory,
@@ -1034,6 +1039,21 @@ export async function pullFromGoogleSheets(
   const configRows = data.valueRanges?.[2]?.values || [];
   const lixeiraRows = data.valueRanges?.[3]?.values || [];
 
+  // Also fetch Historico_Fechamento (consolidated historical table, e.g., 2022-09 to 2026+)
+  // Gracefully ignored if the tab does not exist yet on an older spreadsheet.
+  let rawHistoricoRows: string[][] = [];
+  try {
+    const histData = await googleFetch<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:R5000`
+      )}`,
+      accessToken
+    );
+    rawHistoricoRows = histData.values || [];
+  } catch {
+    rawHistoricoRows = [];
+  }
+
   // Detect whether Lancamentos_Contas uses the new 16-col schema (with Categoria at index 3)
   const lancamentoHeader = rawLancamentos[0] || [];
   const hasCategoryCol = (lancamentoHeader[3] || '')
@@ -1555,6 +1575,128 @@ export async function pullFromGoogleSheets(
   }
   for (const rule of remoteRecurringRules) recurringById.set(rule.id, rule);
 
+  // 5. Parse Historico_Fechamento (read-only consolidated fallback for 2022-09..2026+ cycles)
+  const mergedHistorico: Record<string, HistoricalClosingSummary> = overwriteLocal
+    ? {}
+    : { ...(localDb.historicoFechamento || {}) };
+
+  const parseSheetNumber = (raw: unknown): number => {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+    if (typeof raw !== 'string') return 0;
+    return parseBRL(raw.replace(/−/g, '-').replace(/%/g, '').trim());
+  };
+
+  const normalizeCicloCell = (raw: string): string => {
+    const clean = (raw || '').trim().replace(/^'/, '');
+    if (/^\d{4}-\d{2}$/.test(clean)) return clean;
+    const isoPrefix = /^(\d{4})-(\d{2})-\d{2}/.exec(clean);
+    if (isoPrefix) return `${isoPrefix[1]}-${isoPrefix[2]}`;
+    const mmyyyy = /^(\d{2})\/(\d{4})$/.exec(clean);
+    if (mmyyyy) return `${mmyyyy[2]}-${mmyyyy[1]}`;
+    return '';
+  };
+
+  if (rawHistoricoRows.length > 0) {
+    const headerRow = rawHistoricoRows[0] || [];
+    const normHeader = (s: string) =>
+      (s || '')
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '_');
+    const colIndexMap = new Map<string, number>();
+    headerRow.forEach((h, idx) => {
+      const k = normHeader(h);
+      if (k) colIndexMap.set(k, idx);
+    });
+    const firstRowIsHeader = colIndexMap.has('ciclo') || colIndexMap.has('total_entradas_inter');
+    const dataRows = firstRowIsHeader ? rawHistoricoRows.slice(1) : rawHistoricoRows;
+
+    const getCell = (row: string[], keys: string[], fallbackIdx: number): string => {
+      for (const k of keys) {
+        const idx = colIndexMap.get(k);
+        if (idx !== undefined && row[idx] !== undefined) return row[idx];
+      }
+      return row[fallbackIdx] || '';
+    };
+
+    for (const row of dataRows) {
+      const ciclo = normalizeCicloCell(getCell(row, ['ciclo', 'mes', 'competencia'], 0));
+      if (!ciclo) continue;
+
+      const rawStatus = (getCell(row, ['status'], 2) || '').trim() || 'Aberto';
+      const vendaBrutaRefMesAnt = parseSheetNumber(
+        getCell(row, ['venda_bruta_ref_mes_ant', 'venda_bruta', 'vendas_brutas'], 3)
+      );
+      const retencaoShoppbudPct = parseSheetNumber(
+        getCell(row, ['retencao_shoppbud_pct', 'retencao_pct'], 4)
+      );
+      const entradaShoppbudInter = parseSheetNumber(
+        getCell(row, ['entrada_shoppbud_inter'], 5)
+      );
+      const entradaPagBankInter = parseSheetNumber(
+        getCell(row, ['entrada_pagbank_inter'], 6)
+      );
+      const entradaZeuConfirmada = parseSheetNumber(
+        getCell(row, ['entrada_zeu_confirmada'], 7)
+      );
+      const totalEntradasInter = parseSheetNumber(
+        getCell(row, ['total_entradas_inter', 'entradas_inter', 'total_entradas'], 8)
+      );
+      const totalCompromissos = parseSheetNumber(
+        getCell(row, ['total_compromissos', 'debitos', 'total_saidas'], 9)
+      );
+      const pagoNoCiclo = parseSheetNumber(getCell(row, ['pago_no_ciclo'], 10));
+      const pendenteNoCiclo = parseSheetNumber(getCell(row, ['pendente_no_ciclo'], 11));
+      const liquidoTotal = parseSheetNumber(
+        getCell(row, ['liquido_total', 'saldo_liquido', 'lucro_liquido'], 12)
+      );
+      const retidoLoja70 = parseSheetNumber(getCell(row, ['retido_loja_70'], 13));
+      const repasseEvandro30 = parseSheetNumber(getCell(row, ['repasse_evandro_30'], 14));
+      const adiantamentosEvandro = parseSheetNumber(getCell(row, ['adiantamentos_evandro'], 15));
+      const deficitRaw = (getCell(row, ['sem_distribuicao_deficit'], 16) || '').trim().toLowerCase();
+      const semDistribuicaoDeficit =
+        deficitRaw === 'sim' || deficitRaw === 'true' || liquidoTotal <= 0;
+      const observacoes = (getCell(row, ['observacoes', 'obs'], 17) || '').trim() || undefined;
+      const dataFechamento = (getCell(row, ['data_fechamento'], 1) || '').trim() || undefined;
+
+      const summary: HistoricalClosingSummary = {
+        ciclo,
+        dataFechamento,
+        status: rawStatus,
+        vendaBrutaRefMesAnt: Number(vendaBrutaRefMesAnt.toFixed(2)),
+        retencaoShoppbudPct: Number(retencaoShoppbudPct.toFixed(2)),
+        entradaShoppbudInter: Number(entradaShoppbudInter.toFixed(2)),
+        entradaPagBankInter: Number(entradaPagBankInter.toFixed(2)),
+        entradaZeuConfirmada: Number(entradaZeuConfirmada.toFixed(2)),
+        totalEntradasInter: Number(totalEntradasInter.toFixed(2)),
+        totalCompromissos: Number(totalCompromissos.toFixed(2)),
+        pagoNoCiclo: Number(pagoNoCiclo.toFixed(2)),
+        pendenteNoCiclo: Number(pendenteNoCiclo.toFixed(2)),
+        liquidoTotal: Number(liquidoTotal.toFixed(2)),
+        retidoLoja70: Number(retidoLoja70.toFixed(2)),
+        repasseEvandro30: Number(repasseEvandro30.toFixed(2)),
+        adiantamentosEvandro: Number(adiantamentosEvandro.toFixed(2)),
+        semDistribuicaoDeficit,
+        observacoes,
+        source: 'sheets_historico',
+      };
+      mergedHistorico[ciclo] = summary;
+
+      // Auto-lock cycles whose Historico_Fechamento Status is Travado or Fechado
+      const statusNorm = rawStatus.toLowerCase();
+      if (statusNorm === 'travado' || statusNorm === 'fechado') {
+        if (!remoteLockedCycles[ciclo]) {
+          remoteLockedCycles[ciclo] = {
+            lockedAt: dataFechamento || new Date().toISOString(),
+            lockedBy: 'Historico_Fechamento',
+          };
+        }
+      }
+    }
+  }
+
   const mergedDb: LocalFinanceDB = {
     ...localDb,
     authorizedUsers: mergedUsers,
@@ -1585,6 +1727,7 @@ export async function pullFromGoogleSheets(
     transactions: Array.from(txById.values()),
     trash: Array.from(trashById.values()),
     monthlyClosings: mergedClosings,
+    historicoFechamento: mergedHistorico,
     sheetsMeta: {
       ...localDb.sheetsMeta,
       spreadsheetId,
@@ -2037,7 +2180,8 @@ export async function compareAppWithGoogleSheets(
   accessToken: string,
   spreadsheetId: string,
   localDb: LocalFinanceDB,
-  spreadsheetName?: string
+  spreadsheetName?: string,
+  selectedCompetencia?: string
 ): Promise<SheetComparisonReport> {
   const { mergedDb: remoteSnapshot } = await pullFromGoogleSheets(
     accessToken,
@@ -2145,6 +2289,79 @@ export async function compareAppWithGoogleSheets(
   const totalDiffBRL = Number((appTxTotal - sheetTxTotal).toFixed(2));
   const withinTolerance = Math.abs(totalDiffBRL) <= toleranceBRL + 0.0001;
 
+  // Cycle-specific confrontation against Historico_Fechamento (in addition to legacy tabs)
+  let cycleComparison: CycleHistoricoComparison | undefined;
+  const remoteHistoricoMap = remoteSnapshot.historicoFechamento || {};
+  if (selectedCompetencia && /^\d{4}-\d{2}$/.test(selectedCompetencia)) {
+    const remoteHistRow = remoteHistoricoMap[selectedCompetencia] || null;
+    const fallbackInfo = getCycleHistoricalFallback(
+      {
+        ...localDb,
+        historicoFechamento: {
+          ...(localDb.historicoFechamento || {}),
+          ...remoteHistoricoMap,
+        },
+      },
+      selectedCompetencia
+    );
+
+    const interSummary = computeInterCashSummary(localDb, selectedCompetencia);
+    const monthTotals = computeMonthTotals(localDb, selectedCompetencia);
+
+    const appEntradas = fallbackInfo.isHistoricalConsolidatedFallback
+      ? (fallbackInfo.record?.totalEntradasInter ?? 0)
+      : Number(interSummary.interTotalAvailable.toFixed(2));
+    const appSaidas = fallbackInfo.isHistoricalConsolidatedFallback
+      ? (fallbackInfo.record?.totalCompromissos ?? 0)
+      : Number(monthTotals.totalContasPagar.toFixed(2));
+    const appLiquido = fallbackInfo.isHistoricalConsolidatedFallback
+      ? (fallbackInfo.record?.liquidoTotal ?? 0)
+      : Number((appEntradas - appSaidas).toFixed(2));
+
+    const sheetHistoricoEntradas = remoteHistRow?.totalEntradasInter ?? 0;
+    const sheetHistoricoSaidas = remoteHistRow?.totalCompromissos ?? 0;
+    const sheetHistoricoLiquido = remoteHistRow?.liquidoTotal ?? 0;
+
+    const entradasDiff = Number((appEntradas - sheetHistoricoEntradas).toFixed(2));
+    const saidasDiff = Number((appSaidas - sheetHistoricoSaidas).toFixed(2));
+    const liquidoDiff = Number((appLiquido - sheetHistoricoLiquido).toFixed(2));
+
+    const matchesWithinTolerance =
+      Boolean(remoteHistRow) &&
+      Math.abs(entradasDiff) <= toleranceBRL + 0.0001 &&
+      Math.abs(saidasDiff) <= toleranceBRL + 0.0001 &&
+      Math.abs(liquidoDiff) <= toleranceBRL + 0.0001;
+
+    let summaryMessage: string;
+    if (fallbackInfo.isHistoricalConsolidatedFallback && remoteHistRow) {
+      summaryMessage = `Ciclo em Modo Histórico/Consolidado (Historico_Fechamento · Status: ${remoteHistRow.status}). Sem lançamentos individuais detalhados — exibindo consolidado da planilha.`;
+    } else if (!remoteHistRow) {
+      summaryMessage = `Ciclo ${selectedCompetencia} ainda não possui linha consolidada na aba Historico_Fechamento da planilha.`;
+    } else if (matchesWithinTolerance) {
+      summaryMessage = `Lançamentos detalhados do ciclo conferem com Historico_Fechamento dentro da tolerância (±R$ ${toleranceBRL.toFixed(2).replace('.', ',')}).`;
+    } else {
+      summaryMessage = `Divergência entre lançamentos detalhados do App e Historico_Fechamento neste ciclo (Líquido: dif. R$ ${Math.abs(liquidoDiff).toFixed(2).replace('.', ',')}).`;
+    }
+
+    cycleComparison = {
+      competencia: selectedCompetencia,
+      isConsolidatedMode: fallbackInfo.isHistoricalConsolidatedFallback,
+      hasHistoricoRow: Boolean(remoteHistRow),
+      historicoStatus: remoteHistRow?.status,
+      appEntradas,
+      sheetHistoricoEntradas,
+      appSaidas,
+      sheetHistoricoSaidas,
+      appLiquido,
+      sheetHistoricoLiquido,
+      entradasDiff,
+      saidasDiff,
+      liquidoDiff,
+      matchesWithinTolerance,
+      summaryMessage,
+    };
+  }
+
   return {
     comparedAt: new Date().toISOString(),
     spreadsheetName: spreadsheetName || localDb.sheetsMeta.spreadsheetName || SPREADSHEET_NAME,
@@ -2162,6 +2379,8 @@ export async function compareAppWithGoogleSheets(
     duplicateInAppCount: duplicateAppItems.length,
     appClosingsCount: Object.keys(localDb.monthlyClosings).length,
     sheetClosingsCount: Object.keys(remoteSnapshot.monthlyClosings).length,
+    sheetHistoricoCount: Object.keys(remoteHistoricoMap).length,
+    cycleComparison,
     onlyInAppSamples: onlyInApp
       .slice(0, 5)
       .map((t) => `${t.competencia} · ${t.description} (R$ ${t.amount.toFixed(2).replace('.', ',')})`),

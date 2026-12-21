@@ -1126,8 +1126,8 @@ export default function App() {
     );
   };
 
-  // Master Maintenance: Read-only audit comparing local App cache vs Google Sheets
-  const handleCompareWithSheets = async (): Promise<{
+  // Master Maintenance: Read-only audit comparing local App cache vs Google Sheets (incl. Historico_Fechamento)
+  const handleCompareWithSheets = async (targetCompetencia?: string): Promise<{
     report?: SheetComparisonReport;
     error?: string;
   }> => {
@@ -1141,7 +1141,8 @@ export default function App() {
         token,
         info.spreadsheetId,
         dbRef.current,
-        info.spreadsheetName
+        info.spreadsheetName,
+        targetCompetencia || selectedCompetencia
       );
       return { report };
     } catch (err) {
