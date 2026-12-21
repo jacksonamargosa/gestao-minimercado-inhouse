@@ -4,8 +4,6 @@ import {
   Calculator,
   CheckCircle2,
   Database,
-  Download,
-  FileSpreadsheet,
   History,
   Info,
   Lock,
@@ -32,7 +30,6 @@ import {
   computeMonthTotals,
   computePartnership7030Split,
   computeZeuRecoverySplit,
-  createDatedBackupSnapshot,
   determineCycleConsolidationOrigin,
   findCycleDuplicatePairs,
   getCycleHistoricalFallback,
@@ -97,18 +94,6 @@ interface FechamentoConfigTabProps {
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
-}
-
-function downloadJson(filename: string, content: string) {
-  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 }
 
 export function FechamentoConfigTab({
@@ -616,13 +601,6 @@ export function FechamentoConfigTab({
     onNotify(`Backup Excel 4 abas "${filename}" salvo no dispositivo.`);
   };
 
-  const handleOneClickJsonBackup = () => {
-    const snap = createDatedBackupSnapshot(db);
-    downloadJson(snap.filename, snap.json);
-    setLocalBackupDoneAt(new Date().toISOString());
-    onNotify(`Backup JSON "${snap.filename}" salvo no dispositivo.`);
-  };
-
   return (
     <div className="space-y-4">
       {/* Header + Year/Month/Full History Navigation */}
@@ -644,7 +622,7 @@ export function FechamentoConfigTab({
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {isHistoricalFallback
                 ? 'Modo Histórico/Consolidado (Historico_Fechamento) · visualização protegida contra sobrescrita'
-                : 'Consolidação do ciclo, regra 70/30, Prestação de Contas Evandro, categorias e backup'}
+                : 'Consolidação do ciclo, regra 70/30, Prestação de Contas Evandro e categorias'}
             </p>
           </div>
 
@@ -659,41 +637,23 @@ export function FechamentoConfigTab({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
-          <button
-            type="button"
-            onClick={handleOneClickExcelBackup}
-            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5"
-            title="Baixar snapshot Excel com 4 abas fixas (Historico_Fechamento, Lancamentos_Saidas, Lancamentos_Entradas, Config_Cartoes_Backup)"
-          >
-            <FileSpreadsheet className="w-4 h-4 shrink-0" />
-            <span>Backup Excel (4 abas)</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleOneClickJsonBackup}
-            className="min-h-[44px] px-3 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 text-xs font-bold text-[#047857] dark:text-[#10B981] inline-flex items-center gap-1.5 hover:bg-[#047857]/8"
-            title="Baixar cópia técnica em JSON"
-          >
-            <Download className="w-3.5 h-3.5 shrink-0" />
-            <span>JSON</span>
-          </button>
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
           {onOpenAuditDrawer && (
             <button
               type="button"
               onClick={() => onOpenAuditDrawer('logs')}
-              className="min-h-[44px] px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
             >
-              <History className="w-4 h-4 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
+              <History className="w-3.5 h-3.5 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
               <span>Auditoria / Logs</span>
             </button>
           )}
           <button
             type="button"
             onClick={onOpenSettings}
-            className="min-h-[44px] px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
           >
-            <Settings className="w-4 h-4 shrink-0" />
+            <Settings className="w-3.5 h-3.5 shrink-0" />
             <span>Planilha & Cartões</span>
           </button>
         </div>

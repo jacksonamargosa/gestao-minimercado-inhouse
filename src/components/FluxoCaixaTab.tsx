@@ -37,6 +37,7 @@ import {
   INTER_TRANSFER_ORIGINS,
   PALETTE,
   type CashflowCheckpoint,
+  type HistoricalCashViewMode,
   type HistoricalClosingSummary,
   type InterTransferEntry,
   type InterTransferOrigin,
@@ -146,6 +147,7 @@ export function FluxoCaixaTab({
   const [inflowStatusFilter, setInflowStatusFilter] = useState<'todos' | 'confirmado' | 'pendente'>(
     'todos'
   );
+  const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
 
   const summary = useMemo(
     () => computeRestockCeilingSummary(db, selectedCompetencia),
@@ -781,6 +783,18 @@ export function FluxoCaixaTab({
     : savedClosing && cycleLocked
       ? savedClosing.netProfit
       : liveNetResult;
+  const currentCycleRetiradaCrystian = Number(
+    Math.max(
+      0,
+      db.historicoFechamento?.[selectedCompetencia]?.retiradaInvestimentoCrystian || 0
+    ).toFixed(2)
+  );
+  const operacionalLimpoNetResult = Number(
+    (effectiveNetResult + currentCycleRetiradaCrystian).toFixed(2)
+  );
+  const displayedNetResult =
+    cashViewMode === 'operacional_limpa' ? operacionalLimpoNetResult : effectiveNetResult;
+  // 70/30 distribution ALWAYS stays strictly based on real Liquido_Total (never altered by Crystian)
   const effectiveSplit = computePartnership7030Split(selectedCompetencia, effectiveNetResult);
   const effectiveMaster70 = effectiveSplit.retidoLoja70;
   const effectiveEvandro30 = effectiveSplit.repasseEvandro30;
@@ -807,10 +821,14 @@ export function FluxoCaixaTab({
       fill: colors.evandro,
     },
     {
-      name: histRec ? 'Líquido' : 'Consumido',
-      valor: histRec ? Math.max(0, effectiveNetResult) : summary.consumidoReposicao,
+      name: histRec
+        ? cashViewMode === 'operacional_limpa'
+          ? 'Líq. Oper.'
+          : 'Líquido'
+        : 'Consumido',
+      valor: histRec ? Math.max(0, displayedNetResult) : summary.consumidoReposicao,
       fill: histRec
-        ? effectiveNetResult >= 0
+        ? displayedNetResult >= 0
           ? colors.positive
           : colors.negative
         : !summary.hasActiveCeiling
@@ -898,12 +916,52 @@ export function FluxoCaixaTab({
             onChangeCompetencia={onChangeCompetencia}
             hideValues={hideValues}
             isMaster={isMaster}
+            cashViewMode={cashViewMode}
+            onChangeCashViewMode={setCashViewMode}
             onSaveHistoricalCycle={onSaveHistoricalCycle}
             onDeleteHistoricalCycle={onDeleteHistoricalCycle}
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+          {mode === 'balanco' ? (
+            <div
+              role="tablist"
+              aria-label="Modo de exibição do caixa"
+              className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={cashViewMode === 'caixa_real'}
+                onClick={() => setCashViewMode('caixa_real')}
+                className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                  cashViewMode === 'caixa_real'
+                    ? 'bg-[#0057B8] text-white'
+                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                }`}
+              >
+                Caixa Real
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={cashViewMode === 'operacional_limpa'}
+                onClick={() => setCashViewMode('operacional_limpa')}
+                className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                  cashViewMode === 'operacional_limpa'
+                    ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                }`}
+              >
+                Operacional Limpa (sem Crystian)
+              </button>
+            </div>
+          ) : (
+            <span />
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
           {mode === 'entradas' ? (
             <button
               type="button"
@@ -937,6 +995,7 @@ export function FluxoCaixaTab({
               )}
             </>
           )}
+          </div>
         </div>
       </div>
 
@@ -1542,25 +1601,51 @@ export function FluxoCaixaTab({
             <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
               <div>
                 <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                  Resultado Líquido
+                  {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                    ? 'Resultado Líquido (Operacional Limpo)'
+                    : 'Resultado Líquido'}
                 </p>
                 <p
                   className={`text-2xl font-extrabold num-value mt-1 ${
-                    effectiveNetResult >= 0
+                    displayedNetResult >= 0
                       ? 'text-[#047857] dark:text-[#10B981]'
                       : 'text-[#B91C1C] dark:text-[#EF4444]'
                   }`}
                 >
-                  {effectiveNetResult < 0 ? '− ' : ''}
-                  {formatMoney(Math.abs(effectiveNetResult), hideValues)}
+                  {displayedNetResult < 0 ? '− ' : ''}
+                  {formatMoney(Math.abs(displayedNetResult), hideValues)}
                 </p>
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                  {isHistoricalFallback
-                    ? 'Consolidado (Liquido_Total)'
-                    : savedClosing && cycleLocked
-                      ? 'Consolidado no fechamento'
-                      : 'Entradas (Inter) − Compras/Custos'}
+                  {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                    ? `Caixa Real: ${effectiveNetResult < 0 ? '− ' : ''}${formatMoney(
+                        Math.abs(effectiveNetResult),
+                        hideValues
+                      )} + Retirada Crystian`
+                    : isHistoricalFallback
+                      ? 'Consolidado (Liquido_Total)'
+                      : savedClosing && cycleLocked
+                        ? 'Consolidado no fechamento'
+                        : 'Entradas (Inter) − Compras/Custos'}
                 </p>
+                {currentCycleRetiradaCrystian > 0 && (
+                  <p className="text-[11px] font-medium text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5 mt-2 num-value">
+                    Inclui retirada p/ Crystian:{' '}
+                    <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(currentCycleRetiradaCrystian, hideValues)}
+                    </strong>{' '}
+                    • Caixa operacional limpo:{' '}
+                    <strong
+                      className={
+                        operacionalLimpoNetResult >= 0
+                          ? 'text-[#047857] dark:text-[#10B981]'
+                          : 'text-[#B91C1C] dark:text-[#EF4444]'
+                      }
+                    >
+                      {operacionalLimpoNetResult < 0 ? '− ' : ''}
+                      {formatMoney(Math.abs(operacionalLimpoNetResult), hideValues)}
+                    </strong>
+                  </p>
+                )}
               </div>
               <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
                 <span className="text-[#475569] dark:text-[#94A3B8]">
@@ -2104,6 +2189,7 @@ export function FluxoCaixaTab({
       <BusinessAnalysisCard
         db={db}
         hideValues={hideValues}
+        cashViewMode={cashViewMode}
         onSelectCompetencia={onChangeCompetencia}
       />
 
@@ -2114,6 +2200,7 @@ export function FluxoCaixaTab({
         onSelectCompetencia={onChangeCompetencia}
         theme={theme}
         hideValues={hideValues}
+        cashViewMode={cashViewMode}
       />
 
         </>

@@ -9,13 +9,14 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { LocalFinanceDB } from '../types/finance';
+import type { HistoricalCashViewMode, LocalFinanceDB } from '../types/finance';
 import { computeHistoricalBusinessAnalysis } from '../storage/localDb';
 import { formatCompetenciaShort, formatMoney } from '../utils/format';
 
 interface BusinessAnalysisCardProps {
   db: LocalFinanceDB;
   hideValues: boolean;
+  cashViewMode?: HistoricalCashViewMode;
   onSelectCompetencia?: (comp: string) => void;
 }
 
@@ -34,9 +35,13 @@ function formatSignedDelta(
 export function BusinessAnalysisCard({
   db,
   hideValues,
+  cashViewMode = 'caixa_real',
   onSelectCompetencia,
 }: BusinessAnalysisCardProps) {
-  const analysis = useMemo(() => computeHistoricalBusinessAnalysis(db), [db]);
+  const analysis = useMemo(
+    () => computeHistoricalBusinessAnalysis(db, cashViewMode),
+    [db, cashViewMode]
+  );
 
   if (analysis.totalCycles === 0) {
     return (
@@ -91,12 +96,20 @@ export function BusinessAnalysisCard({
             <strong>
               {analysis.latestCycle ? formatCompetenciaShort(analysis.latestCycle) : '—'}
             </strong>{' '}
-            ({analysis.totalCycles} ciclo(s) consolidados de Historico_Fechamento)
+            ({analysis.totalCycles} ciclo(s) consolidados de Historico_Fechamento
+            {cashViewMode === 'operacional_limpa' ? ' · Operacional Limpa (sem Crystian)' : ''})
           </p>
         </div>
-        <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-          Base receita: {analysis.growthBasisLabel}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {cashViewMode === 'operacional_limpa' && (
+            <span className="px-2 py-0.5 rounded-md bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] text-[10px] font-bold">
+              Operacional Limpa (sem Crystian)
+            </span>
+          )}
+          <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+            Base receita: {analysis.growthBasisLabel}
+          </span>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">

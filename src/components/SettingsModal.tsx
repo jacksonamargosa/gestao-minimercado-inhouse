@@ -57,11 +57,12 @@ import {
 import { CategoryManagerSection } from './CategoryManagerSection';
 import {
   clampDay,
-  exportDBToJSON,
+  createDatedBackupSnapshot,
   exportTransactionsToCSV,
   getAllCards,
   getCardActiveFutureInstallmentsCount,
 } from '../storage/localDb';
+import { downloadDatedExcelBackup } from '../utils/backupWorkbook';
 import {
   formatCompetenciaShort,
   formatISOToBR,
@@ -1572,29 +1573,46 @@ export function SettingsModal({
           </section>
           )}
 
-          {/* 6. Exportar / Importar Backup Local (EXCLUSIVO MASTER) */}
+          {/* 6. Backup & Exportação (Todo o Período) — EXCLUSIVO MASTER */}
           {isMasterView && (
           <section className="space-y-3 pt-4 border-t border-[#E2E8F0] dark:border-[#243044]">
-            <h3 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Backup local (JSON / CSV)
-            </h3>
+            <div>
+              <h3 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                <FileSpreadsheet className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
+                <span>Backup & Exportação (Todo o Período)</span>
+              </h3>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                Exporta todo o histórico consolidado, lançamentos de cartões, entradas e
+                configurações (exclusivo Master).
+              </p>
+            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <button
                 type="button"
                 onClick={() => {
-                  const dateTag = new Date().toISOString().slice(0, 10);
-                  triggerFileDownload(
-                    `backup-minimercado-inhouse-${dateTag}.json`,
-                    exportDBToJSON(db),
-                    'application/json'
-                  );
-                  onNotify('Backup completo (.json) exportado.');
+                  const { filename } = downloadDatedExcelBackup(db);
+                  onNotify(`Backup Excel 4 abas "${filename}" salvo no dispositivo.`);
                 }}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold transition-colors"
+                title="Baixar snapshot Excel com 4 abas fixas (Historico_Fechamento, Lancamentos_Saidas, Lancamentos_Entradas, Config_Cartoes_Backup)"
               >
-                <Download className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-                <span>Exportar JSON</span>
+                <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                <span>Backup Excel (4 abas)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const snap = createDatedBackupSnapshot(db);
+                  triggerFileDownload(snap.filename, snap.json, 'application/json');
+                  onNotify(`Backup completo "${snap.filename}" exportado.`);
+                }}
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#F4F6F8] dark:bg-[#0B0F17] text-xs font-bold text-[#047857] dark:text-[#10B981] hover:bg-[#047857]/10 transition-colors"
+                title="Baixar cópia técnica completa em JSON"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>Backup JSON</span>
               </button>
 
               <button
@@ -1608,9 +1626,9 @@ export function SettingsModal({
                   );
                   onNotify('Planilha de lançamentos (.csv) exportada.');
                 }}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8] transition-colors"
               >
-                <Download className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
+                <Download className="w-4 h-4 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
                 <span>Exportar CSV</span>
               </button>
             </div>

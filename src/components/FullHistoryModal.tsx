@@ -11,7 +11,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { HistoricalClosingSummary, LocalFinanceDB } from '../types/finance';
+import type {
+  HistoricalCashViewMode,
+  HistoricalClosingSummary,
+  LocalFinanceDB,
+} from '../types/finance';
 import {
   computePartnership7030Split,
   getConsolidatedHistoricalSeries,
@@ -27,6 +31,8 @@ interface FullHistoryModalProps {
   selectedCompetencia: string;
   hideValues: boolean;
   isMaster?: boolean;
+  cashViewMode?: HistoricalCashViewMode;
+  onChangeCashViewMode?: (mode: HistoricalCashViewMode) => void;
   onSelectCompetencia: (comp: string) => void;
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
@@ -75,6 +81,8 @@ export function FullHistoryModal({
   selectedCompetencia,
   hideValues,
   isMaster = false,
+  cashViewMode: controlledCashViewMode,
+  onChangeCashViewMode,
   onSelectCompetencia,
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
@@ -82,6 +90,12 @@ export function FullHistoryModal({
 }: FullHistoryModalProps) {
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>('todos');
   const [searchQuery, setSearchQuery] = useState('');
+  const [localCashViewMode, setLocalCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
+  const cashViewMode = controlledCashViewMode ?? localCashViewMode;
+  const setCashViewMode = (mode: HistoricalCashViewMode) => {
+    setLocalCashViewMode(mode);
+    onChangeCashViewMode?.(mode);
+  };
 
   // Edit modal state
   const [editingPoint, setEditingPoint] = useState<HistoricalCyclePoint | null>(null);
@@ -91,6 +105,7 @@ export function FullHistoryModal({
   const [editCompromissos, setEditCompromissos] = useState('');
   const [editLiquido, setEditLiquido] = useState('');
   const [editLiquidoManual, setEditLiquidoManual] = useState(false);
+  const [editRetiradaCrystian, setEditRetiradaCrystian] = useState('');
   const [editObservacoes, setEditObservacoes] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
@@ -104,7 +119,10 @@ export function FullHistoryModal({
     isMaster && onSaveHistoricalCycle && onDeleteHistoricalCycle
   );
 
-  const allSeries = useMemo(() => getConsolidatedHistoricalSeries(db), [db]);
+  const allSeries = useMemo(
+    () => getConsolidatedHistoricalSeries(db, cashViewMode),
+    [db, cashViewMode]
+  );
 
   const counts = useMemo(() => {
     let legado = 0;
@@ -143,17 +161,20 @@ export function FullHistoryModal({
     let debitos = 0;
     let saldo = 0;
     let repasse30 = 0;
+    let retiradaCrystianTotal = 0;
     for (const pt of filteredRows) {
       entradas += pt.entradasInter;
       debitos += pt.debitos;
       saldo += pt.saldoLiquido;
       repasse30 += pt.partnershipRepasse30 ?? 0;
+      retiradaCrystianTotal += pt.retiradaCrystian;
     }
     return {
       entradas: Number(entradas.toFixed(2)),
       debitos: Number(debitos.toFixed(2)),
       saldo: Number(saldo.toFixed(2)),
       repasse30: Number(repasse30.toFixed(2)),
+      retiradaCrystianTotal: Number(retiradaCrystianTotal.toFixed(2)),
     };
   }, [filteredRows]);
 
@@ -164,7 +185,8 @@ export function FullHistoryModal({
     const venda = existing ? existing.vendaBrutaRefMesAnt : pt.vendaBruta;
     const entradas = existing ? existing.totalEntradasInter : pt.entradasInter;
     const compromissos = existing ? existing.totalCompromissos : pt.debitos;
-    const liquido = existing ? existing.liquidoTotal : pt.saldoLiquido;
+    const liquido = existing ? existing.liquidoTotal : pt.saldoLiquidoReal;
+    const crystian = existing?.retiradaInvestimentoCrystian ?? pt.retiradaCrystian ?? 0;
     const autoCalc = Number((entradas - compromissos).toFixed(2));
     const statusLower = (existing?.status || pt.status || '').toLowerCase();
     const normalizedStatus: 'Aberto' | 'Travado' =
@@ -177,6 +199,7 @@ export function FullHistoryModal({
     setEditCompromissos(formatInputMoney(compromissos));
     setEditLiquido(formatInputMoney(liquido));
     setEditLiquidoManual(Math.abs(liquido - autoCalc) > 0.01);
+    setEditRetiradaCrystian(formatInputMoney(crystian));
     setEditObservacoes(existing?.observacoes || db.monthlyClosings?.[pt.competencia]?.notes || '');
   };
 
@@ -208,6 +231,8 @@ export function FullHistoryModal({
   const parsedEditEntradas = parseSignedBRL(editEntradas);
   const parsedEditCompromissos = Math.max(0, parseSignedBRL(editCompromissos));
   const parsedEditLiquido = parseSignedBRL(editLiquido);
+  const parsedEditCrystian = Math.max(0, Math.abs(parseSignedBRL(editRetiradaCrystian)));
+  const parsedEditOperacionalLimpo = Number((parsedEditLiquido + parsedEditCrystian).toFixed(2));
   const editRule7030 = editingPoint
     ? computePartnership7030Split(editingPoint.competencia, parsedEditLiquido)
     : null;
@@ -250,6 +275,7 @@ export function FullHistoryModal({
         adiantamentosEvandro: existing?.adiantamentosEvandro ?? 0,
         semDistribuicaoDeficit: split.semDistribuicaoDeficit,
         observacoes: editObservacoes.trim() || undefined,
+        retiradaInvestimentoCrystian: Number(parsedEditCrystian.toFixed(2)),
         source: 'manual_history_edit',
       };
 
@@ -385,6 +411,50 @@ export function FullHistoryModal({
             </div>
           </div>
 
+          {/* Cash View Mode Toggle: Caixa Real vs Operacional Limpa (sem Crystian) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div
+              role="tablist"
+              aria-label="Modo de leitura do saldo histórico"
+              className="inline-flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={cashViewMode === 'caixa_real'}
+                onClick={() => setCashViewMode('caixa_real')}
+                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                  cashViewMode === 'caixa_real'
+                    ? 'bg-[#0057B8] text-white'
+                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                }`}
+              >
+                Caixa Real
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={cashViewMode === 'operacional_limpa'}
+                onClick={() => setCashViewMode('operacional_limpa')}
+                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                  cashViewMode === 'operacional_limpa'
+                    ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                }`}
+              >
+                Operacional Limpa (sem Crystian)
+              </button>
+            </div>
+            {filteredTotals.retiradaCrystianTotal > 0 && (
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] num-value">
+                Retirada p/ Crystian no recorte:{' '}
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(filteredTotals.retiradaCrystianTotal, hideValues)}
+                </strong>
+              </span>
+            )}
+          </div>
+
           {/* Filtered Summary Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] num-value">
             <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
@@ -411,7 +481,9 @@ export function FullHistoryModal({
             </div>
             <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
               <span className="block text-[10px] font-semibold text-[#64748B]">
-                Saldo Acumulado
+                {cashViewMode === 'operacional_limpa'
+                  ? 'Saldo Operacional Limpo'
+                  : 'Saldo Acumulado'}
               </span>
               <strong
                 className={`text-xs font-extrabold ${
@@ -485,7 +557,7 @@ export function FullHistoryModal({
                           </span>
                           {isActive && (
                             <span className="px-1.5 py-0.5 rounded bg-[#0057B8] text-white text-[9px] font-bold">
-                              Aberto
+                              Visualizando
                             </span>
                           )}
                         </div>
@@ -513,7 +585,14 @@ export function FullHistoryModal({
                             : 'text-[#B91C1C] dark:text-[#EF4444]'
                         }`}
                       >
-                        {formatMoney(pt.saldoLiquido, hideValues)}
+                        <div>{formatMoney(pt.saldoLiquido, hideValues)}</div>
+                        {pt.retiradaCrystian > 0 && (
+                          <div className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                            {cashViewMode === 'operacional_limpa'
+                              ? `Real: ${formatMoney(pt.saldoLiquidoReal, hideValues)}`
+                              : `Crystian: ${formatMoney(pt.retiradaCrystian, hideValues)}`}
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-2.5 text-right num-value text-[#475569] dark:text-[#CBD5E1]">
                         {pt.phase === 'parceria'
@@ -753,6 +832,33 @@ export function FullHistoryModal({
                     : 'Calculado automaticamente: Entradas − Compromissos'}
                 </p>
               </div>
+            </div>
+
+            {/* Retirada_Investimento_Crystian */}
+            <div>
+              <label
+                htmlFor="edit-hist-crystian"
+                className="block text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] mb-1"
+              >
+                Retirada_Investimento_Crystian (R$)
+              </label>
+              <input
+                id="edit-hist-crystian"
+                type="text"
+                inputMode="decimal"
+                value={editRetiradaCrystian}
+                onChange={(e) => setEditRetiradaCrystian(e.target.value)}
+                placeholder="0,00"
+                className="w-full min-h-[40px] px-3 rounded-xl bg-white dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#0057B8]"
+              />
+              <p className="text-[10px] text-[#64748B] mt-0.5 num-value">
+                {parsedEditCrystian > 0
+                  ? `Caixa operacional limpo (Liquido_Total + Crystian): ${formatMoney(
+                      parsedEditOperacionalLimpo,
+                      hideValues
+                    )} · não altera 70/30`
+                  : 'Opcional · usado apenas na visão Operacional Limpa (sem alterar 70/30)'}
+              </p>
             </div>
 
             {/* Automatic 70/30 Rule Preview */}

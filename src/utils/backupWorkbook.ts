@@ -51,6 +51,7 @@ export const HISTORICO_FECHAMENTO_HEADERS = [
   'Adiantamentos_Evandro',
   'Sem_Distribuicao_Deficit',
   'Observacoes',
+  'Retirada_Investimento_Crystian',
 ];
 
 export const LANCAMENTOS_SAIDAS_HEADERS = [
@@ -186,6 +187,7 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
         Number(histRec.adiantamentosEvandro.toFixed(2)),
         histRec.liquidoTotal <= 0 ? 'Sim' : 'Nao',
         histRec.observacoes || rec?.notes || '',
+        Number(Math.max(0, histRec.retiradaInvestimentoCrystian || 0).toFixed(2)),
       ]);
       continue;
     }
@@ -254,6 +256,7 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
       adiantamentos,
       isDeficit ? 'Sim' : 'Nao',
       obsParts.join(' | '),
+      Number(Math.max(0, histRec?.retiradaInvestimentoCrystian || 0).toFixed(2)),
     ]);
   }
 

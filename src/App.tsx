@@ -2784,6 +2784,10 @@ export default function App() {
           ? parsed.zeuRecoveries
           : prev.zeuRecoveries,
         monthlyClosings: parsed.monthlyClosings || prev.monthlyClosings,
+        historicoFechamento:
+          parsed.historicoFechamento && typeof parsed.historicoFechamento === 'object'
+            ? parsed.historicoFechamento
+            : prev.historicoFechamento,
         categories:
           Array.isArray(parsed.categories) && parsed.categories.length > 0
             ? parsed.categories

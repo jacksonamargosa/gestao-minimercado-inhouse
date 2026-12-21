@@ -1,6 +1,10 @@
 import { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, History } from 'lucide-react';
-import type { HistoricalClosingSummary, LocalFinanceDB } from '../types/finance';
+import type {
+  HistoricalCashViewMode,
+  HistoricalClosingSummary,
+  LocalFinanceDB,
+} from '../types/finance';
 import { getNavigableCycles } from '../storage/localDb';
 import { addMonthsToCompetencia } from '../utils/format';
 import { FullHistoryModal } from './FullHistoryModal';
@@ -11,6 +15,8 @@ interface CycleNavigationBarProps {
   onChangeCompetencia: (comp: string) => void;
   hideValues: boolean;
   isMaster?: boolean;
+  cashViewMode?: HistoricalCashViewMode;
+  onChangeCashViewMode?: (mode: HistoricalCashViewMode) => void;
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
 }
@@ -36,6 +42,8 @@ export function CycleNavigationBar({
   onChangeCompetencia,
   hideValues,
   isMaster = false,
+  cashViewMode,
+  onChangeCashViewMode,
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
 }: CycleNavigationBarProps) {
@@ -164,6 +172,8 @@ export function CycleNavigationBar({
         selectedCompetencia={selectedCompetencia}
         hideValues={hideValues}
         isMaster={isMaster}
+        cashViewMode={cashViewMode}
+        onChangeCashViewMode={onChangeCashViewMode}
         onSelectCompetencia={onChangeCompetencia}
         onSaveHistoricalCycle={onSaveHistoricalCycle}
         onDeleteHistoricalCycle={onDeleteHistoricalCycle}

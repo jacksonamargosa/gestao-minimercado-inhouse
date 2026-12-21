@@ -1904,6 +1904,22 @@ export async function pullFromGoogleSheets(
       const semDistribuicaoDeficit =
         deficitRaw === 'sim' || deficitRaw === 'true' || liquidoTotal <= 0;
       const observacoes = (getCell(row, ['observacoes', 'obs'], 17) || '').trim() || undefined;
+      const retiradaInvestimentoCrystian = Number(
+        Math.abs(
+          parseSheetNumber(
+            getCell(
+              row,
+              [
+                'retirada_investimento_crystian',
+                'retirada_crystian',
+                'investimento_crystian',
+                'crystian',
+              ],
+              18
+            )
+          )
+        ).toFixed(2)
+      );
       const dataFechamento = (getCell(row, ['data_fechamento'], 1) || '').trim() || undefined;
 
       const summary: HistoricalClosingSummary = {
@@ -1925,6 +1941,7 @@ export async function pullFromGoogleSheets(
         adiantamentosEvandro: Number(adiantamentosEvandro.toFixed(2)),
         semDistribuicaoDeficit,
         observacoes,
+        retiradaInvestimentoCrystian,
         source: 'sheets_historico',
       };
       mergedHistorico[ciclo] = summary;
@@ -2528,7 +2545,7 @@ export async function pushToGoogleSheets(
           `${SHEET_TABS.LANCAMENTOS}!A1:P10000`,
           `${SHEET_TABS.CONFIG}!A1:F2000`,
           `${SHEET_TABS.LIXEIRA}!A1:K5000`,
-          `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:R5000`,
+          `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:S5000`,
           `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS}!A1:O10000`,
           `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS}!A1:L5000`,
           `${STRUCTURED_BACKUP_TABS.CONFIG_CARTOES_BACKUP}!A1:F2000`,
@@ -2935,6 +2952,7 @@ export async function upsertHistoricoFechamentoRowBackground(
     Number(summary.adiantamentosEvandro.toFixed(2)),
     split7030.semDistribuicaoDeficit ? 'Sim' : 'Nao',
     summary.observacoes || '',
+    Number(Math.max(0, summary.retiradaInvestimentoCrystian || 0).toFixed(2)),
   ];
 
   // Find existing row index (skipping header row 0 when recognized)
@@ -3015,6 +3033,16 @@ export async function upsertHistoricoFechamentoRowBackground(
     assignByKeys(['adiantamentos_evandro'], Number(summary.adiantamentosEvandro.toFixed(2)), 15);
     assignByKeys(['sem_distribuicao_deficit'], split7030.semDistribuicaoDeficit ? 'Sim' : 'Nao', 16);
     assignByKeys(['observacoes', 'obs'], summary.observacoes || '', 17);
+    assignByKeys(
+      [
+        'retirada_investimento_crystian',
+        'retirada_crystian',
+        'investimento_crystian',
+        'crystian',
+      ],
+      Number(Math.max(0, summary.retiradaInvestimentoCrystian || 0).toFixed(2)),
+      18
+    );
     rowValues = merged;
   }
 

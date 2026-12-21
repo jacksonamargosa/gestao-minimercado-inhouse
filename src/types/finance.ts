@@ -430,8 +430,11 @@ export interface HistoricalClosingSummary {
   adiantamentosEvandro: number; // Adiantamentos_Evandro
   semDistribuicaoDeficit: boolean; // Sem_Distribuicao_Deficit
   observacoes?: string;
+  retiradaInvestimentoCrystian?: number; // Retirada_Investimento_Crystian
   source?: 'sheets_historico' | 'monthly_closing' | 'manual_history_edit';
 }
+
+export type HistoricalCashViewMode = 'caixa_real' | 'operacional_limpa';
 
 export interface CycleHistoricoComparison {
   competencia: string;

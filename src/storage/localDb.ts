@@ -22,6 +22,7 @@ import {
   type EvandroReportSnapshot,
   type ExpenseCategory,
   type FinanceTransaction,
+  type HistoricalCashViewMode,
   type HistoricalClosingSummary,
   type InterTransferDuplicatePair,
   type InterTransferEntry,
@@ -4928,7 +4929,14 @@ export interface HistoricalCyclePoint {
   vendaBruta: number;
   entradasInter: number;
   debitos: number;
+  /** Active displayed net result (Liquido_Total in caixa_real, Liquido_Operacional in operacional_limpa) */
   saldoLiquido: number;
+  /** Real cash net result (Liquido_Total) */
+  saldoLiquidoReal: number;
+  /** Clean operational net result (Liquido_Total + Retirada_Investimento_Crystian) */
+  saldoOperacionalLimpo: number;
+  /** Retirada_Investimento_Crystian recorded in Historico_Fechamento */
+  retiradaCrystian: number;
   retidoLoja70: number;
   repasseEvandro30: number;
   /** Used in the 70/30 chart: only cycles >= 2026-03 (0 on deficit, null prior to partnership) */
@@ -5001,13 +5009,19 @@ export interface HistoricalBusinessAnalysis {
   parceriaLiquidoAcumulado: number;
   governanceAlertLevel: 'ok' | 'atencao' | 'critico';
   governanceRecommendation: string;
+  cashViewMode: HistoricalCashViewMode;
+  totalRetiradaCrystian: number;
+  crystianMonthsCount: number;
 }
 
 /**
  * Builds the unified chronological historical series combining Historico_Fechamento
  * (consolidated fallback for historical cycles) with live detailed cycles.
  */
-export function getConsolidatedHistoricalSeries(db: LocalFinanceDB): HistoricalCyclePoint[] {
+export function getConsolidatedHistoricalSeries(
+  db: LocalFinanceDB,
+  cashViewMode: HistoricalCashViewMode = 'caixa_real'
+): HistoricalCyclePoint[] {
   const cycleSet = new Set<string>();
   Object.keys(db.historicoFechamento || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && cycleSet.add(c));
   Object.keys(db.monthlyClosings || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && cycleSet.add(c));
@@ -5109,13 +5123,27 @@ export function getConsolidatedHistoricalSeries(db: LocalFinanceDB): HistoricalC
       status = locked ? 'Travado' : saved?.status || 'Aberto';
     }
 
+    const retiradaCrystian = Number(
+      Math.max(
+        0,
+        manualEditedRecord?.retiradaInvestimentoCrystian ??
+          db.historicoFechamento?.[comp]?.retiradaInvestimentoCrystian ??
+          0
+      ).toFixed(2)
+    );
+    const saldoLiquidoReal = Number(saldoLiquido.toFixed(2));
+    const saldoOperacionalLimpo = Number((saldoLiquidoReal + retiradaCrystian).toFixed(2));
+    const activeSaldoLiquido =
+      cashViewMode === 'operacional_limpa' ? saldoOperacionalLimpo : saldoLiquidoReal;
+
     // Skip completely zeroed future cycles that have no historical record
     const hasAnyValue =
       Math.abs(vendaBruta) > 0.005 ||
       Math.abs(entradasInter) > 0.005 ||
       Math.abs(debitos) > 0.005 ||
-      Math.abs(saldoLiquido) > 0.005;
-    if (!hasAnyValue && !fallback.record) continue;
+      Math.abs(saldoLiquidoReal) > 0.005 ||
+      Math.abs(retiradaCrystian) > 0.005;
+    if (!hasAnyValue && !fallback.record && !manualEditedRecord) continue;
 
     const isPartnership = comp >= PARTNERSHIP_START_COMPETENCIA;
     points.push({
@@ -5128,12 +5156,15 @@ export function getConsolidatedHistoricalSeries(db: LocalFinanceDB): HistoricalC
       vendaBruta: Number(vendaBruta.toFixed(2)),
       entradasInter: Number(entradasInter.toFixed(2)),
       debitos: Number(debitos.toFixed(2)),
-      saldoLiquido: Number(saldoLiquido.toFixed(2)),
+      saldoLiquido: activeSaldoLiquido,
+      saldoLiquidoReal,
+      saldoOperacionalLimpo,
+      retiradaCrystian,
       retidoLoja70: Number(retidoLoja70.toFixed(2)),
       repasseEvandro30: Number(repasseEvandro30.toFixed(2)),
-      partnershipNetProfit: isPartnership ? Number(saldoLiquido.toFixed(2)) : null,
+      partnershipNetProfit: isPartnership ? activeSaldoLiquido : null,
       partnershipRepasse30: isPartnership
-        ? saldoLiquido > 0
+        ? saldoLiquidoReal > 0
           ? Number(repasseEvandro30.toFixed(2))
           : 0
         : null,
@@ -5211,9 +5242,14 @@ function summarizePhase(
  * Executive business analysis dynamically calculated from Historico_Fechamento + active cycles.
  */
 export function computeHistoricalBusinessAnalysis(
-  db: LocalFinanceDB
+  db: LocalFinanceDB,
+  cashViewMode: HistoricalCashViewMode = 'caixa_real'
 ): HistoricalBusinessAnalysis {
-  const series = getConsolidatedHistoricalSeries(db);
+  const series = getConsolidatedHistoricalSeries(db, cashViewMode);
+  const totalRetiradaCrystian = Number(
+    series.reduce((acc, p) => acc + p.retiradaCrystian, 0).toFixed(2)
+  );
+  const crystianMonthsCount = series.filter((p) => p.retiradaCrystian > 0.005).length;
   const legadoItems = series.filter((p) => p.phase === 'legado');
   const preItems = series.filter((p) => p.phase === 'pre_parceria');
   const parceriaItems = series.filter((p) => p.phase === 'parceria');
@@ -5321,12 +5357,12 @@ export function computeHistoricalBusinessAnalysis(
   const positiveRatePct =
     series.length > 0 ? Number(((positiveMonthsCount / series.length) * 100).toFixed(1)) : 0;
 
-  // 4. 70/30 Governance Alert (Partnership >= 2026-03)
+  // 4. 70/30 Governance Alert (Partnership >= 2026-03) — 70/30 distribution stays strictly on real Liquido_Total
   const parceriaRepasses30Total = Number(
-    parceriaItems.reduce((acc, p) => acc + (p.saldoLiquido > 0 ? p.repasseEvandro30 : 0), 0).toFixed(2)
+    parceriaItems.reduce((acc, p) => acc + (p.saldoLiquidoReal > 0 ? p.repasseEvandro30 : 0), 0).toFixed(2)
   );
   const parceriaRetido70Total = Number(
-    parceriaItems.reduce((acc, p) => acc + (p.saldoLiquido > 0 ? p.retidoLoja70 : 0), 0).toFixed(2)
+    parceriaItems.reduce((acc, p) => acc + (p.saldoLiquidoReal > 0 ? p.retidoLoja70 : 0), 0).toFixed(2)
   );
   const parceriaDeficitItems = parceriaItems.filter((p) => p.saldoLiquido < -0.005);
   const parceriaDeficitsTotal = Number(
@@ -5386,6 +5422,9 @@ export function computeHistoricalBusinessAnalysis(
     parceriaLiquidoAcumulado,
     governanceAlertLevel,
     governanceRecommendation,
+    cashViewMode,
+    totalRetiradaCrystian,
+    crystianMonthsCount,
   };
 }
 

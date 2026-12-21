@@ -20,7 +20,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { PALETTE, type LocalFinanceDB } from '../types/finance';
+import { PALETTE, type HistoricalCashViewMode, type LocalFinanceDB } from '../types/finance';
 import {
   computeHistoricalBusinessAnalysis,
   PARTNERSHIP_START_COMPETENCIA,
@@ -40,6 +40,7 @@ interface HistoricalAnalyticsSectionProps {
   onSelectCompetencia: (comp: string) => void;
   theme: ThemeMode;
   hideValues: boolean;
+  cashViewMode?: HistoricalCashViewMode;
 }
 
 export function HistoricalAnalyticsSection({
@@ -48,11 +49,15 @@ export function HistoricalAnalyticsSection({
   onSelectCompetencia,
   theme,
   hideValues,
+  cashViewMode = 'caixa_real',
 }: HistoricalAnalyticsSectionProps) {
   const [viewMode, setViewMode] = useState<ChartViewMode>('conjunto');
   const colors = theme === 'dark' ? PALETTE.dark : PALETTE.light;
 
-  const analysis = useMemo(() => computeHistoricalBusinessAnalysis(db), [db]);
+  const analysis = useMemo(
+    () => computeHistoricalBusinessAnalysis(db, cashViewMode),
+    [db, cashViewMode]
+  );
 
   const series = analysis.series;
   const partnershipSeries = analysis.partnershipSeries;
@@ -99,15 +104,15 @@ export function HistoricalAnalyticsSection({
     return filtered.length > 0 ? filtered : analysis.years;
   }, [analysis.years]);
 
-  // 70/30 chart: ONLY cycles >= 2026-03, plotting Líquido Total vs. Repasse 30% (0 on deficit)
+  // 70/30 chart: ONLY cycles >= 2026-03, plotting active saldoLiquido vs. real Repasse 30% (0 on real deficit)
   const partnership7030ChartData = useMemo(
     () =>
       partnershipSeries.map((pt) => ({
         competencia: pt.competencia,
         label: pt.label,
         saldoLiquido: pt.saldoLiquido,
-        repasse30: pt.saldoLiquido > 0 ? pt.repasseEvandro30 : 0,
-        retido70: pt.saldoLiquido > 0 ? pt.retidoLoja70 : 0,
+        repasse30: pt.saldoLiquidoReal > 0 ? pt.repasseEvandro30 : 0,
+        retido70: pt.saldoLiquidoReal > 0 ? pt.retidoLoja70 : 0,
         isDeficit: pt.saldoLiquido <= 0,
       })),
     [partnershipSeries]
@@ -132,6 +137,9 @@ export function HistoricalAnalyticsSection({
             </h2>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {rangeSubtitle} · Corte da Parceria 70/30 em Mar/26
+              {cashViewMode === 'operacional_limpa'
+                ? ' · Modo Operacional Limpa (sem Crystian)'
+                : ''}
             </p>
           </div>
 
