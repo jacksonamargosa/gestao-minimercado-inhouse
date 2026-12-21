@@ -379,7 +379,7 @@ export function FluxoCaixaTab({
     setTrfStatus('pendente');
     setTrfCycleMismatchConfirmed(false);
     setTrfDate(
-      defaultOrigin === 'Shoppbud -> Inter'
+      defaultOrigin === 'Shoppbud -> Inter' || defaultOrigin === 'PWA InHouse -> Inter'
         ? `${selectedCompetencia}-01`
         : getTodayISO().slice(0, 7) === selectedCompetencia
           ? getTodayISO()
@@ -1037,6 +1037,15 @@ export function FluxoCaixaTab({
       {/* ======================================================================== */}
       {currentSubView === 'entradas' && (() => {
         const inflowChartData = [
+          ...(interSummary.pwaInhouseToInter > 0
+            ? [
+                {
+                  name: 'PWA InHouse → Inter',
+                  valor: interSummary.pwaInhouseToInter,
+                  fill: '#7C3AED',
+                },
+              ]
+            : []),
           {
             name: 'PagBank → Inter',
             valor: interSummary.pagbankToInter,
@@ -1100,6 +1109,16 @@ export function FluxoCaixaTab({
                 </div>
 
                 <div className="space-y-2 text-xs">
+                  {interSummary.pwaInhouseToInter > 0 && (
+                    <div className="flex items-center justify-between py-1.5 border-b border-[#E2E8F0] dark:border-[#243044]">
+                      <span className="text-[#475569] dark:text-[#94A3B8]">
+                        PWA InHouse (dia 01) → Inter
+                      </span>
+                      <strong className="num-value text-[#7C3AED] dark:text-[#A78BFA]">
+                        {formatMoney(interSummary.pwaInhouseToInter, hideValues)}
+                      </strong>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between py-1.5 border-b border-[#E2E8F0] dark:border-[#243044]">
                     <span className="text-[#475569] dark:text-[#94A3B8]">PagBank → Inter</span>
                     <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
@@ -2068,7 +2087,21 @@ export function FluxoCaixaTab({
         </div>
 
         {/* Summary Strip by Origin (Confirmed only) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+        <div
+          className={`grid grid-cols-1 ${
+            interSummary.pwaInhouseToInter > 0 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
+          } gap-2.5 text-xs`}
+        >
+          {interSummary.pwaInhouseToInter > 0 && (
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <p className="text-[#475569] dark:text-[#94A3B8]">
+                PWA InHouse (dia 01) → Inter
+              </p>
+              <p className="text-base font-extrabold num-value text-[#7C3AED] dark:text-[#A78BFA] mt-0.5">
+                {formatMoney(interSummary.pwaInhouseToInter, hideValues)}
+              </p>
+            </div>
+          )}
           <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
             <p className="text-[#475569] dark:text-[#94A3B8]">PagBank → Inter (confirmado)</p>
             <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
@@ -2906,11 +2939,13 @@ export function FluxoCaixaTab({
                   value={trfNote}
                   onChange={(e) => setTrfNote(e.target.value)}
                   placeholder={
-                    trfOrigin === 'Shoppbud -> Inter'
-                      ? 'Ex.: Resgate geral do dia 01'
-                      : trfOrigin === 'Zeu -> Inter'
-                        ? 'Ex.: Repasse Zeu quinzena 1'
-                        : 'Ex.: Transferência Pix PagBank'
+                    trfOrigin === 'PWA InHouse -> Inter'
+                      ? 'Ex.: Repasse PWA InHouse dia 01'
+                      : trfOrigin === 'Shoppbud -> Inter'
+                        ? 'Ex.: Resgate geral do dia 01'
+                        : trfOrigin === 'Zeu -> Inter'
+                          ? 'Ex.: Repasse Zeu quinzena 1'
+                          : 'Ex.: Transferência Pix PagBank'
                   }
                   className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm text-[#0F172A] dark:text-[#F8FAFC]"
                 />

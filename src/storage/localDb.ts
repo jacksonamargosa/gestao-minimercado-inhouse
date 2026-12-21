@@ -50,6 +50,7 @@ import {
   getTodayISO,
   normalizeToISODate,
 } from '../utils/format';
+import { saveDBToIndexedDB } from './indexedDbMirror';
 
 export const DB_STORAGE_KEY = 'inhouse_minimercado_db_v2';
 export const DEFAULT_MASTER_EMAIL = 'jacksonamargosa@gmail.com';
@@ -571,6 +572,7 @@ export function loadLocalDB(): LocalFinanceDB {
             competencia: t.competencia,
             date: normalizeToISODate(t.date) || `${t.competencia}-01`,
             origin:
+              t.origin === 'PWA InHouse -> Inter' ||
               t.origin === 'PagBank -> Inter' ||
               t.origin === 'Shoppbud -> Inter' ||
               t.origin === 'Zeu -> Inter'
@@ -697,6 +699,7 @@ export function saveLocalDB(db: LocalFinanceDB): void {
   } catch {
     // Ignore storage quota errors
   }
+  void saveDBToIndexedDB(db);
 }
 
 export function clampDay(day: unknown, fallback: number): number {
@@ -787,6 +790,44 @@ export function getTransactionCanonicalKey(tx: FinanceTransaction): string {
     installmentNumber: tx.installmentNumber,
     totalInstallments: tx.totalInstallments,
     amount: tx.amount,
+  });
+}
+
+/**
+ * Exact anti-duplicity key requested for card invoice imports & structured backup:
+ * Cartao|Data|Valor|Parcela (e.g. "cartao_atacadao|2026-11-28|150.00|1/1")
+ * Avoids false positives on purchases made on different days (e.g. 28/11 vs 22/11).
+ */
+export function buildExactAntiDuplicateKey(params: {
+  cardName?: string;
+  purchaseDate: string;
+  amount: number;
+  installmentNumber: number;
+  totalInstallments: number;
+}): string {
+  const normCard = (params.cardName || 'geral')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  const isoDate = normalizeToISODate(params.purchaseDate) || params.purchaseDate || '0000-00-00';
+  const valFixed = Math.abs(Number(params.amount) || 0).toFixed(2);
+  const instNum = Math.max(1, Math.round(params.installmentNumber || 1));
+  const instTotal = Math.max(instNum, Math.round(params.totalInstallments || 1));
+  return `${normCard}|${isoDate}|${valFixed}|${instNum}/${instTotal}`;
+}
+
+export function getTransactionAntiDuplicateKey(tx: FinanceTransaction): string {
+  if (tx.antiDuplicateKey && tx.antiDuplicateKey.includes('|')) {
+    return tx.antiDuplicateKey;
+  }
+  return buildExactAntiDuplicateKey({
+    cardName: tx.kind === 'cartao' ? tx.cardName || 'Cartão' : tx.paymentMethod,
+    purchaseDate: tx.purchaseDate,
+    amount: tx.amount,
+    installmentNumber: tx.installmentNumber,
+    totalInstallments: tx.totalInstallments,
   });
 }
 
@@ -1227,12 +1268,14 @@ export function createCardPurchaseTransactions(params: {
   inputAmount: number;
   totalInstallments: number;
   closingDay: number;
+  dueDay?: number;
   category?: ExpenseCategory;
   subcategory?: string;
   attachmentNote?: string;
   urgentRestock?: boolean;
   captureOrigin?: 'manual' | 'foto' | 'audio';
   createdBy?: string;
+  existingTransactions?: FinanceTransaction[];
 }): FinanceTransaction[] {
   const count = Math.max(1, Math.min(24, Math.round(params.totalInstallments)));
   const totalAmount =
@@ -1249,11 +1292,39 @@ export function createCardPurchaseTransactions(params: {
   const inferred = inferCategoryAndSubcategory(params.description.trim(), 'cartao');
   const resolvedCategory = params.category || inferred.category;
   const resolvedSubcategory = params.subcategory || inferred.subcategory;
+  const existingPool = params.existingTransactions || [];
+  const existingKeys = new Set(existingPool.map((tx) => getTransactionAntiDuplicateKey(tx)));
+  const existingCanonKeys = new Set(existingPool.map((tx) => getTransactionCanonicalKey(tx)));
+  const safeDueDay = clampDay(params.dueDay, 20);
+  const nowIso = new Date().toISOString();
 
-  return amounts.map((amount, idx) => {
+  const generated: FinanceTransaction[] = [];
+
+  amounts.forEach((amount, idx) => {
     const installmentNumber = idx + 1;
     const competencia = addMonthsToCompetencia(firstComp, idx);
-    return {
+    const antiDupKey = buildExactAntiDuplicateKey({
+      cardName: params.cardName,
+      purchaseDate: params.purchaseDate,
+      amount,
+      installmentNumber,
+      totalInstallments: count,
+    });
+    const canonKey = buildCanonicalKey({
+      cardName: params.cardName,
+      description: params.description.trim(),
+      amount,
+      competencia,
+      installmentNumber,
+      totalInstallments: count,
+    });
+
+    // For future installments (idx > 0), propagate ONLY months not yet created in the series
+    if (idx > 0 && (existingKeys.has(antiDupKey) || existingCanonKeys.has(canonKey))) {
+      return;
+    }
+
+    generated.push({
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
       kind: 'cartao',
@@ -1266,6 +1337,7 @@ export function createCardPurchaseTransactions(params: {
       attachmentNote: params.attachmentNote?.trim() || undefined,
       note: params.attachmentNote?.trim() || undefined,
       purchaseDate: params.purchaseDate,
+      invoiceDueDate: clampDateInCompetencia(competencia, safeDueDay),
       competencia,
       amount,
       paidAmount: 0,
@@ -1278,17 +1350,16 @@ export function createCardPurchaseTransactions(params: {
       projectedStatus: idx > 0 ? 'Previsto' : 'Realizado',
       createdBy: params.createdBy,
       source: 'manual',
+      importOrigin: 'Manual',
+      statementType: 'Debito',
+      antiDuplicateKey: antiDupKey,
+      importedAt: nowIso,
       captureOrigin: params.captureOrigin || 'manual',
-      fingerprint: buildCanonicalKey({
-        cardName: params.cardName,
-        description: params.description.trim(),
-        amount,
-        competencia,
-        installmentNumber,
-        totalInstallments: count,
-      }),
-    };
+      fingerprint: canonKey,
+    });
   });
+
+  return generated;
 }
 
 export function createFuelTransaction(params: {
@@ -1478,7 +1549,8 @@ export function buildTransactionsFromImportedInvoice(
   existingTransactions: FinanceTransaction[],
   includeCurrentStatementLine: boolean,
   createdBy?: string,
-  forceDuplicateIds?: Set<string>
+  forceDuplicateIds?: Set<string>,
+  importOrigin: 'PDF' | 'XLSX' | 'CSV' | 'Manual' = 'PDF'
 ): {
   transactions: FinanceTransaction[];
   skippedDuplicates: number;
@@ -1486,14 +1558,16 @@ export function buildTransactionsFromImportedInvoice(
 } {
   const created: FinanceTransaction[] = [];
   const workingPool: FinanceTransaction[] = [...existingTransactions];
+  const existingExactKeys = new Set(workingPool.map((tx) => getTransactionAntiDuplicateKey(tx)));
   let skippedDuplicates = 0;
   let projectedFutureCount = 0;
+  const nowIso = new Date().toISOString();
 
   for (const item of items) {
     if (!item.selected) continue;
 
-    // Never import credits/payments as purchases even if somehow toggled accidentally unless user explicitly selected
-    const isForced = Boolean(forceDuplicateIds?.has(item.tempId));
+    // Never import non-debit items (credits/discounts/saldo anterior) unless explicitly selected
+    const isForced = Boolean(item.forceImportDuplicate || forceDuplicateIds?.has(item.tempId));
     if (item.isDuplicate && !isForced) {
       skippedDuplicates += 1;
       continue;
@@ -1508,11 +1582,28 @@ export function buildTransactionsFromImportedInvoice(
       ? item.currentInstallment
       : item.currentInstallment + 1;
 
+    const statementType: FinanceTransaction['statementType'] =
+      item.category === 'credito_pagamento' || item.category === 'desconto'
+        ? 'Credito/Pagamento'
+        : item.category === 'saldo_anterior'
+          ? 'Saldo_Anterior'
+          : item.category === 'encargo' || item.category === 'tarifa_anuidade'
+            ? 'Encargo'
+            : 'Debito';
+
     // If k === n (last installment) and includeCurrentStatementLine is false, loop runs 0 times
     for (let k = startIdx; k <= item.totalInstallments; k += 1) {
       const monthOffset = k - item.currentInstallment;
       const competencia = addMonthsToCompetencia(item.invoiceCompetencia, monthOffset);
       const isFuture = k > item.currentInstallment;
+
+      const exactKey = buildExactAntiDuplicateKey({
+        cardName: item.cardName,
+        purchaseDate: item.purchaseDate,
+        amount: item.installmentAmount,
+        installmentNumber: k,
+        totalInstallments: item.totalInstallments,
+      });
 
       const canonicalKey = buildCanonicalKey({
         cardName: item.cardName,
@@ -1523,23 +1614,34 @@ export function buildTransactionsFromImportedInvoice(
         amount: item.installmentAmount,
       });
 
-      const dupCheck = findDuplicateTransaction(
-        {
-          cardName: item.cardName,
-          competencia,
-          purchaseDate: item.purchaseDate,
-          description: item.description,
-          installmentNumber: k,
-          totalInstallments: item.totalInstallments,
-          amount: item.installmentAmount,
-        },
-        workingPool
-      );
+      const exactExists = existingExactKeys.has(exactKey);
+      const futureDupCheck = isFuture
+        ? findDuplicateTransaction(
+            {
+              cardName: item.cardName,
+              competencia,
+              purchaseDate: item.purchaseDate,
+              description: item.description,
+              installmentNumber: k,
+              totalInstallments: item.totalInstallments,
+              amount: item.installmentAmount,
+            },
+            workingPool
+          )
+        : null;
 
       // For future installments (k+1..n), ALWAYS block duplicates even if current line was forced
-      if (dupCheck && (isFuture || !isForced)) {
+      if ((exactExists || futureDupCheck) && (isFuture || !isForced)) {
         skippedDuplicates += 1;
         continue;
+      }
+
+      const noteParts: string[] = [];
+      if (item.cardMask) noteParts.push(`Cartão ${item.cardMask}`);
+      if (isForced && !isFuture) {
+        noteParts.push(
+          `[Importado mesmo assim em ${formatISOToBR(nowIso.slice(0, 10))} — chave ${exactKey}]`
+        );
       }
 
       const tx: FinanceTransaction = {
@@ -1553,8 +1655,9 @@ export function buildTransactionsFromImportedInvoice(
         cardName: item.cardName,
         paymentMethod: 'Crédito',
         description: item.description,
-        note: item.cardMask ? `Cartão ${item.cardMask}` : undefined,
+        note: noteParts.length > 0 ? noteParts.join(' · ') : undefined,
         purchaseDate: item.purchaseDate,
+        invoiceDueDate: item.dueDate,
         competencia,
         amount: Number(item.installmentAmount.toFixed(2)),
         paidAmount: 0,
@@ -1566,11 +1669,16 @@ export function buildTransactionsFromImportedInvoice(
         projectedStatus: isFuture ? 'Previsto' : 'Realizado',
         createdBy,
         source: 'import',
+        importOrigin,
+        statementType,
+        antiDuplicateKey: exactKey,
+        importedAt: nowIso,
         fingerprint: canonicalKey,
       };
 
       created.push(tx);
       workingPool.push(tx);
+      existingExactKeys.add(exactKey);
       if (isFuture) projectedFutureCount += 1;
     }
   }
@@ -3190,6 +3298,9 @@ export interface InterCashSummary {
   confirmedTransfers: InterTransferEntry[];
   pendingCount: number;
   pendingTotalGross: number;
+  pendingZeuCount: number;
+  pendingZeuGross: number;
+  pwaInhouseToInter: number;
   pagbankToInter: number;
   shoppbudToInter: number;
   zeuGrossToInter: number;
@@ -3198,7 +3309,7 @@ export interface InterCashSummary {
   zeuSurplus30: number;
   zeuNetCompany80: number;
   interGrossDeposited: number;
-  interTotalAvailable: number; // PagBank->Inter + Shoppbud->Inter + Zeu 80% empresa (apenas entradas CONFIRMADAS)
+  interTotalAvailable: number; // PWA InHouse->Inter + PagBank->Inter + Shoppbud->Inter + Zeu 80% empresa (apenas entradas CONFIRMADAS)
   shoppbudPendingWithdrawal: number; // Disponível no Shoppbud ainda não sacado para o Inter
   pagbankPendingTransfer: number; // Saldo PagBank ainda não transferido para o Inter
   totalCycleCashAvailable: number; // Inter confirmado + pendências a sacar/transferir
@@ -3220,19 +3331,27 @@ export function computeInterCashSummary(
   const pendingTotalGross = Number(
     pendingTransfers.reduce((acc, t) => acc + (Number(t.grossAmount) || 0), 0).toFixed(2)
   );
+  const pendingZeuList = pendingTransfers.filter((t) => t.origin === 'Zeu -> Inter');
+  const pendingZeuCount = pendingZeuList.length;
+  const pendingZeuGross = Number(
+    pendingZeuList.reduce((acc, t) => acc + (Number(t.grossAmount) || 0), 0).toFixed(2)
+  );
   const latestCheckpoint = getLatestCheckpointForCompetencia(db, competencia);
   const savedClosing = db.monthlyClosings?.[competencia];
 
+  let pwaInhouseToInter = 0;
   let pagbankToInter = 0;
   let shoppbudToInter = 0;
   let zeuGrossToInter = 0;
 
   for (const t of confirmedTransfers) {
-    if (t.origin === 'PagBank -> Inter') pagbankToInter += t.grossAmount;
+    if (t.origin === 'PWA InHouse -> Inter') pwaInhouseToInter += t.grossAmount;
+    else if (t.origin === 'PagBank -> Inter') pagbankToInter += t.grossAmount;
     else if (t.origin === 'Shoppbud -> Inter') shoppbudToInter += t.grossAmount;
     else if (t.origin === 'Zeu -> Inter') zeuGrossToInter += t.grossAmount;
   }
 
+  pwaInhouseToInter = Number(pwaInhouseToInter.toFixed(2));
   pagbankToInter = Number(pagbankToInter.toFixed(2));
   shoppbudToInter = Number(shoppbudToInter.toFixed(2));
   zeuGrossToInter = Number(zeuGrossToInter.toFixed(2));
@@ -3241,10 +3360,10 @@ export function computeInterCashSummary(
   const zeuNetCompany80 = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
 
   const interGrossDeposited = Number(
-    (pagbankToInter + shoppbudToInter + zeuGrossToInter).toFixed(2)
+    (pwaInhouseToInter + pagbankToInter + shoppbudToInter + zeuGrossToInter).toFixed(2)
   );
   const interTotalAvailable = Number(
-    (pagbankToInter + shoppbudToInter + zeuNetCompany80).toFixed(2)
+    (pwaInhouseToInter + pagbankToInter + shoppbudToInter + zeuNetCompany80).toFixed(2)
   );
 
   const grossSalesShoppbud = Number(
@@ -3342,6 +3461,9 @@ export function computeInterCashSummary(
     confirmedTransfers,
     pendingCount: pendingTransfers.length,
     pendingTotalGross,
+    pendingZeuCount,
+    pendingZeuGross,
+    pwaInhouseToInter,
     pagbankToInter,
     shoppbudToInter,
     zeuGrossToInter,
@@ -3522,62 +3644,78 @@ export function computeMasterEvolutionSeries(
 
 export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'whatsappText'>): string {
   const periodTitle = formatCompetenciaLong(snap.competencia);
+  const salesComp = snap.salesCompetencia || addMonthsToCompetencia(snap.competencia, -1);
+  const salesPeriodTitle = formatCompetenciaLong(salesComp);
   const emittedBR = formatISOToBR(snap.emittedAt.slice(0, 10));
   const hasProfit = snap.netProfit > 0;
+  const pwaEntry = snap.pwaInhouseEntry || 0;
 
   const lines: string[] = [
     `📊 *Prestação de Contas — InHouse Palm Ville*`,
-    `🗓️ Ciclo: *${periodTitle}* (${snap.status})`,
+    `🗓️ Ciclo de Caixa/Pagamentos: *${periodTitle}* (${snap.status})`,
+    `📌 *Referência / Defasagem:* Venda bruta, Retenção e Entradas refletem as vendas de *${salesPeriodTitle}* (repasse do mês anterior entrando no caixa de ${periodTitle}).`,
     `📅 Emissão: ${emittedBR}`,
     ``,
-    `💰 *Resumo Financeiro*`,
-    `• Venda bruta (Shoppbud): *${formatBRL(snap.grossSalesShoppbud)}*`,
-    `• Retenção Shoppbud: ${snap.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`,
-    `• Entradas no Inter (Shoppbud + PagBank): *${formatBRL(snap.interShoppbudPlusPagbank)}*`,
-    `  ◦ Shoppbud → Inter: ${formatBRL(snap.shoppbudEntry)}`,
-    `  ◦ PagBank → Inter: ${formatBRL(snap.pagbankEntry)}`,
+    `💰 *Entradas no Banco Inter & Referência*`,
+    `• Venda bruta (ref. ${salesPeriodTitle} / Shoppbud): *${formatBRL(snap.grossSalesShoppbud)}*`,
+    `• Retenção Shoppbud (ref. ${salesPeriodTitle}): ${snap.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`,
+    `• Entradas principais no Inter: *${formatBRL(snap.interShoppbudPlusPagbank)}*`,
   ];
+
+  if (pwaEntry > 0) {
+    lines.push(`  ◦ PWA InHouse (dia 01) → Inter: ${formatBRL(pwaEntry)}`);
+  }
+  lines.push(
+    `  ◦ Shoppbud → Inter: ${formatBRL(snap.shoppbudEntry)}`,
+    `  ◦ PagBank → Inter: ${formatBRL(snap.pagbankEntry)}`
+  );
 
   if (snap.zeuGross > 0) {
     lines.push(
-      `• Bloco Zeu (Bruto ${formatBRL(snap.zeuGross)}):`,
+      `• Bloco Zeu confirmado (Bruto ${formatBRL(snap.zeuGross)}):`,
       `  ◦ 50% Reposição (empresa): ${formatBRL(snap.zeuRestock50)}`,
       `  ◦ 20% Comissão Zeu: ${formatBRL(snap.zeuCommission20)}`,
-      `  ◦ 30% Líquido p/ resultado: ${formatBRL(snap.zeuSurplus30)}`
+      `  ◦ 30% Saldo p/ o mês (caixa): ${formatBRL(snap.zeuSurplus30)}`
     );
   } else {
-    lines.push(`• Bloco Zeu: R$ 0,00`);
+    lines.push(`• Bloco Zeu confirmado: R$ 0,00`);
   }
 
   lines.push(
-    `• Compromissos / Despesas do ciclo: *${formatBRL(snap.totalCommitments)}* (Pago: ${formatBRL(snap.totalPaid)} | Pendente: ${formatBRL(snap.totalPending)})`,
-    `• *Resultado líquido do ciclo:* *${formatBRL(snap.netProfit)}*`,
+    ``,
+    `🧾 *Compromissos & Resultado*`,
+    `• Compromissos / Saídas do ciclo: *${formatBRL(snap.totalCommitments)}* (Pago: ${formatBRL(snap.totalPaid)} | Pendente: ${formatBRL(snap.totalPending)})`,
+    `• *Líquido Total do ciclo:* *${formatBRL(snap.netProfit)}*`,
     ``,
     `🤝 *Divisão 70/30 e Pró-labore*`
   );
 
   if (!hasProfit) {
     lines.push(
-      `• ⚠️ *Sem lucro no mês — pró-labore R$ 0,00*`,
-      `• 70% InHouse Palm Ville: R$ 0,00`,
+      `• ⚠️ *Sem distribuição por déficit (Líquido ≤ R$ 0,00) — pró-labore R$ 0,00*`,
+      `• 70% Loja (InHouse Palm Ville): R$ 0,00`,
       `• 30% Evandro: R$ 0,00`
     );
   } else {
     lines.push(
-      `• 70% InHouse Palm Ville: *${formatBRL(snap.masterShare70)}*`,
+      `• 70% Loja (InHouse Palm Ville): *${formatBRL(snap.masterShare70)}*`,
       `• 30% Evandro (Pró-labore): *${formatBRL(snap.evandroShare30)}*`
     );
   }
 
   if (snap.evandroAdvances > 0) {
-    lines.push(`• (−) Adiantamentos / acertos já pagos: ${formatBRL(snap.evandroAdvances)}`);
+    lines.push(
+      `• (−) Adiantamentos / acertos já pagos ao Evandro (registrado à parte): ${formatBRL(snap.evandroAdvances)}`
+    );
   }
   lines.push(`• ✅ *Valor final a receber (Evandro):* *${formatBRL(snap.evandroFinalToReceive)}*`);
 
   lines.push(
     ``,
     `🛒 *Operacional*`,
-    `• Teto de Compras (Reposição): ${formatBRL(snap.restockUsed)} usado de ${formatBRL(snap.restockCeilingActive)} (${snap.restockPctUsed}% · Disponível: ${formatBRL(snap.restockAvailable)})`,
+    snap.restockCeilingActive > 0
+      ? `• Teto de Compras (Reposição): ${formatBRL(snap.restockUsed)} usado de ${formatBRL(snap.restockCeilingActive)} (${snap.restockPctUsed}% · Disponível: ${formatBRL(snap.restockAvailable)})`
+      : `• Teto de Compras (Reposição): Usado ${formatBRL(snap.restockUsed)} (Aguardando definição do teto)`,
     `• Cartão Evandro: *${formatBRL(snap.evandroCardTotal)}* (Combustível e Deslocamento: ${formatBRL(snap.evandroCardFuel)} | Outras compras: ${formatBRL(snap.evandroCardSporadic)})`
   );
 
@@ -3589,6 +3727,7 @@ export function buildEvandroAccountabilitySnapshot(
   competencia: string,
   overrides?: {
     grossSalesShoppbud?: number;
+    pwaInhouseEntry?: number;
     shoppbudEntry?: number;
     pagbankEntry?: number;
     zeuGross?: number;
@@ -3602,9 +3741,13 @@ export function buildEvandroAccountabilitySnapshot(
   const restock = computeRestockCeilingSummary(db, competencia);
   const savedClosing = db.monthlyClosings?.[competencia];
   const locked = isCycleLocked(db, competencia);
+  const salesCompetencia = savedClosing?.salesCompetencia || addMonthsToCompetencia(competencia, -1);
 
   const grossSalesShoppbud = Number(
     (overrides?.grossSalesShoppbud ?? inter.grossSalesShoppbud ?? savedClosing?.grossSales ?? 0).toFixed(2)
+  );
+  const pwaInhouseEntry = Number(
+    (overrides?.pwaInhouseEntry ?? inter.pwaInhouseToInter ?? savedClosing?.interPwaInhouseTotal ?? 0).toFixed(2)
   );
   const shoppbudEntry = Number(
     (
@@ -3622,7 +3765,7 @@ export function buildEvandroAccountabilitySnapshot(
         : inter.pagbankPendingTransfer)
     ).toFixed(2)
   );
-  const interShoppbudPlusPagbank = Number((shoppbudEntry + pagbankEntry).toFixed(2));
+  const interShoppbudPlusPagbank = Number((pwaInhouseEntry + shoppbudEntry + pagbankEntry).toFixed(2));
 
   // Pure Shoppbud retention: 1 - (Shoppbud entry / Venda Bruta Shoppbud)
   const shoppbudRetentionPct =
@@ -3630,14 +3773,13 @@ export function buildEvandroAccountabilitySnapshot(
       ? Number(((1 - shoppbudEntry / grossSalesShoppbud) * 100).toFixed(2))
       : 0;
 
+  // Bloco Zeu: only confirmed Inter inflows or explicitly justified closing adjustment
   const zeuGross = Number(
     (
       overrides?.zeuGross ??
-      Math.max(
-        inter.zeuGrossToInter,
-        savedClosing?.totalRecoveredByZeu || 0,
-        totals.zeuRecoveredMonthTotal
-      )
+      (savedClosing?.zeuManualAdjustmentReason?.trim()
+        ? savedClosing.extraRecoveredByZeu
+        : inter.zeuGrossToInter)
     ).toFixed(2)
   );
   const zeuSplit = computeZeuRecoverySplit(zeuGross);
@@ -3646,7 +3788,7 @@ export function buildEvandroAccountabilitySnapshot(
   const totalPaid = totals.totalPago;
   const totalPending = totals.faltaPagar;
 
-  // Company inflows: Shoppbud + PagBank + Zeu (50% Reposição + 30% Líquido)
+  // Company inflows: PWA InHouse + Shoppbud + PagBank + Zeu (50% Reposição + 30% Saldo)
   const totalCompanyInflows = Number(
     (interShoppbudPlusPagbank + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2)
   );
@@ -3668,11 +3810,13 @@ export function buildEvandroAccountabilitySnapshot(
   const last3Cycles = computeMasterEvolutionSeries(db, competencia, 3);
   const baseSnapshot: Omit<EvandroReportSnapshot, 'whatsappText'> = {
     competencia,
+    salesCompetencia,
     status: locked ? 'Consolidado' : 'Prévia',
     emittedAt: new Date().toISOString(),
     emittedBy: overrides?.emittedBy,
     grossSalesShoppbud,
     shoppbudRetentionPct,
+    pwaInhouseEntry,
     shoppbudEntry,
     pagbankEntry,
     interShoppbudPlusPagbank,
@@ -3684,6 +3828,7 @@ export function buildEvandroAccountabilitySnapshot(
     totalPaid,
     totalPending,
     netProfit,
+    semDistribuicaoDeficit: !hasProfit,
     masterShare70,
     evandroShare30,
     evandroAdvances,

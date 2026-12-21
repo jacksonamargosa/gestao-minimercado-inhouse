@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  FileSpreadsheet,
   Info,
   Lock,
   RefreshCw,
@@ -21,6 +22,7 @@ import type {
   LocalFinanceDB,
   MainTab,
   MonthlyClosingRecord,
+  SheetComparisonReport,
 } from '../types/finance';
 import {
   buildEvandroAccountabilitySnapshot,
@@ -46,6 +48,7 @@ import {
   formatMoney,
   parseBRL,
 } from '../utils/format';
+import { downloadDatedExcelBackup } from '../utils/backupWorkbook';
 import type { ThemeMode } from '../hooks/useTheme';
 import { CardsRecurringChart } from './CardsRecurringChart';
 import { CategoryManagerSection } from './CategoryManagerSection';
@@ -79,6 +82,7 @@ interface FechamentoConfigTabProps {
   }) => void;
   onOpenSyncModal: () => void;
   onOpenSettings: () => void;
+  onCompareWithSheets?: () => Promise<{ report?: SheetComparisonReport; error?: string }>;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -116,6 +120,7 @@ export function FechamentoConfigTab({
   onMigrateAndSaveCategories,
   onOpenSyncModal,
   onOpenSettings,
+  onCompareWithSheets,
   onNotify,
 }: FechamentoConfigTabProps) {
   const totals = useMemo(
@@ -157,6 +162,7 @@ export function FechamentoConfigTab({
   );
 
   const [grossInput, setGrossInput] = useState('');
+  const [pwaInhouseInput, setPwaInhouseInput] = useState('');
   const [shoppbudAvailInput, setShoppbudAvailInput] = useState('');
   const [pagbankInput, setPagbankInput] = useState('');
   const [extraZeuInput, setExtraZeuInput] = useState('');
@@ -171,6 +177,12 @@ export function FechamentoConfigTab({
   const [toleranceInput, setToleranceInput] = useState(() =>
     toleranceBRL.toFixed(2).replace('.', ',')
   );
+
+  // Quick App vs. Sheets (RESUMO / Pagamentos Mês) comparison state
+  const [compareReport, setCompareReport] = useState<SheetComparisonReport | null>(null);
+  const [isComparing, setIsComparing] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const [divergenceJustification, setDivergenceJustification] = useState('');
 
   useEffect(() => {
     setToleranceInput(toleranceBRL.toFixed(2).replace('.', ','));
@@ -194,6 +206,10 @@ export function FechamentoConfigTab({
       latestCheckpoint?.grossSalesShoppbud ??
       savedClosing?.grossSales ??
       0;
+    const pwaVal =
+      interSummary.pwaInhouseToInter > 0
+        ? interSummary.pwaInhouseToInter
+        : savedClosing?.interPwaInhouseTotal ?? 0;
     const shoppbudVal =
       interSummary.shoppbudToInter > 0
         ? interSummary.shoppbudToInter
@@ -216,17 +232,20 @@ export function FechamentoConfigTab({
       savedClosing?.evandroAdvances !== undefined ? savedClosing.evandroAdvances : autoAdvances;
 
     setGrossInput(gross > 0 ? gross.toFixed(2).replace('.', ',') : '');
+    setPwaInhouseInput(pwaVal > 0 ? pwaVal.toFixed(2).replace('.', ',') : '');
     setShoppbudAvailInput(shoppbudVal > 0 ? shoppbudVal.toFixed(2).replace('.', ',') : '');
     setPagbankInput(pagbankVal > 0 ? pagbankVal.toFixed(2).replace('.', ',') : '');
     setExtraZeuInput(zeuVal > 0 ? zeuVal.toFixed(2).replace('.', ',') : '');
     setZeuAdjustmentReason(savedClosing?.zeuManualAdjustmentReason || '');
     setAdvancesInput(advVal > 0 ? advVal.toFixed(2).replace('.', ',') : '');
     setNotesInput(savedClosing?.notes || '');
+    setDivergenceJustification(savedClosing?.sheetDivergenceJustification || '');
   }, [
     selectedCompetencia,
     latestCheckpoint,
     savedClosing,
     totals.faturamento,
+    interSummary.pwaInhouseToInter,
     interSummary.shoppbudToInter,
     interSummary.pagbankToInter,
     interSummary.zeuGrossToInter,
@@ -234,10 +253,11 @@ export function FechamentoConfigTab({
   ]);
 
   const grossSales = parseBRL(grossInput);
+  const pwaInhouseEntry = parseBRL(pwaInhouseInput);
   const shoppbudEntry = parseBRL(shoppbudAvailInput);
   const pagbankEntry = parseBRL(pagbankInput);
-  const netReceived = Number((shoppbudEntry + pagbankEntry).toFixed(2));
-  // Pure Shoppbud retention: 1 - (Shoppbud / Venda Bruta Shoppbud) — NEVER mixes PagBank or Zeu!
+  const netReceived = Number((pwaInhouseEntry + shoppbudEntry + pagbankEntry).toFixed(2));
+  // Pure Shoppbud retention: 1 - (Shoppbud / Venda Bruta Shoppbud) — NEVER mixes PagBank, PWA or Zeu!
   const shoppbudRetentionBRL = Number(Math.max(0, grossSales - shoppbudEntry).toFixed(2));
   const shoppbudRetentionPct =
     grossSales > 0 ? Number(((1 - shoppbudEntry / grossSales) * 100).toFixed(2)) : 0;
@@ -251,14 +271,68 @@ export function FechamentoConfigTab({
   const zeuSplit = computeZeuRecoverySplit(zeuGrossVal);
   const zeuNetCash = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
 
+  // Bloco 2: Explicit 4-part commitments breakdown (Fixas + Atacadão + Inter + Evandro)
+  const commitmentBreakdown = useMemo(() => {
+    let atacadao = 0;
+    let inter = 0;
+    let evandro = 0;
+    let outrosCartoes = 0;
+    for (const tx of cycleTxs) {
+      if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
+        const cn = (tx.cardName || '').toLowerCase();
+        if (cn.includes('atacad')) atacadao += tx.amount;
+        else if (cn.includes('inter')) inter += tx.amount;
+        else if (cn.includes('evandro')) evandro += tx.amount;
+        else outrosCartoes += tx.amount;
+      }
+    }
+    return {
+      fixasBoletosPix: totals.boletosPixFixosTotal,
+      atacadao: Number(atacadao.toFixed(2)),
+      inter: Number(inter.toFixed(2)),
+      evandro: Number(evandro.toFixed(2)),
+      outrosCartoes: Number(outrosCartoes.toFixed(2)),
+    };
+  }, [cycleTxs, totals.boletosPixFixosTotal]);
+
   const totalDespesasCiclo = totals.totalContasPagar;
   const totalEntradasLiquidas = Number((netReceived + zeuNetCash).toFixed(2));
   const netProfit = Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
   const hasProfit = netProfit > 0;
+  const semDistribuicaoDeficit = !hasProfit;
   const masterShare70 = hasProfit ? Number((netProfit * 0.7).toFixed(2)) : 0;
   const evandroShare30 = hasProfit ? Number((netProfit * 0.3).toFixed(2)) : 0;
   const evandroAdvances = Math.max(0, parseBRL(advancesInput));
   const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
+
+  // Quick App vs. Sheets divergence check
+  const hasSheetDivergence = Boolean(
+    compareReport &&
+      (compareReport.withinTolerance === false ||
+        compareReport.conflictsCount > 0 ||
+        Math.abs(compareReport.totalDiffBRL ?? (compareReport.appTxTotal - compareReport.sheetTxTotal)) >
+          (compareReport.toleranceBRL ?? toleranceBRL))
+  );
+  const lockBlockedByDivergence =
+    hasSheetDivergence && divergenceJustification.trim().length < 5;
+
+  const handleRunSheetCompare = async () => {
+    if (!onCompareWithSheets) return;
+    setIsComparing(true);
+    setCompareError(null);
+    try {
+      const res = await onCompareWithSheets();
+      if (res.error) {
+        setCompareError(res.error);
+      } else if (res.report) {
+        setCompareReport(res.report);
+      }
+    } catch {
+      setCompareError('Falha ao comparar com a planilha Google Sheets.');
+    } finally {
+      setIsComparing(false);
+    }
+  };
 
   const consolidationOriginInfo = useMemo(
     () =>
@@ -275,6 +349,7 @@ export function FechamentoConfigTab({
     () =>
       buildEvandroAccountabilitySnapshot(db, selectedCompetencia, {
         grossSalesShoppbud: grossSales,
+        pwaInhouseEntry,
         shoppbudEntry,
         pagbankEntry,
         zeuGross: zeuGrossVal,
@@ -286,6 +361,7 @@ export function FechamentoConfigTab({
       db,
       selectedCompetencia,
       grossSales,
+      pwaInhouseEntry,
       shoppbudEntry,
       pagbankEntry,
       zeuGrossVal,
@@ -298,7 +374,14 @@ export function FechamentoConfigTab({
   const handleSaveAndLock = (lockAfterSave: boolean) => {
     if (lockAfterSave && lockBlockedBySync) {
       onNotify(
-        'Sincronize com o Google Sheets ou faça o Backup em 1 clique (JSON) antes de fechar e travar o ciclo.',
+        'Sincronize com o Google Sheets ou faça o Backup em 1 clique antes de fechar e travar o ciclo.',
+        'warning'
+      );
+      return;
+    }
+    if (lockAfterSave && lockBlockedByDivergence) {
+      onNotify(
+        'Há divergência entre App e Planilha (RESUMO / Pagamentos Mês). Informe uma justificativa obrigatória (mín. 5 caracteres) antes de travar o ciclo.',
         'warning'
       );
       return;
@@ -327,6 +410,7 @@ export function FechamentoConfigTab({
       netReceived,
       shoppbudAvailable: Number(shoppbudEntry.toFixed(2)),
       pagbankBalance: Number(pagbankEntry.toFixed(2)),
+      interPwaInhouseTotal: Number(pwaInhouseEntry.toFixed(2)),
       interShoppbudTotal: interSummary.shoppbudToInter,
       interPagBankTotal: interSummary.pagbankToInter,
       interZeuGrossTotal: interSummary.zeuGrossToInter,
@@ -352,6 +436,11 @@ export function FechamentoConfigTab({
       evandroProLabore30: evandroShare30,
       evandroAdvances: Number(evandroAdvances.toFixed(2)),
       evandroFinalToReceive,
+      semDistribuicaoDeficit,
+      sheetDivergenceJustification:
+        hasSheetDivergence && divergenceJustification.trim()
+          ? divergenceJustification.trim()
+          : savedClosing?.sheetDivergenceJustification,
       consolidationOrigin: consolidationOriginInfo.origin,
       reopenHistory: savedClosing?.reopenHistory,
       cycleLocked: lockAfterSave ? true : cycleLocked,
@@ -389,11 +478,17 @@ export function FechamentoConfigTab({
     setToleranceInput(clamped.toFixed(2).replace('.', ','));
   };
 
-  const handleOneClickBackup = () => {
+  const handleOneClickExcelBackup = () => {
+    const { filename } = downloadDatedExcelBackup(db);
+    setLocalBackupDoneAt(new Date().toISOString());
+    onNotify(`Backup Excel 4 abas "${filename}" salvo no dispositivo.`);
+  };
+
+  const handleOneClickJsonBackup = () => {
     const snap = createDatedBackupSnapshot(db);
     downloadJson(snap.filename, snap.json);
     setLocalBackupDoneAt(new Date().toISOString());
-    onNotify(`Backup "${snap.filename}" salvo no dispositivo.`);
+    onNotify(`Backup JSON "${snap.filename}" salvo no dispositivo.`);
   };
 
   return (
@@ -428,14 +523,24 @@ export function FechamentoConfigTab({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleOneClickBackup}
+            onClick={handleOneClickExcelBackup}
             className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5"
+            title="Baixar snapshot Excel com 4 abas fixas (Historico_Fechamento, Lancamentos_Saidas, Lancamentos_Entradas, Config_Cartoes_Backup)"
           >
-            <Download className="w-4 h-4 shrink-0" />
-            <span>Backup em 1 clique</span>
+            <FileSpreadsheet className="w-4 h-4 shrink-0" />
+            <span>Backup Excel (4 abas)</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleOneClickJsonBackup}
+            className="min-h-[44px] px-3 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 text-xs font-bold text-[#047857] dark:text-[#10B981] inline-flex items-center gap-1.5 hover:bg-[#047857]/8"
+            title="Baixar cópia técnica em JSON"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>JSON</span>
           </button>
           <button
             type="button"
@@ -504,23 +609,23 @@ export function FechamentoConfigTab({
         </section>
       )}
 
-      {/* Cycle Consolidation + 70/30 Division */}
+      {/* Cycle Consolidation in 3 Clear Blocks + 70/30 Division + App vs Sheets Guard */}
       <div className="print:hidden grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Entradas no Inter & Retenção Shoppbud
+              Bloco 1 — Entradas no Inter (PWA InHouse + PagBank/Shoppbud + Zeu)
             </h2>
             {cycleLocked ? (
               <span className="inline-flex items-center gap-1 text-xs font-bold text-[#047857] dark:text-[#10B981]">
                 <Lock className="w-3.5 h-3.5" />
-                Ciclo Fechado
+                Ciclo Travado
               </span>
             ) : (
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
                 {closeWindowOpen
                   ? 'Janela de fechamento aberta (dia 30 / dia 1º+)'
-                  : 'Em andamento (trava oficial a partir do dia 30/dia 1º)'}
+                  : 'Ciclo aberto (trava oficial a partir do dia 30/dia 1º)'}
               </span>
             )}
           </div>
@@ -575,7 +680,7 @@ export function FechamentoConfigTab({
                   Entradas de caixa no ciclo (Inter) · {interSummary.confirmedTransfers.length}{' '}
                   confirmada(s)
                   {interSummary.pendingCount > 0
-                    ? ` · ${interSummary.pendingCount} pendente(s)`
+                    ? ` · ${interSummary.pendingCount} pendente(s) (fora do caixa)`
                     : ''}
                 </span>
                 <strong className="num-value text-[#047857] dark:text-[#10B981]">
@@ -622,10 +727,10 @@ export function FechamentoConfigTab({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Venda Bruta (Shoppbud)
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Venda Bruta (Ref. Mês Ant.)
               </span>
               <input
                 type="text"
@@ -634,13 +739,28 @@ export function FechamentoConfigTab({
                 value={grossInput}
                 onChange={(e) => setGrossInput(e.target.value)}
                 placeholder="R$ 0,00"
-                className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Shoppbud → Inter (ou disp.)
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                PWA InHouse (dia 01) → Inter
+              </span>
+              <input
+                type="text"
+                inputMode="decimal"
+                disabled={cycleLocked}
+                value={pwaInhouseInput}
+                onChange={(e) => setPwaInhouseInput(e.target.value)}
+                placeholder="R$ 0,00"
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Shoppbud → Inter
               </span>
               <input
                 type="text"
@@ -649,12 +769,12 @@ export function FechamentoConfigTab({
                 value={shoppbudAvailInput}
                 onChange={(e) => setShoppbudAvailInput(e.target.value)}
                 placeholder="R$ 0,00"
-                className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
                 PagBank → Inter
               </span>
               <input
@@ -664,15 +784,15 @@ export function FechamentoConfigTab({
                 value={pagbankInput}
                 onChange={(e) => setPagbankInput(e.target.value)}
                 placeholder="R$ 0,00"
-                className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
               />
             </label>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Zeu → Inter Bruto (50/20/30)
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Zeu Confirmado → Inter (50/20/30)
               </span>
               <input
                 type="text"
@@ -686,8 +806,8 @@ export function FechamentoConfigTab({
             </label>
 
             <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Adiantamentos / Acertos Evandro
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Adiantamentos Evandro (separado)
               </span>
               <input
                 type="text"
@@ -701,7 +821,7 @@ export function FechamentoConfigTab({
             </label>
 
             <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
                 Observações do fechamento
               </span>
               <input
@@ -715,12 +835,30 @@ export function FechamentoConfigTab({
             </label>
           </div>
 
+          {/* Pending Zeu Guard Notice */}
+          {interSummary.pendingZeuCount > 0 && (
+            <div className="rounded-xl bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/12 border border-[#B45309]/35 px-3 py-2 text-[11px] text-[#92400E] dark:text-[#FCD34D] flex items-center justify-between gap-2">
+              <span>
+                <strong>{interSummary.pendingZeuCount} repasse(s) Zeu pendente(s)</strong> (
+                {formatMoney(interSummary.pendingZeuGross, hideValues)}) — valores pendentes nunca
+                são somados ao caixa nem ao rateio 50/20/30 até confirmação no extrato.
+              </span>
+              <button
+                type="button"
+                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('fluxo'))}
+                className="font-bold underline shrink-0"
+              >
+                Conferir
+              </button>
+            </div>
+          )}
+
           {/* Mandatory reason when Zeu -> Inter Bruto is manually adjusted */}
           {isZeuManuallyAdjusted && (
             <div className="rounded-xl bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/12 border border-[#B45309]/40 dark:border-[#F59E0B]/40 p-3 space-y-2 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-bold text-[#92400E] dark:text-[#FBBF24]">
-                  Ajuste manual detectado no Zeu → Inter (Extrato real:{' '}
+                  Ajuste manual detectado no Zeu → Inter (Extrato confirmado:{' '}
                   {formatMoney(interSummary.zeuGrossToInter, hideValues)})
                 </span>
                 {!cycleLocked && (
@@ -736,13 +874,13 @@ export function FechamentoConfigTab({
                     }}
                     className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
                   >
-                    Usar somatório real do Inter
+                    Usar somatório confirmado do Inter
                   </button>
                 )}
               </div>
               <label className="block space-y-1">
                 <span className="text-[11px] font-semibold text-[#78350F] dark:text-[#FCD34D]">
-                  Motivo do ajuste manual do Zeu (obrigatório para salvar) *
+                  Motivo obrigatório do ajuste manual do Zeu *
                 </span>
                 <input
                   type="text"
@@ -760,7 +898,7 @@ export function FechamentoConfigTab({
           <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                Bloco Zeu no Fechamento (50% / 20% / 30%) · {confirmedZeuEntriesCount} repasse(s)
+                Bloco Zeu Confirmado (50% / 20% / 30%) · {confirmedZeuEntriesCount} repasse(s)
               </p>
               <button
                 type="button"
@@ -791,76 +929,104 @@ export function FechamentoConfigTab({
               </div>
             </div>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              Reflete automaticamente o somatório real dos repasses confirmados Zeu → Inter no ciclo.
-              Comissão Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00).
+              Rateio 50/20/30 aplicado somente sobre recuperações recebidas e confirmadas. Comissão
+              Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00).
             </p>
           </div>
 
+          {/* BLOCO 2: Compromissos / Saídas (Fixas + Atacadão + Inter + Evandro) */}
           <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 text-xs">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div>
-                <p className="text-[#475569] dark:text-[#94A3B8]">Inter (Shop. + PagB.)</p>
-                <p className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-                  {formatMoney(netReceived, hideValues)}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Bloco 2 — Compromissos / Saídas do Ciclo
+              </h3>
+              <span className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Pago:{' '}
+                <strong className="num-value text-[#047857] dark:text-[#10B981]">
+                  {formatMoney(totals.totalPago, hideValues)}
+                </strong>{' '}
+                · Pendente:{' '}
+                <strong className="num-value text-[#B45309] dark:text-[#F59E0B]">
+                  {formatMoney(totals.faltaPagar, hideValues)}
+                </strong>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5">
+                <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">Fixas / Boletos e Pix</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                  {formatMoney(commitmentBreakdown.fixasBoletosPix, hideValues)}
                 </p>
               </div>
-              <div>
-                <p className="text-[#475569] dark:text-[#94A3B8]">Ret. Shoppbud (pura)</p>
-                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5">
+                <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">Cartão Atacadão</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                  {formatMoney(commitmentBreakdown.atacadao, hideValues)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5">
+                <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">Cartão Inter</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                  {formatMoney(commitmentBreakdown.inter, hideValues)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5">
+                <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">Cartão Evandro</p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                  {formatMoney(commitmentBreakdown.evandro, hideValues)}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044] text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              <span>
+                Retenção Shoppbud (pura):{' '}
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
                   {grossSales > 0
                     ? hideValues
                       ? '••%'
                       : `${shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`
                     : 'Aguardando'}
-                </p>
-              </div>
-              <div>
-                <p className="text-[#475569] dark:text-[#94A3B8]">Cartões</p>
-                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                  {formatMoney(totals.totalCartoes, hideValues)}
-                </p>
-              </div>
-              <div>
-                <p className="text-[#475569] dark:text-[#94A3B8]">Boletos / Pix / Fixos</p>
-                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                  {formatMoney(totals.boletosPixFixosTotal, hideValues)}
-                </p>
-              </div>
+                </strong>
+              </span>
+              <span>
+                Origem Fixas:{' '}
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                  {totals.boletosOriginBreakdown.originSummaryText}
+                </strong>
+              </span>
             </div>
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
-              Origem Boletos/Pix/Fixos (mesmo total da aba Boletos e Pix):{' '}
-              <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                {totals.boletosOriginBreakdown.originSummaryText}
-              </strong>
-            </p>
           </div>
         </section>
 
-        {/* Resultado & Divisão 70/30 + Trava do Ciclo */}
+        {/* BLOCO 3: Sobra / Resultado Líquido & Divisão 70/30 + Comparativo App vs Planilha + Trava */}
         <section className="lg:col-span-5 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-4">
           <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
-            <span>Resultado & Divisão 70 / 30</span>
+            <span>Bloco 3 — Sobra / Resultado Líquido (70 / 30)</span>
           </h2>
 
           <div className="space-y-2 text-xs">
             <div className="flex items-center justify-between">
               <span className="text-[#475569] dark:text-[#94A3B8]">
-                Entradas líquidas (Inter + Zeu 80%)
+                Total Entradas no Inter (c/ Zeu 80%)
               </span>
               <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
                 {formatMoney(totalEntradasLiquidas, hideValues)}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[#475569] dark:text-[#94A3B8]">Total despesas / compromissos</span>
+              <span className="text-[#475569] dark:text-[#94A3B8]">
+                Total Compromissos / Saídas
+              </span>
               <span className="font-bold num-value text-[#B91C1C] dark:text-[#EF4444]">
                 − {formatMoney(totalDespesasCiclo, hideValues)}
               </span>
             </div>
             <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between">
               <span className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Resultado Líquido do Ciclo
+                Líquido Total do Ciclo
               </span>
               <span
                 className={`text-xl font-extrabold num-value ${
@@ -874,32 +1040,126 @@ export function FechamentoConfigTab({
             </div>
           </div>
 
-          {!hasProfit && (
-            <div className="p-2.5 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D] text-xs font-bold flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>Sem lucro no mês — pró-labore R$ 0,00</span>
+          {semDistribuicaoDeficit && (
+            <div className="p-2.5 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D] text-xs font-bold flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <p>Sem distribuição por déficit (Liquido_Total ≤ 0)</p>
+                <p className="text-[11px] font-medium mt-0.5">
+                  Retido Loja 70% e Repasse Evandro 30% zerados (R$ 0,00). Adiantamentos registrados
+                  separadamente sem mascarar o déficit.
+                </p>
+              </div>
             </div>
           )}
 
-          {/* 70 / 30 Split Cards */}
+          {/* 70 / 30 Split Cards + Separate Evandro Advances */}
           <div className="grid grid-cols-2 gap-2.5">
             <div className="rounded-xl bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3">
               <p className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                70% InHouse Palm Ville
+                Retido Loja (70%)
               </p>
               <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                 {formatMoney(masterShare70, hideValues)}
               </p>
+              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">InHouse Palm Ville</p>
             </div>
             <div className="rounded-xl bg-[#047857]/8 dark:bg-[#10B981]/12 border border-[#047857]/25 dark:border-[#10B981]/30 p-3">
               <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981]">
-                30% Evandro (Final {formatMoney(evandroFinalToReceive, hideValues)})
+                Repasse Evandro (30%)
               </p>
               <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                 {formatMoney(evandroShare30, hideValues)}
               </p>
+              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                A pagar: {formatMoney(evandroFinalToReceive, hideValues)}
+              </p>
             </div>
           </div>
+
+          {evandroAdvances > 0 && (
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 flex items-center justify-between text-xs">
+              <span className="text-[#475569] dark:text-[#94A3B8]">
+                Adiantamentos Evandro (registrado à parte)
+              </span>
+              <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(evandroAdvances, hideValues)}
+              </strong>
+            </div>
+          )}
+
+          {/* Comparativo Rápido App vs. Planilha (RESUMO / Pagamentos Mês) */}
+          {onCompareWithSheets && (
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Comparativo App vs. Planilha
+                </span>
+                <button
+                  type="button"
+                  disabled={isComparing}
+                  onClick={() => void handleRunSheetCompare()}
+                  className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline disabled:opacity-50"
+                >
+                  {isComparing ? 'Comparando...' : compareReport ? 'Recomparar' : 'Comparar agora'}
+                </button>
+              </div>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Confronta totais do App com a planilha Google Sheets (RESUMO / Pagamentos Mês) antes
+                de travar o ciclo.
+              </p>
+              {compareError && (
+                <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B]">
+                  {compareError}
+                </p>
+              )}
+              {compareReport && (
+                <div className="space-y-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044]">
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div>
+                      <span className="text-[#475569] dark:text-[#94A3B8]">App ({compareReport.appTxCount}):</span>{' '}
+                      <strong className="num-value">{formatMoney(compareReport.appTxTotal, hideValues)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-[#475569] dark:text-[#94A3B8]">Planilha ({compareReport.sheetTxCount}):</span>{' '}
+                      <strong className="num-value">{formatMoney(compareReport.sheetTxTotal, hideValues)}</strong>
+                    </div>
+                  </div>
+                  {hasSheetDivergence ? (
+                    <div className="rounded-lg bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 p-2.5 space-y-1.5">
+                      <p className="text-[11px] font-bold text-[#92400E] dark:text-[#FCD34D]">
+                        Divergência detectada (dif.{' '}
+                        {formatMoney(
+                          Math.abs(
+                            compareReport.totalDiffBRL ??
+                              (compareReport.appTxTotal - compareReport.sheetTxTotal)
+                          ),
+                          hideValues
+                        )}
+                        {compareReport.conflictsCount > 0
+                          ? ` · ${compareReport.conflictsCount} conflito(s)`
+                          : ''}
+                        ). Justificativa obrigatória para travar:
+                      </p>
+                      <input
+                        type="text"
+                        disabled={cycleLocked}
+                        value={divergenceJustification}
+                        onChange={(e) => setDivergenceJustification(e.target.value)}
+                        placeholder="Ex.: Lançamento novo ainda não enviado para a planilha..."
+                        className="w-full min-h-[38px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#B45309]/40 text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+                      />
+                    </div>
+                  ) : (
+                    <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981] flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>App e Planilha conferem dentro da tolerância (±{formatMoney(toleranceBRL, false)}).</span>
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Action Buttons: Save / Lock / Unlock / Sync */}
           <div className="space-y-2 pt-1">
@@ -915,29 +1175,35 @@ export function FechamentoConfigTab({
                 </button>
                 <button
                   type="button"
-                  disabled={lockBlockedBySync}
+                  disabled={lockBlockedBySync || lockBlockedByDivergence}
                   onClick={() => handleSaveAndLock(true)}
                   className="w-full min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Lock className="w-4 h-4" />
                   <span>Fechar e Travar Ciclo</span>
                 </button>
+                {lockBlockedByDivergence && (
+                  <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B] text-center">
+                    Preencha a justificativa da divergência App × Planilha acima para liberar o
+                    travamento.
+                  </p>
+                )}
                 {lockBlockedBySync && (
                   <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] text-center">
                     Para travar o ciclo com segurança, sincronize com a planilha ou clique em{' '}
                     <button
                       type="button"
-                      onClick={handleOneClickBackup}
+                      onClick={handleOneClickExcelBackup}
                       className="font-bold text-[#047857] dark:text-[#10B981] hover:underline"
                     >
-                      Backup em 1 clique
+                      Backup Excel (4 abas)
                     </button>
                     .
                   </p>
                 )}
                 {localBackupDoneAt && hasSyncAlert && (
                   <p className="text-[11px] font-semibold text-[#047857] dark:text-[#10B981] text-center">
-                    Backup JSON local salvo — fechamento liberado.
+                    Backup local salvo — fechamento liberado.
                   </p>
                 )}
               </>

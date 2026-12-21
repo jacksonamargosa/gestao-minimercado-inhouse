@@ -79,6 +79,7 @@ export interface CashflowCheckpoint {
 }
 
 export const INTER_TRANSFER_ORIGINS = [
+  'PWA InHouse -> Inter',
   'PagBank -> Inter',
   'Shoppbud -> Inter',
   'Zeu -> Inter',
@@ -122,11 +123,13 @@ export interface EvandroReportCyclePoint {
 
 export interface EvandroReportSnapshot {
   competencia: string;
+  salesCompetencia?: string;
   status: 'Prévia' | 'Consolidado';
   emittedAt: string;
   emittedBy?: string;
   grossSalesShoppbud: number;
   shoppbudRetentionPct: number;
+  pwaInhouseEntry?: number;
   shoppbudEntry: number;
   pagbankEntry: number;
   interShoppbudPlusPagbank: number;
@@ -138,6 +141,7 @@ export interface EvandroReportSnapshot {
   totalPaid: number;
   totalPending: number;
   netProfit: number;
+  semDistribuicaoDeficit?: boolean;
   masterShare70: number;
   evandroShare30: number;
   evandroAdvances: number;
@@ -236,6 +240,11 @@ export interface FinanceTransaction {
   projectedStatus?: 'Previsto' | 'Realizado'; // Parcelas futuras k+1..n projetadas
   createdBy?: string; // Gmail of who inserted
   source: 'manual' | 'import' | 'recurring' | 'sheets';
+  importOrigin?: 'Manual' | 'PDF' | 'XLSX' | 'CSV' | 'Recorrente';
+  statementType?: 'Debito' | 'Credito/Pagamento' | 'Saldo_Anterior' | 'Encargo';
+  invoiceDueDate?: string; // YYYY-MM-DD (Vencimento_Fatura)
+  antiDuplicateKey?: string; // Cartao|Data|Valor|Parcela
+  importedAt?: string; // ISO datetime
   captureOrigin?: 'manual' | 'foto' | 'audio';
   fingerprint?: string;
 }
@@ -373,9 +382,12 @@ export interface MonthlyClosingRecord {
   evandroFinalToReceive?: number; // Valor final a receber pelo Evandro (>= 0)
   shoppbudAvailable?: number; // Disponível Shoppbud no fechamento
   pagbankBalance?: number; // Saldo PagBank no fechamento
+  interPwaInhouseTotal?: number; // Total transferido PWA InHouse (dia 01) -> Inter
   interShoppbudTotal?: number; // Total transferido Shoppbud -> Inter
   interPagBankTotal?: number; // Total transferido PagBank -> Inter
   interZeuGrossTotal?: number; // Total bruto transferido Zeu -> Inter
+  semDistribuicaoDeficit?: boolean; // Sim quando Liquido_Total <= 0
+  sheetDivergenceJustification?: string; // Justificativa obrigatória ao fechar com divergência App x Planilha
   consolidationOrigin?: CycleConsolidationOrigin; // Origem do saldo (Checkpoint + Inter × Carga manual retroativa)
   reopenHistory?: CycleReopenAuditEntry[]; // Auditoria de reaberturas para ajuste com motivo
   cycleLocked?: boolean; // Trava do ciclo (a partir do dia 30/dia 1º)
@@ -495,6 +507,8 @@ export interface LocalFinanceDB {
 export type InvoiceItemCategory =
   | 'compra'
   | 'credito_pagamento'
+  | 'desconto'
+  | 'saldo_anterior'
   | 'tarifa_anuidade'
   | 'encargo';
 
@@ -526,15 +540,18 @@ export interface ParsedInvoiceItem {
   description: string;
   normalizedDescription: string;
   purchaseDate: string; // YYYY-MM-DD
+  dueDate?: string; // YYYY-MM-DD (Vencimento_Fatura)
   invoiceCompetencia: string; // YYYY-MM
   installmentAmount: number;
   currentInstallment: number;
   totalInstallments: number;
   isLastInstallment: boolean;
   canonicalKey: string;
+  antiDuplicateKey: string; // Cartao|Data|Valor|Parcela
   isDuplicate: boolean;
   duplicateReason?: DuplicateReason;
   duplicateMatchSummary?: string;
+  forceImportDuplicate?: boolean; // "Importar mesmo assim" com registro na observação
   futureInstallmentsToCreate: number; // New remaining installments (k+1..n) NOT already in DB
   existingFutureCount: number; // Future installments already present in DB
   nextInvoiceConfirmed: boolean; // Cross-checked against "Próxima fatura" section
@@ -547,6 +564,12 @@ export interface InvoiceParseResult {
   statementTotalBRL: number | null;
   sectionUsed: string | null;
   discardedLinesCount: number;
+  sourceFormat?: 'pdf' | 'xlsx' | 'csv' | 'text';
+  detectedColumns?: string[];
+  isScannedPdfWarning?: boolean;
+  detectedDueDate?: string;
+  rawLinesCount?: number;
+  diagnosticsMessage?: string;
 }
 
 export const PALETTE = {

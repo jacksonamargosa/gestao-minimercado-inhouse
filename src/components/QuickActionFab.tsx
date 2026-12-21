@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Camera, CreditCard, Mic, Plus, X } from 'lucide-react';
+import { Camera, CreditCard, FileSpreadsheet, Mic, Plus, X } from 'lucide-react';
 import type { UserRole } from '../types/finance';
 
 export type QuickCaptureMode = 'manual' | 'foto' | 'audio';
@@ -9,6 +9,7 @@ interface QuickActionFabProps {
   disabled?: boolean;
   effectiveRole?: UserRole;
   onSelectMode: (mode: QuickCaptureMode) => void;
+  onImportInvoice?: () => void;
 }
 
 export function QuickActionFab({
@@ -16,6 +17,7 @@ export function QuickActionFab({
   disabled = false,
   effectiveRole = 'master',
   onSelectMode,
+  onImportInvoice,
 }: QuickActionFabProps) {
   const [open, setOpen] = useState(false);
 
@@ -26,6 +28,11 @@ export function QuickActionFab({
   const choose = (mode: QuickCaptureMode) => {
     setOpen(false);
     onSelectMode(mode);
+  };
+
+  const handleImportInvoiceClick = () => {
+    setOpen(false);
+    onImportInvoice?.();
   };
 
   return (
@@ -39,7 +46,7 @@ export function QuickActionFab({
             aria-hidden="true"
           />
 
-          {/* Operational Card Purchase & Receipt Quick Actions */}
+          {/* Quick Actions Menu */}
           <div
             role="menu"
             aria-label={
@@ -49,6 +56,26 @@ export function QuickActionFab({
             }
             className="relative z-40 flex flex-col items-end gap-2 mb-1"
           >
+            {!isOperationalUser && onImportInvoice && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={disabled}
+                onClick={handleImportInvoiceClick}
+                className="min-h-[46px] pl-4 pr-3.5 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shadow-xl flex items-center gap-3 text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8] dark:hover:border-[#3B82F6] disabled:opacity-50 transition-colors"
+              >
+                <span className="text-right">
+                  <span className="block leading-tight">Importar fatura</span>
+                  <span className="block text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                    CSV, Excel ou texto da fatura
+                  </span>
+                </span>
+                <span className="w-9 h-9 rounded-xl bg-[#7C3AED]/12 dark:bg-[#A78BFA]/18 text-[#7C3AED] dark:text-[#A78BFA] flex items-center justify-center shrink-0">
+                  <FileSpreadsheet className="w-4 h-4" />
+                </span>
+              </button>
+            )}
+
             {!isOperationalUser && (
               <button
                 type="button"
@@ -125,7 +152,7 @@ export function QuickActionFab({
         title={
           isOperationalUser
             ? 'Lançar compra no cartão ou comprovante operacional'
-            : 'Lançar compra rápida (Manual, Foto ou Áudio)'
+            : 'Lançar compra rápida (Manual, Foto, Áudio ou Importar fatura)'
         }
         className={`relative z-40 w-14 h-14 rounded-2xl shadow-lg flex items-center justify-center transition-all active:scale-95 ${
           open

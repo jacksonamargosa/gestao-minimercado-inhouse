@@ -4,11 +4,13 @@ import {
   CheckCircle2,
   CreditCard,
   Image as ImageIcon,
+  Landmark,
   Loader2,
   Lock,
   Mic,
   MicOff,
   Paperclip,
+  Repeat,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -19,21 +21,38 @@ import type {
   UserRole,
 } from '../types/finance';
 import {
+  buildExactAntiDuplicateKey,
   computeCardFirstCompetencia,
   computeCardInstallmentImpactPreview,
+  computeRestockCeilingSummary,
+  createBillOrPixTransactions,
   createCardPurchaseTransactions,
   getActiveCards,
   getCardCycle,
   getCategories,
+  getTransactionAntiDuplicateKey,
   inferCategoryAndSubcategory,
   isCycleLocked,
 } from '../storage/localDb';
-import { formatCompetenciaShort, formatMoney, getTodayISO, parseBRL } from '../utils/format';
+import {
+  addMonthsToCompetencia,
+  formatCompetenciaShort,
+  formatMoney,
+  getTodayISO,
+  parseBRL,
+} from '../utils/format';
 import {
   extractReceiptFromImage,
   parseVoicePurchaseTranscript,
 } from '../utils/quickCaptureParser';
 import type { QuickCaptureMode } from './QuickActionFab';
+
+type UnifiedPaymentChannel =
+  | { type: 'card'; cardName: string; label: string }
+  | { type: 'pix'; label: 'Pix' }
+  | { type: 'debito_inter'; label: 'Débito Inter' };
+
+type RecurrenceMode = 'avista' | 'parcelado' | 'fixo';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -75,6 +94,13 @@ interface QuickCaptureModalProps {
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
+function getPreferredCardLabel(name: string, shortLabel?: string): string {
+  if (name === 'Cartão Atacadão') return 'Cartão Atacadão';
+  if (name === 'Banco Inter') return 'Cartão Inter';
+  if (name === 'Cartão Evandro') return 'Cartão Evandro';
+  return shortLabel || name;
+}
+
 export function QuickCaptureModal({
   open,
   initialMode,
@@ -89,8 +115,16 @@ export function QuickCaptureModal({
   const isOperationalUser = effectiveRole !== 'master';
   const activeCards = useMemo(() => {
     const all = getActiveCards(db);
-    // Keep the 3 operational cards upfront (Atacadão, Inter, Evandro)
-    return all.length > 0 ? all : [];
+    // Keep preferred cards upfront in order: Cartão Atacadão, Banco Inter (Cartão Inter), Cartão Evandro
+    const priority = ['Cartão Atacadão', 'Banco Inter', 'Cartão Evandro'];
+    return [...all].sort((a, b) => {
+      const ia = priority.indexOf(a.name);
+      const ib = priority.indexOf(b.name);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.name.localeCompare(b.name);
+    });
   }, [db]);
   const categories = useMemo(() => getCategories(db), [db]);
 
@@ -98,12 +132,17 @@ export function QuickCaptureModal({
     isOperationalUser && initialMode === 'audio' ? 'manual' : initialMode;
   const [mode, setMode] = useState<QuickCaptureMode>(resolvedInitialMode);
 
+  // Unified payment method state (cards preferred at top + Pix + Débito Inter for Master)
+  const [paymentChoice, setPaymentChoice] = useState<string>(
+    `card:${activeCards[0]?.name || 'Cartão Atacadão'}`
+  );
+  const [recurrenceMode, setRecurrenceMode] = useState<RecurrenceMode>('avista');
+
   // Editable review fields (NEVER auto-saved without user confirmation)
-  const [cardName, setCardName] = useState<string>(activeCards[0]?.name || 'Cartão Atacadão');
   const [description, setDescription] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const [amountMode, setAmountMode] = useState<'total' | 'parcela'>('total');
-  const [installments, setInstallments] = useState(1);
+  const [installments, setInstallments] = useState(2);
   const [purchaseDate, setPurchaseDate] = useState(getTodayISO);
   const [attachmentNote, setAttachmentNote] = useState('');
   const [categoryOverride, setCategoryOverride] = useState('');
@@ -126,6 +165,29 @@ export function QuickCaptureModal({
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
+  const selectedChannel = useMemo<UnifiedPaymentChannel>(() => {
+    if (!isOperationalUser && paymentChoice === 'pix') {
+      return { type: 'pix', label: 'Pix' };
+    }
+    if (!isOperationalUser && paymentChoice === 'debito_inter') {
+      return { type: 'debito_inter', label: 'Débito Inter' };
+    }
+    const rawCard = paymentChoice.startsWith('card:')
+      ? paymentChoice.slice(5)
+      : activeCards[0]?.name || 'Cartão Atacadão';
+    const cardObj = activeCards.find((c) => c.name === rawCard) || activeCards[0];
+    const resolvedName = cardObj?.name || 'Cartão Atacadão';
+    return {
+      type: 'card',
+      cardName: resolvedName,
+      label: getPreferredCardLabel(resolvedName, cardObj?.shortLabel),
+    };
+  }, [paymentChoice, activeCards, isOperationalUser]);
+
+  const isCardChannel = selectedChannel.type === 'card';
+  const cardName = selectedChannel.type === 'card' ? selectedChannel.cardName : 'Cartão Atacadão';
+  const effectiveInstallments = recurrenceMode === 'parcelado' ? Math.max(2, installments) : 1;
+
   // Reset cleanly whenever modal opens
   useEffect(() => {
     if (!open) {
@@ -144,11 +206,12 @@ export function QuickCaptureModal({
       isOperationalUser && initialMode === 'audio' ? 'manual' : initialMode;
     setMode(nextMode);
     setCaptureOrigin(nextMode);
-    setCardName(activeCards[0]?.name || 'Cartão Atacadão');
+    setPaymentChoice(`card:${activeCards[0]?.name || 'Cartão Atacadão'}`);
+    setRecurrenceMode('avista');
     setDescription('');
     setAmountInput('');
     setAmountMode('total');
-    setInstallments(1);
+    setInstallments(2);
     setPurchaseDate(getTodayISO());
     setAttachmentNote('');
     setCategoryOverride('');
@@ -164,7 +227,7 @@ export function QuickCaptureModal({
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
-  }, [open, initialMode, activeCards]);
+  }, [open, initialMode, activeCards, isOperationalUser]);
 
   // Revoke object URL on unmount
   useEffect(() => {
@@ -174,8 +237,14 @@ export function QuickCaptureModal({
   }, [photoPreviewUrl]);
 
   const inferredTaxonomy = useMemo(
-    () => inferCategoryAndSubcategory(description, 'cartao', undefined, categories),
-    [description, categories]
+    () =>
+      inferCategoryAndSubcategory(
+        description,
+        isCardChannel ? 'cartao' : 'fixo',
+        undefined,
+        categories
+      ),
+    [description, isCardChannel, categories]
   );
 
   const effectiveCategory = categoryOverride || inferredTaxonomy.category;
@@ -191,29 +260,103 @@ export function QuickCaptureModal({
         : activeCatObj?.subcategories[0] || 'Outros';
 
   const cardCycle = useMemo(() => getCardCycle(db, cardName), [db, cardName]);
-  const previewFirstComp = useMemo(
-    () => computeCardFirstCompetencia(purchaseDate, cardCycle.closingDay),
-    [purchaseDate, cardCycle.closingDay]
-  );
+  const previewFirstComp = useMemo(() => {
+    if (isCardChannel) {
+      return computeCardFirstCompetencia(purchaseDate, cardCycle.closingDay);
+    }
+    return purchaseDate.slice(0, 7) || selectedCompetencia;
+  }, [isCardChannel, purchaseDate, cardCycle.closingDay, selectedCompetencia]);
+
+  const parsedAmount = parseBRL(amountInput);
+
   const installmentPreview = useMemo(
     () =>
       computeCardInstallmentImpactPreview({
         purchaseDate,
-        closingDay: cardCycle.closingDay,
-        totalInstallments: installments,
-        inputAmount: parseBRL(amountInput),
+        closingDay: isCardChannel ? cardCycle.closingDay : 31,
+        totalInstallments: effectiveInstallments,
+        inputAmount: parsedAmount,
         amountMode,
         currentCompetencia: selectedCompetencia,
       }),
-    [purchaseDate, cardCycle.closingDay, installments, amountInput, amountMode, selectedCompetencia]
+    [
+      purchaseDate,
+      isCardChannel,
+      cardCycle.closingDay,
+      effectiveInstallments,
+      parsedAmount,
+      amountMode,
+      selectedCompetencia,
+    ]
   );
+
+  // Check how many future installments in the 1/N series are already created so we only propagate missing ones
+  const existingSeriesCount = useMemo(() => {
+    if (!isCardChannel || recurrenceMode !== 'parcelado' || parsedAmount <= 0) return 0;
+    const perParcela =
+      amountMode === 'parcela' ? parsedAmount : Number((parsedAmount / effectiveInstallments).toFixed(2));
+    const existingKeys = new Set(db.transactions.map((t) => getTransactionAntiDuplicateKey(t)));
+    let alreadyInDb = 0;
+    for (let k = 2; k <= effectiveInstallments; k += 1) {
+      const key = buildExactAntiDuplicateKey({
+        cardName,
+        purchaseDate,
+        amount: perParcela,
+        installmentNumber: k,
+        totalInstallments: effectiveInstallments,
+      });
+      if (existingKeys.has(key)) alreadyInDb += 1;
+    }
+    return alreadyInDb;
+  }, [
+    isCardChannel,
+    recurrenceMode,
+    parsedAmount,
+    amountMode,
+    effectiveInstallments,
+    db.transactions,
+    cardName,
+    purchaseDate,
+  ]);
+
+  // Immediate Teto de Compras impact (calculated from cycle gross sales / checkpoint, separate from cash)
+  const restockSummary = useMemo(
+    () => computeRestockCeilingSummary(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+  const consumesCeiling = Boolean(activeCatObj?.consumesRestockCeiling);
+
+  const immediateCeilingImpactBRL = useMemo(() => {
+    if (!consumesCeiling || parsedAmount <= 0) return 0;
+    if (recurrenceMode === 'fixo') {
+      return previewFirstComp === selectedCompetencia ? parsedAmount : 0;
+    }
+    return installmentPreview.inCurrentCycleTotal;
+  }, [
+    consumesCeiling,
+    parsedAmount,
+    recurrenceMode,
+    previewFirstComp,
+    selectedCompetencia,
+    installmentPreview.inCurrentCycleTotal,
+  ]);
+
+  const projectedAvailableAfterPurchase = Number(
+    (restockSummary.disponivelReposicao - immediateCeilingImpactBRL).toFixed(2)
+  );
+  const projectedPctAfterPurchase =
+    restockSummary.hasActiveCeiling && restockSummary.tetoAtivo > 0
+      ? Math.round(
+          ((restockSummary.consumidoReposicao + immediateCeilingImpactBRL) /
+            restockSummary.tetoAtivo) *
+            100
+        )
+      : 0;
 
   const targetCycleLocked = useMemo(
-    () => isCycleLocked(db, previewFirstComp) || isCycleLocked(db, selectedCompetencia),
-    [db, previewFirstComp, selectedCompetencia]
+    () => isCycleLocked(db, previewFirstComp),
+    [db, previewFirstComp]
   );
-
-  const consumesCeiling = Boolean(activeCatObj?.consumesRestockCeiling);
 
   const speechApiSupported = useMemo(() => {
     if (typeof window === 'undefined') return false;
@@ -229,12 +372,17 @@ export function QuickCaptureModal({
   const applyVoiceText = (text: string) => {
     if (!text.trim()) return;
     const parsed = parseVoicePurchaseTranscript(text, activeCards, categories);
-    setCardName(parsed.cardName);
+    setPaymentChoice(`card:${parsed.cardName}`);
     setDescription(parsed.description);
     if (parsed.amount !== null) {
       setAmountInput(parsed.amount.toFixed(2).replace('.', ','));
     }
-    setInstallments(parsed.installments);
+    if (parsed.installments > 1) {
+      setRecurrenceMode('parcelado');
+      setInstallments(parsed.installments);
+    } else {
+      setRecurrenceMode('avista');
+    }
     setPurchaseDate(parsed.purchaseDate);
     setCategoryOverride(parsed.category);
     setSubcategoryOverride(parsed.subcategory);
@@ -261,7 +409,7 @@ export function QuickCaptureModal({
     const SpeechCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SpeechCtor) {
       setVoiceError(
-        'Ditado nativo não suportado neste navegador. Digite ou use o microfone do teclado abaixo e toque em "Interpretar frase".'
+        'Ditado nativo não suportado neste navegador. Digite ou use o microfone do teclado abaixo e toque em "Interpretar".'
       );
       return;
     }
@@ -326,12 +474,17 @@ export function QuickCaptureModal({
       const extracted = await extractReceiptFromImage(file, activeCards, categories, (pct) => {
         setOcrProgress(Math.max(10, pct));
       });
-      setCardName(extracted.cardName);
+      setPaymentChoice(`card:${extracted.cardName}`);
       setDescription(extracted.description);
       if (extracted.amount !== null) {
         setAmountInput(extracted.amount.toFixed(2).replace('.', ','));
       }
-      setInstallments(extracted.installments);
+      if (extracted.installments > 1) {
+        setRecurrenceMode('parcelado');
+        setInstallments(extracted.installments);
+      } else {
+        setRecurrenceMode('avista');
+      }
       setPurchaseDate(extracted.purchaseDate);
       setAttachmentNote(extracted.attachmentNote);
       setCategoryOverride(extracted.category);
@@ -355,7 +508,7 @@ export function QuickCaptureModal({
     e.preventDefault();
     if (isCycleLocked(db, previewFirstComp)) {
       onNotify(
-        `A fatura de ${formatCompetenciaShort(previewFirstComp)} está travada. Destrave na aba Fechamento para lançar.`,
+        `O ciclo ${formatCompetenciaShort(previewFirstComp)} está travado. Reabra na aba Fechamento (com motivo) antes de lançar.`,
         'warning'
       );
       return;
@@ -371,28 +524,105 @@ export function QuickCaptureModal({
     const originLabel =
       captureOrigin === 'foto' ? ' (Foto)' : captureOrigin === 'audio' ? ' (Áudio)' : '';
 
+    // 1. Fixo mensal (Master only) -> creates monthly recurring rule (Pix / Débito Inter / Cartão)
+    if (!isOperationalUser && recurrenceMode === 'fixo') {
+      const paymentMethod =
+        selectedChannel.type === 'debito_inter' ? 'Débito' : 'Pix';
+      const noteText =
+        selectedChannel.type === 'card'
+          ? [
+              `Fixo mensal (${selectedChannel.label})`,
+              attachmentNote.trim(),
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : attachmentNote.trim() || undefined;
+
+      const built = createBillOrPixTransactions({
+        description: desc,
+        paymentMethod,
+        amount: val,
+        dueDate: purchaseDate,
+        totalInstallments: 1,
+        isRecurring: true,
+        category: effectiveCategory,
+        subcategory: effectiveSubcategory,
+        note: noteText,
+        createdBy: currentUserEmail,
+      });
+
+      onClose();
+      onRequestAddTransactions(
+        built.transactions,
+        built.recurringRule,
+        `Fixo mensal "${desc}" criado a partir de ${formatCompetenciaShort(previewFirstComp)}.`
+      );
+      return;
+    }
+
+    // 2. Pix or Débito Inter (À vista or Parcelado 1/N)
+    if (!isCardChannel) {
+      const paymentMethod = selectedChannel.type === 'debito_inter' ? 'Débito' : 'Pix';
+      const count = recurrenceMode === 'parcelado' ? Math.max(2, installments) : 1;
+      const perInstallment =
+        recurrenceMode === 'parcelado' && amountMode === 'total'
+          ? Number((val / count).toFixed(2))
+          : val;
+      const built = createBillOrPixTransactions({
+        description: desc,
+        paymentMethod,
+        amount: perInstallment,
+        dueDate: purchaseDate,
+        totalInstallments: count,
+        isRecurring: false,
+        category: effectiveCategory,
+        subcategory: effectiveSubcategory,
+        note: attachmentNote.trim() || (selectedChannel.type === 'debito_inter' ? 'Débito Inter' : undefined),
+        createdBy: currentUserEmail,
+      });
+
+      onClose();
+      onRequestAddTransactions(
+        built.transactions,
+        undefined,
+        count > 1
+          ? `Lançamento ${selectedChannel.label} parcelado em ${count}x salvo.`
+          : `Lançamento ${selectedChannel.label} salvo em ${formatCompetenciaShort(previewFirstComp)}.`
+      );
+      return;
+    }
+
+    // 3. Card purchase (À vista or Parcelado 1/N — propagating ONLY uncreated future months!)
     const txs = createCardPurchaseTransactions({
       cardName,
       description: desc,
       purchaseDate,
       amountMode,
       inputAmount: val,
-      totalInstallments: installments,
+      totalInstallments: effectiveInstallments,
       closingDay: cardCycle.closingDay,
+      dueDay: cardCycle.dueDay,
       category: effectiveCategory,
       subcategory: effectiveSubcategory,
       attachmentNote,
       captureOrigin,
       createdBy: currentUserEmail,
+      existingTransactions: db.transactions,
     });
+
+    const skippedFuture = Math.max(0, effectiveInstallments - txs.length);
+    const futureSuffix =
+      skippedFuture > 0
+        ? ` (${skippedFuture} parcela(s) futura(s) já existente(s) preservada(s))`
+        : '';
 
     onClose();
     onRequestAddTransactions(
       txs,
       undefined,
-      txs.length > 1
-        ? `Compra${originLabel} parcelada em ${txs.length}x lançada no ${cardName}.`
-        : `Compra${originLabel} lançada no ${cardName} (${formatCompetenciaShort(previewFirstComp)}).`
+      effectiveInstallments > 1
+        ? `Compra${originLabel} ${effectiveInstallments}x lançada no ${selectedChannel.label}${futureSuffix}.`
+        : `Compra${originLabel} lançada no ${selectedChannel.label} (${formatCompetenciaShort(previewFirstComp)}).`
     );
   };
 
@@ -416,10 +646,12 @@ export function QuickCaptureModal({
                 id="quick-capture-title"
                 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]"
               >
-                Lançamento Rápido no Cartão
+                {isOperationalUser ? 'Lançamento Rápido no Cartão' : 'Entrada Rápida Unificada'}
               </h2>
               <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                Revise os campos antes de salvar · conferência anti-duplicidade ativa
+                {isOperationalUser
+                  ? 'Revise os campos antes de salvar · impacto imediato no teto'
+                  : 'Cartões, Pix ou Débito Inter · À vista, 1/N ou Fixo mensal'}
               </p>
             </div>
             <button
@@ -574,7 +806,7 @@ export function QuickCaptureModal({
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs">
                   <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                    Ditado rápido de compra
+                    Ditado rápido de lançamento
                   </p>
                   <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                     Ex.: "Atacadão, 184 e 50, 2x, hoje" ou "Inter, posto, 150 reais, ontem"
@@ -641,65 +873,103 @@ export function QuickCaptureModal({
               <Lock className="w-4 h-4 shrink-0" />
               <span>
                 {isOperationalUser
-                  ? `A fatura de ${formatCompetenciaShort(previewFirstComp)} está fechada pelo Master.`
-                  : `O ciclo ${formatCompetenciaShort(previewFirstComp)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) para lançar.`}
+                  ? `O ciclo ${formatCompetenciaShort(previewFirstComp)} está fechado pelo Master.`
+                  : `O ciclo ${formatCompetenciaShort(previewFirstComp)} está travado. Use "Reabrir para ajuste" no Fechamento (com motivo) para lançar.`}
               </span>
             </div>
           )}
 
-          {/* MANDATORY EDITABLE REVIEW FORM */}
+          {/* UNIFIED FORM: Forma de Pagamento, Data, Descrição, Valor, Recorrência */}
           <div className="space-y-3">
-            {/* Card Selection */}
+            {/* Forma de Pagamento — Preferred Cards at top + Pix & Débito Inter */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">Cartão</span>
+                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Forma de Pagamento
+                </span>
                 {captureOrigin !== 'manual' && (
                   <span className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6]">
                     Origem: {captureOrigin === 'foto' ? 'Foto' : 'Áudio'}
                   </span>
                 )}
               </div>
+
+              {/* Row 1: Preferred cards upfront */}
               <div className="grid grid-cols-3 gap-1.5">
                 {activeCards.slice(0, 3).map((c) => {
-                  const selected = cardName === c.name;
+                  const key = `card:${c.name}`;
+                  const selected = paymentChoice === key;
                   return (
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => setCardName(c.name)}
+                      onClick={() => setPaymentChoice(key)}
                       className={`min-h-[42px] px-2 rounded-xl text-xs font-bold border transition-colors ${
                         selected
                           ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
                           : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
                       }`}
                     >
-                      {c.shortLabel || c.name}
+                      {getPreferredCardLabel(c.name, c.shortLabel)}
                     </button>
                   );
                 })}
               </div>
+
+              {/* Row 2 (Master): Pix & Débito Inter */}
+              {!isOperationalUser && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPaymentChoice('pix')}
+                    className={`min-h-[38px] px-3 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 transition-colors ${
+                      paymentChoice === 'pix'
+                        ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] border-transparent'
+                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    <Landmark className="w-3.5 h-3.5" />
+                    <span>Pix</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentChoice('debito_inter')}
+                    className={`min-h-[38px] px-3 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 transition-colors ${
+                      paymentChoice === 'debito_inter'
+                        ? 'bg-[#EA580C] dark:bg-[#FB923C] text-white dark:text-[#0B0F17] border-transparent'
+                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    <CreditCard className="w-3.5 h-3.5" />
+                    <span>Débito Inter</span>
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Description */}
-            <label className="block space-y-1">
-              <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Descrição da compra
-              </span>
-              <input
-                type="text"
-                required
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Ex.: Atacadão, Picolé, Posto Ipiranga..."
-                className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
-              />
-            </label>
-
-            {/* Amount + Installments */}
+            {/* Data + Valor */}
             <div className="grid grid-cols-2 gap-2.5">
               <label className="space-y-1">
                 <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Valor ({amountMode === 'total' ? 'Total' : 'da Parcela'})
+                  Data
+                </span>
+                <input
+                  type="date"
+                  required
+                  value={purchaseDate}
+                  onChange={(e) => setPurchaseDate(e.target.value)}
+                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Valor{' '}
+                  {recurrenceMode === 'parcelado'
+                    ? amountMode === 'total'
+                      ? '(Total)'
+                      : '(da Parcela)'
+                    : '(R$)'}
                 </span>
                 <input
                   type="text"
@@ -711,83 +981,143 @@ export function QuickCaptureModal({
                   className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
                 />
               </label>
-
-              <label className="space-y-1">
-                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Parcelas
-                </span>
-                <select
-                  value={installments}
-                  onChange={(e) => setInstallments(Number(e.target.value))}
-                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]"
-                >
-                  {Array.from({ length: 12 }, (_, idx) => idx + 1).map((n) => (
-                    <option key={n} value={n}>
-                      {n === 1 ? 'À vista (1x)' : `${n}x`}
-                    </option>
-                  ))}
-                </select>
-              </label>
             </div>
 
-            {installments > 1 && (
-              <div className="flex items-center gap-2 text-xs">
+            {/* Description */}
+            <label className="block space-y-1">
+              <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Descrição
+              </span>
+              <input
+                type="text"
+                required
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Ex.: Atacadão, Picolé, Internet, Posto Ipiranga..."
+                className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+              />
+            </label>
+
+            {/* Recorrência: À vista | Parcelado 1/N | Fixo mensal */}
+            <div className="space-y-1.5">
+              <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Recorrência
+              </span>
+              <div
+                className={`grid ${isOperationalUser ? 'grid-cols-2' : 'grid-cols-3'} gap-1.5`}
+              >
                 <button
                   type="button"
-                  onClick={() => setAmountMode('total')}
-                  className={`flex-1 min-h-[34px] rounded-lg border font-semibold ${
-                    amountMode === 'total'
-                      ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
-                      : 'border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                  onClick={() => setRecurrenceMode('avista')}
+                  className={`min-h-[40px] px-2 rounded-xl text-xs font-bold border transition-colors ${
+                    recurrenceMode === 'avista'
+                      ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] border-transparent'
+                      : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
                   }`}
                 >
-                  Valor é Total
+                  À vista
                 </button>
                 <button
                   type="button"
-                  onClick={() => setAmountMode('parcela')}
-                  className={`flex-1 min-h-[34px] rounded-lg border font-semibold ${
-                    amountMode === 'parcela'
-                      ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
-                      : 'border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                  onClick={() => setRecurrenceMode('parcelado')}
+                  className={`min-h-[40px] px-2 rounded-xl text-xs font-bold border transition-colors ${
+                    recurrenceMode === 'parcelado'
+                      ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                      : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
                   }`}
                 >
-                  Valor é Parcela
+                  Parcelado 1/N
                 </button>
+                {!isOperationalUser && (
+                  <button
+                    type="button"
+                    onClick={() => setRecurrenceMode('fixo')}
+                    className={`min-h-[40px] px-2 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1 transition-colors ${
+                      recurrenceMode === 'fixo'
+                        ? 'bg-[#6D28D9] dark:bg-[#A78BFA] text-white dark:text-[#0B0F17] border-transparent'
+                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    <Repeat className="w-3.5 h-3.5" />
+                    <span>Fixo mensal</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {recurrenceMode === 'parcelado' && (
+              <div className="space-y-2 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                      Número de parcelas (N)
+                    </span>
+                    <select
+                      value={installments}
+                      onChange={(e) => setInstallments(Number(e.target.value))}
+                      className="w-full min-h-[40px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                    >
+                      {Array.from({ length: 23 }, (_, idx) => idx + 2).map((n) => (
+                        <option key={n} value={n}>
+                          {n}x (1/{n} até {n}/{n})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="space-y-1">
+                    <span className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                      Valor informado
+                    </span>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setAmountMode('total')}
+                        className={`min-h-[40px] rounded-lg border text-[11px] font-bold ${
+                          amountMode === 'total'
+                            ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
+                            : 'bg-white dark:bg-[#141B29] border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                        }`}
+                      >
+                        Total
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAmountMode('parcela')}
+                        className={`min-h-[40px] rounded-lg border text-[11px] font-bold ${
+                          amountMode === 'parcela'
+                            ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
+                            : 'bg-white dark:bg-[#141B29] border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                        }`}
+                      >
+                        Parcela
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {existingSeriesCount > 0 && (
+                  <p className="text-[11px] font-semibold text-[#047857] dark:text-[#10B981]">
+                    {existingSeriesCount} parcela(s) futura(s) já existe(m) na série e não serão
+                    duplicadas (propagando apenas meses pendentes).
+                  </p>
+                )}
               </div>
             )}
 
-            {/* Date + Receipt Note */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="space-y-1">
-                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Data da compra
-                </span>
-                <input
-                  type="date"
-                  required
-                  value={purchaseDate}
-                  onChange={(e) => setPurchaseDate(e.target.value)}
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
-                />
-              </label>
+            {/* Receipt Note + Auto Category/Subcategory */}
+            <label className="block space-y-1">
+              <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center gap-1">
+                <Paperclip className="w-3.5 h-3.5" />
+                <span>Nota / Comprovante (opcional)</span>
+              </span>
+              <input
+                type="text"
+                value={attachmentNote}
+                onChange={(e) => setAttachmentNote(e.target.value)}
+                placeholder="Ex.: NF 482, recibo ou observação"
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+              />
+            </label>
 
-              <label className="space-y-1">
-                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center gap-1">
-                  <Paperclip className="w-3.5 h-3.5" />
-                  <span>Nota / Comprovante</span>
-                </span>
-                <input
-                  type="text"
-                  value={attachmentNote}
-                  onChange={(e) => setAttachmentNote(e.target.value)}
-                  placeholder="Opcional (NF / cupom)"
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
-                />
-              </label>
-            </div>
-
-            {/* Auto-classified Category + Subcategory */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <label className="space-y-1">
                 <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
@@ -829,67 +1159,123 @@ export function QuickCaptureModal({
               </label>
             </div>
 
-            {/* Prévia de impacto 1/N (ciclo atual vs. próximo ciclo) */}
-            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1.5 text-[11px]">
+            {/* Prévia de impacto 1/N + Impacto Imediato no Teto de Compras */}
+            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-2 text-[11px]">
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Prévia de impacto ({installmentPreview.totalInstallments}x) · 1ª fatura{' '}
-                  {formatCompetenciaShort(previewFirstComp)} (fecha dia {cardCycle.closingDay})
+                  {recurrenceMode === 'fixo'
+                    ? `Fixo mensal · início ${formatCompetenciaShort(previewFirstComp)}`
+                    : isCardChannel
+                      ? `1ª fatura ${formatCompetenciaShort(previewFirstComp)} (fecha dia ${cardCycle.closingDay}) · ${effectiveInstallments}x`
+                      : `${selectedChannel.label} · ciclo ${formatCompetenciaShort(previewFirstComp)} (${effectiveInstallments}x)`}
                 </span>
                 <span
                   className={
                     consumesCeiling
-                      ? 'font-semibold text-[#0057B8] dark:text-[#3B82F6]'
+                      ? 'font-bold text-[#0057B8] dark:text-[#3B82F6]'
                       : 'text-[#475569] dark:text-[#94A3B8]'
                   }
                 >
                   {consumesCeiling ? 'Abate do Teto' : 'Fora do Teto'}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2 pt-0.5">
-                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
-                  <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                    Ciclo atual ({formatCompetenciaShort(installmentPreview.currentCompetencia)})
-                  </p>
-                  <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] num-value">
-                    {installmentPreview.inCurrentCycleCount} parcela(s)
-                    {installmentPreview.inCurrentCycleTotal > 0
-                      ? ` · ${formatMoney(installmentPreview.inCurrentCycleTotal, false)}`
-                      : ''}
-                  </p>
+
+              {recurrenceMode !== 'fixo' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                    <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                      Ciclo atual ({formatCompetenciaShort(installmentPreview.currentCompetencia)})
+                    </p>
+                    <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] num-value">
+                      {installmentPreview.inCurrentCycleCount} parcela(s)
+                      {installmentPreview.inCurrentCycleTotal > 0
+                        ? ` · ${formatMoney(installmentPreview.inCurrentCycleTotal, false)}`
+                        : ''}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                    <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                      Próximo ciclo ({formatCompetenciaShort(installmentPreview.nextCompetencia)})
+                    </p>
+                    <p className="font-bold text-[#0057B8] dark:text-[#3B82F6] num-value">
+                      {installmentPreview.inNextCycleCount} parcela(s)
+                      {installmentPreview.inNextCycleTotal > 0
+                        ? ` · ${formatMoney(installmentPreview.inNextCycleTotal, false)}`
+                        : ''}
+                    </p>
+                  </div>
                 </div>
-                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
-                  <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                    Próximo ciclo ({formatCompetenciaShort(installmentPreview.nextCompetencia)})
-                  </p>
-                  <p className="font-bold text-[#0057B8] dark:text-[#3B82F6] num-value">
-                    {installmentPreview.inNextCycleCount} parcela(s)
-                    {installmentPreview.inNextCycleTotal > 0
-                      ? ` · ${formatMoney(installmentPreview.inNextCycleTotal, false)}`
-                      : ''}
-                  </p>
+              )}
+
+              {/* Immediate Teto de Compras impact bar (separate from cash) */}
+              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Impacto no Teto de Compras ({formatCompetenciaShort(selectedCompetencia)})
+                  </span>
+                  {restockSummary.hasActiveCeiling ? (
+                    <span
+                      className={`font-extrabold num-value ${
+                        projectedAvailableAfterPurchase < 0
+                          ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                          : projectedPctAfterPurchase >= 80
+                            ? 'text-[#B45309] dark:text-[#F59E0B]'
+                            : 'text-[#047857] dark:text-[#10B981]'
+                      }`}
+                    >
+                      {projectedPctAfterPurchase}% usado
+                    </span>
+                  ) : (
+                    <span className="font-semibold text-[#475569] dark:text-[#94A3B8]">
+                      {isOperationalUser
+                        ? 'Aguardando definição do Master'
+                        : 'Sem teto/checkpoint ativo'}
+                    </span>
+                  )}
                 </div>
+
+                {restockSummary.hasActiveCeiling ? (
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                    <span>
+                      Disponível atual:{' '}
+                      <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                        {formatMoney(restockSummary.disponivelReposicao, false)}
+                      </strong>
+                    </span>
+                    <span>
+                      Após salvar:{' '}
+                      <strong
+                        className={`num-value ${
+                          projectedAvailableAfterPurchase < 0
+                            ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                            : 'text-[#047857] dark:text-[#10B981]'
+                        }`}
+                      >
+                        {formatMoney(projectedAvailableAfterPurchase, false)}
+                      </strong>
+                    </span>
+                  </div>
+                ) : (
+                  <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                    Usado em reposição no ciclo:{' '}
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(restockSummary.consumidoReposicao + immediateCeilingImpactBRL, false)}
+                    </strong>{' '}
+                    (Teto calculado sobre o Faturamento Bruto do ciclo, separado do caixa).
+                  </p>
+                )}
               </div>
-              {(installmentPreview.inLaterCyclesCount > 0 ||
-                installmentPreview.inEarlierCyclesCount > 0) && (
+
+              {recurrenceMode === 'parcelado' && installmentPreview.inLaterCyclesCount > 0 && (
                 <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                  {installmentPreview.inLaterCyclesCount > 0
-                    ? `+ ${installmentPreview.inLaterCyclesCount} parcela(s) em ciclos posteriores (${formatMoney(installmentPreview.inLaterCyclesTotal, false)})`
-                    : ''}
-                  {installmentPreview.inLaterCyclesCount > 0 &&
-                  installmentPreview.inEarlierCyclesCount > 0
-                    ? ' · '
-                    : ''}
-                  {installmentPreview.inEarlierCyclesCount > 0
-                    ? `${installmentPreview.inEarlierCyclesCount} parcela(s) em ciclo anterior`
-                    : ''}
+                  + {installmentPreview.inLaterCyclesCount} parcela(s) em ciclos posteriores (
+                  {formatMoney(installmentPreview.inLaterCyclesTotal, false)}) até{' '}
+                  {formatCompetenciaShort(
+                    addMonthsToCompetencia(previewFirstComp, effectiveInstallments - 1)
+                  )}
+                  .
                 </p>
               )}
-              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                {isOperationalUser
-                  ? 'Parcelas 1/N seguem a data de fechamento de cada cartão.'
-                  : 'Parcelas 1/N seguem o fechamento/vencimento do cartão sem alterar a competência do Checkpoint.'}
-              </p>
             </div>
           </div>
 
@@ -903,7 +1289,7 @@ export function QuickCaptureModal({
             </button>
             <button
               type="submit"
-              disabled={isReadingPhoto}
+              disabled={isReadingPhoto || targetCycleLocked}
               className="flex-1 sm:flex-initial min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <CheckCircle2 className="w-4 h-4" />

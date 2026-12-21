@@ -49,6 +49,14 @@ import {
   normalizeZeuShortcutLabel,
 } from '../storage/localDb';
 import { generateId, normalizeToISODate, parseBRL } from '../utils/format';
+import {
+  buildStructuredBackupTabsData,
+  CONFIG_CARTOES_BACKUP_HEADERS,
+  HISTORICO_FECHAMENTO_HEADERS,
+  LANCAMENTOS_ENTRADAS_HEADERS,
+  LANCAMENTOS_SAIDAS_HEADERS,
+  STRUCTURED_BACKUP_TABS,
+} from '../utils/backupWorkbook';
 
 export const DRIVE_FOLDER_NAME = 'Gestão Minimercado InHouse';
 export const SPREADSHEET_NAME = 'Controle Financeiro Minimercado InHouse';
@@ -423,6 +431,10 @@ async function ensureRequiredTabsAndHeaders(
     SHEET_TABS.LANCAMENTOS,
     SHEET_TABS.CONFIG,
     SHEET_TABS.LIXEIRA,
+    STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO,
+    STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS,
+    STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS,
+    STRUCTURED_BACKUP_TABS.CONFIG_CARTOES_BACKUP,
   ];
   const missing = required.filter((title) => !existingTitles.has(title));
 
@@ -459,6 +471,10 @@ async function ensureRequiredTabsAndHeaders(
     [SHEET_TABS.LANCAMENTOS]: LANCAMENTOS_HEADERS,
     [SHEET_TABS.CONFIG]: CONFIG_HEADERS,
     [SHEET_TABS.LIXEIRA]: LIXEIRA_HEADERS,
+    [STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO]: HISTORICO_FECHAMENTO_HEADERS,
+    [STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS]: LANCAMENTOS_SAIDAS_HEADERS,
+    [STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS]: LANCAMENTOS_ENTRADAS_HEADERS,
+    [STRUCTURED_BACKUP_TABS.CONFIG_CARTOES_BACKUP]: CONFIG_CARTOES_BACKUP_HEADERS,
   };
 
   required.forEach((tab, idx) => {
@@ -1392,6 +1408,7 @@ export async function pullFromGoogleSheets(
       const grossAmount = parseBRL(row[4]);
       if (!/^\d{4}-\d{2}$/.test(comp) || grossAmount <= 0) continue;
       const origin: InterTransferOrigin =
+        rawOrigin === 'PWA InHouse -> Inter' ||
         rawOrigin === 'Shoppbud -> Inter' ||
         rawOrigin === 'Zeu -> Inter' ||
         rawOrigin === 'PagBank -> Inter'
@@ -1937,6 +1954,10 @@ export async function pushToGoogleSheets(
     item.original.source,
   ]);
 
+  // Ensure both legacy tabs and the 4 fixed structured backup tabs exist
+  await ensureRequiredTabsAndHeaders(accessToken, spreadsheetId);
+  const structuredTabs = buildStructuredBackupTabsData(db);
+
   // Clear existing data rows (keeping tabs intact) then write clean batches
   await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
@@ -1949,6 +1970,10 @@ export async function pushToGoogleSheets(
           `${SHEET_TABS.LANCAMENTOS}!A1:P10000`,
           `${SHEET_TABS.CONFIG}!A1:F2000`,
           `${SHEET_TABS.LIXEIRA}!A1:K5000`,
+          `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:R5000`,
+          `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS}!A1:O10000`,
+          `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS}!A1:L5000`,
+          `${STRUCTURED_BACKUP_TABS.CONFIG_CARTOES_BACKUP}!A1:F2000`,
         ],
       }),
     }
@@ -1966,6 +1991,36 @@ export async function pushToGoogleSheets(
           { range: `${SHEET_TABS.LANCAMENTOS}!A1`, values: [LANCAMENTOS_HEADERS, ...lancamentoRows] },
           { range: `${SHEET_TABS.CONFIG}!A1`, values: [CONFIG_HEADERS, ...configRows] },
           { range: `${SHEET_TABS.LIXEIRA}!A1`, values: [LIXEIRA_HEADERS, ...lixeiraRows] },
+        ],
+      }),
+    }
+  );
+
+  // Write the 4 structured backup tabs with RAW so Ciclo (AAAA-MM) and Parcela (1/N) never get converted to dates
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: [
+          {
+            range: `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1`,
+            values: structuredTabs.historicoFechamento,
+          },
+          {
+            range: `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS}!A1`,
+            values: structuredTabs.lancamentosSaidas,
+          },
+          {
+            range: `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS}!A1`,
+            values: structuredTabs.lancamentosEntradas,
+          },
+          {
+            range: `${STRUCTURED_BACKUP_TABS.CONFIG_CARTOES_BACKUP}!A1`,
+            values: structuredTabs.configCartoesBackup,
+          },
         ],
       }),
     }

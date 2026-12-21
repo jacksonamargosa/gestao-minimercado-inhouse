@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { EvandroReportSnapshot } from '../types/finance';
 import {
+  addMonthsToCompetencia,
   formatBRL,
   formatCompetenciaLong,
   formatISOToBR,
@@ -40,6 +41,9 @@ export function EvandroAccountabilityReport({
   const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
 
   const hasProfit = snapshot.netProfit > 0;
+  const salesRefComp =
+    snapshot.salesCompetencia || addMonthsToCompetencia(snapshot.competencia, -1);
+  const pwaInhouseEntry = snapshot.pwaInhouseEntry || 0;
   const hasActiveCeiling = snapshot.restockCeilingActive > 0;
   const restockPctBar = hasActiveCeiling
     ? Math.min(100, Math.max(0, snapshot.restockPctUsed))
@@ -148,9 +152,16 @@ export function EvandroAccountabilityReport({
             <p className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
               1. Resumo Financeiro do Ciclo
             </p>
+            <div className="rounded-lg bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/20 px-2.5 py-1.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0]">
+              <strong>Referência / Defasagem:</strong> Venda Bruta, Retenção e Entradas no Inter
+              refletem as vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong> recebidas
+              no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>.
+            </div>
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[#475569] dark:text-[#94A3B8]">Venda Bruta (Shoppbud)</span>
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  Venda Bruta (Ref. {formatCompetenciaLong(salesRefComp)})
+                </span>
                 <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
                   {formatMoney(snapshot.grossSalesShoppbud, hideValues)}
                 </strong>
@@ -165,12 +176,20 @@ export function EvandroAccountabilityReport({
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[#475569] dark:text-[#94A3B8]">
-                  Entradas no Inter (Shoppbud + PagBank)
+                  Entradas no Inter ({pwaInhouseEntry > 0 ? 'PWA + ' : ''}Shoppbud + PagBank)
                 </span>
                 <strong className="num-value text-[#047857] dark:text-[#10B981]">
                   {formatMoney(snapshot.interShoppbudPlusPagbank, hideValues)}
                 </strong>
               </div>
+              {pwaInhouseEntry > 0 && (
+                <div className="pl-3 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                  <span>PWA InHouse (dia 01) → Inter</span>
+                  <span className="num-value font-semibold">
+                    {formatMoney(pwaInhouseEntry, hideValues)}
+                  </span>
+                </div>
+              )}
               <div className="pl-3 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
                 <span>Shoppbud → Inter · PagBank → Inter</span>
                 <span className="num-value">
@@ -250,7 +269,7 @@ export function EvandroAccountabilityReport({
               {!hasProfit && (
                 <div className="p-2.5 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D] font-bold flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>Sem lucro no mês — pró-labore R$ 0,00</span>
+                  <span>Sem distribuição por déficit — 70% Loja e 30% Evandro zerados (R$ 0,00)</span>
                 </div>
               )}
 
@@ -452,10 +471,17 @@ export function EvandroAccountabilityReport({
                 <h2 className="text-xs font-bold uppercase tracking-wider text-[#475569]">
                   Resumo Financeiro do Ciclo
                 </h2>
+                <p className="text-[11px] text-[#334155] bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg px-3 py-1.5">
+                  <strong>Nota de defasagem:</strong> Venda Bruta, Retenção e Entradas no Inter
+                  referem-se às vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong>{' '}
+                  recebidas no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>.
+                </p>
                 <table className="w-full text-xs border-collapse">
                   <tbody className="divide-y divide-[#E2E8F0]">
                     <tr>
-                      <td className="py-2 text-[#475569]">Venda Bruta (Shoppbud)</td>
+                      <td className="py-2 text-[#475569]">
+                        Venda Bruta Shoppbud (Ref. {formatCompetenciaLong(salesRefComp)})
+                      </td>
                       <td className="py-2 text-right font-bold num-value">
                         {formatBRL(snapshot.grossSalesShoppbud)}
                       </td>
@@ -470,12 +496,22 @@ export function EvandroAccountabilityReport({
                     </tr>
                     <tr>
                       <td className="py-2 text-[#0F172A] font-semibold">
-                        Entradas no Banco Inter (Shoppbud + PagBank)
+                        Entradas no Banco Inter ({pwaInhouseEntry > 0 ? 'PWA InHouse + ' : ''}Shoppbud + PagBank)
                       </td>
                       <td className="py-2 text-right font-bold num-value text-[#047857]">
                         {formatBRL(snapshot.interShoppbudPlusPagbank)}
                       </td>
                     </tr>
+                    {pwaInhouseEntry > 0 && (
+                      <tr>
+                        <td className="py-1.5 pl-4 text-[#475569]">
+                          PWA InHouse (dia 01) → Inter
+                        </td>
+                        <td className="py-1.5 text-right text-[#0F172A] font-semibold num-value">
+                          {formatBRL(pwaInhouseEntry)}
+                        </td>
+                      </tr>
+                    )}
                     <tr>
                       <td className="py-1.5 pl-4 text-[#475569]">
                         Shoppbud → Inter ({formatBRL(snapshot.shoppbudEntry)}) · PagBank → Inter (

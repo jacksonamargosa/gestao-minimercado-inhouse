@@ -16,7 +16,8 @@ import {
 } from './format';
 import {
   buildCanonicalKey,
-  findDuplicateTransaction,
+  buildExactAntiDuplicateKey,
+  getTransactionAntiDuplicateKey,
   inferExpenseCategory,
   normalizeDescriptionForKey,
 } from '../storage/localDb';
@@ -59,8 +60,21 @@ function stripAccents(str: string): string {
   return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
+function normalizeHeaderKey(header: string): string {
+  return stripAccents(header || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+}
+
+export function isDebitInvoiceCategory(cat: InvoiceItemCategory): boolean {
+  return cat === 'compra' || cat === 'tarifa_anuidade' || cat === 'encargo';
+}
+
 /**
  * Lines that MUST ALWAYS be discarded (Parcele Fácil, CET, barcodes, legal footers, limits, summary totals).
+ * NOTE: "Saldo anterior" / "Saldo pendente" / "Fatura anterior" are NO LONGER silently discarded here —
+ * they are explicitly classified as 'saldo_anterior' so the user sees them separated outside the purchase sum!
  */
 const GLOBAL_DISCARD_PATTERNS = [
   /parcele\s+f[aá]cil/i,
@@ -93,14 +107,11 @@ const GLOBAL_DISCARD_PATTERNS = [
   /saldos?\s+futuros?/i,
   /compras?\s+parceladas?\s+a\s+vencer/i,
   /limite\s+(?:total|dispon[ií]vel|de\s+cr[eé]dito|de\s+saque|utilizado)/i,
-  /saldo\s+anterior/i,
-  /fatura\s+anterior/i,
   /resumo\s+da\s+fatura/i,
   /total\s+dos?\s+lan[çc]amentos?/i,
   /total\s+de\s+despesas?/i,
   /total\s+cart[ãa]o/i,
   /^subtotal\b/i,
-  // Numeric barcode / linha digitável (e.g. 23790.12345 67890.123456 ... or 40+ digits)
   /\d{5}\.\d{5}\s+\d{5}\.\d{6}/,
   /\b\d{40,48}\b/,
 ];
@@ -116,7 +127,6 @@ function extractStatementTotalBRL(lines: string[]): number | null {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (!STATEMENT_TOTAL_PATTERNS.some((re) => re.test(line))) continue;
-    // Avoid picking up "Pagamento mínimo" on same line if it only has minimum
     if (/pagamento\s+m[ií]nimo/i.test(line) && !/total\s+da\s+(?:sua\s+)?fatura/i.test(line)) {
       continue;
     }
@@ -126,7 +136,6 @@ function extractStatementTotalBRL(lines: string[]): number | null {
       return Number(amountOnSameLine.amount.toFixed(2));
     }
 
-    // Sometimes PDF puts label on line i and value on line i+1
     if (i + 1 < lines.length) {
       const nextAmt = extractAmountFromLine(lines[i + 1]);
       if (nextAmt && nextAmt.amount > 0 && lines[i + 1].length <= 30) {
@@ -142,7 +151,6 @@ function extractAmountFromLine(line: string): {
   isNegative: boolean;
   matchedToken: string;
 } | null {
-  // Match Brazilian currency tokens (handles "- R$ 100,00", "R$ -100,00", "-100,00", "1.234,56-", "1.234,56 C")
   const amountRegex =
     /((?:-\s*)?(?:R\$\s*)?(?:-\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?:\s*[-C])?)/g;
   const matches = Array.from(line.matchAll(amountRegex));
@@ -159,7 +167,6 @@ function extractAmountFromLine(line: string): {
     }
   }
 
-  // Fallback for CSV dot-decimal values at end of line (e.g. 129.90 or -129.90)
   const dotRegex = /(-?\d+\.\d{2})(?:\s*$|[;\t,])/;
   const dotMatch = dotRegex.exec(line);
   if (dotMatch) {
@@ -176,13 +183,6 @@ function extractAmountFromLine(line: string): {
   return null;
 }
 
-/**
- * Extracts date from line, supporting:
- * - Inter format: "05 de dez. 2025", "14 de nov. de 2025", "3 de jan 2026"
- * - ISO: "2025-12-14"
- * - BR full: "14/12/2025", "14/12/25"
- * - Atacadão short: "14/12" (infers year properly across Dec/Jan rollover)
- */
 function extractDateFromLine(
   line: string,
   fallbackCompetencia: string,
@@ -192,7 +192,7 @@ function extractDateFromLine(
   const compYear = Number.parseInt(compYearStr, 10) || new Date().getFullYear();
   const compMonth = Number.parseInt(compMonthStr, 10) || 1;
 
-  // 1. Inter named date: "05 de dez. 2025" or "05 de dez. de 2025" or "05 dez 2025"
+  // 1. Inter named date: "05 de dez. 2025" or "05 de dez. de 2025"
   const interDateRe =
     /\b(\d{1,2})\s+(?:de\s+)?(jan|janeiro|fev|feb|fevereiro|mar|mar[çc]o|abr|apr|abril|mai|may|maio|jun|junho|jul|julho|ago|aug|agosto|set|sep|setembro|out|oct|outubro|nov|novembro|dez|dec|dezembro)\.?(?:\s+(?:de\s+)?(\d{4}))?\b/i;
   const interMatch = interDateRe.exec(line);
@@ -240,7 +240,7 @@ function extractDateFromLine(
     }
   }
 
-  // 4. DD/MM (Atacadão starts the line with DD/MM; avoid confusing with installment suffix at end)
+  // 4. DD/MM
   const brShortRe =
     cardName === 'Cartão Atacadão'
       ? /^[\s;]*(\d{1,2})\/(\d{1,2})(?=\s|;|\t|,|$)/
@@ -250,7 +250,6 @@ function extractDateFromLine(
     const d = Number.parseInt(brShort[1], 10);
     const m = Number.parseInt(brShort[2], 10);
     if (d >= 1 && d <= 31 && m >= 1 && m <= 12) {
-      // Handle year rollover cleanly (e.g. Dec purchase on Jan statement)
       const inferredYear = m > compMonth + 1 ? compYear - 1 : compYear;
       return {
         iso: `${inferredYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
@@ -268,11 +267,6 @@ function extractDateFromLine(
   };
 }
 
-/**
- * Extracts installment info per issuer:
- * - Banco Inter: "(Parcela 03 de 06)", "(Parcela 01 de 04)", "Parcela 3 de 6"
- * - Atacadão: " - 3/3", " 1-/3", " 2/2", " 3/12", " 02/06", "PARC 03/05"
- */
 function extractInstallmentInfo(
   descriptionArea: string,
   cardName: ImportCardName
@@ -281,7 +275,6 @@ function extractInstallmentInfo(
   total: number;
   cleanedText: string;
 } {
-  // Pattern 1 (Inter & explicit): "(Parcela 03 de 06)" or "Parcela 01 de 04" or "PARC 03/05"
   const explicitParcelaRe =
     /\(?\s*parc(?:ela)?\.?\s*(\d{1,2})\s*(?:de|\/|-)\s*(\d{1,2})\s*\)?/gi;
   const explicitMatches = Array.from(descriptionArea.matchAll(explicitParcelaRe));
@@ -302,7 +295,6 @@ function extractInstallmentInfo(
     }
   }
 
-  // Pattern 2 (Atacadão noisy suffixes & generic): " - 3/3", " 1-/3", " 2/2", " 3/12", " 02 / 06"
   const suffixRe =
     /(?:\s*[-–—]\s*|\s+)(\d{1,2})\s*[-]?\s*\/\s*(\d{1,2})(?:\s*(?:x|parc\.?))?(?=\s|$|[;,\)])/gi;
   const suffixMatches = Array.from(descriptionArea.matchAll(suffixRe));
@@ -312,7 +304,6 @@ function extractInstallmentInfo(
     const total = Number.parseInt(m[2], 10);
     const idx = m.index ?? 0;
 
-    // Avoid matching something at index 0 if it's still a date token
     if (idx === 0 && cardName === 'Cartão Atacadão') continue;
 
     if (total >= 2 && total <= 24 && current >= 1 && current <= total) {
@@ -330,6 +321,18 @@ function extractInstallmentInfo(
   return { current: 1, total: 1, cleanedText: descriptionArea };
 }
 
+function parseParcelaCell(raw: string): { current: number; total: number } {
+  const clean = (raw || '').trim();
+  if (!clean) return { current: 1, total: 1 };
+  const m = /(\d{1,2})\s*(?:\/|de|-)\s*(\d{1,2})/i.exec(clean);
+  if (m) {
+    const current = Math.max(1, Number.parseInt(m[1], 10) || 1);
+    const total = Math.max(current, Math.min(24, Number.parseInt(m[2], 10) || 1));
+    return { current, total };
+  }
+  return { current: 1, total: 1 };
+}
+
 function cleanDescriptionText(raw: string): string {
   return raw
     .replace(/[;|\t]+/g, ' ')
@@ -343,45 +346,75 @@ function cleanDescriptionText(raw: string): string {
 function classifyStatementLine(
   description: string,
   isNegative: boolean,
-  cardName: ImportCardName
+  _cardName: ImportCardName,
+  explicitType?: string
 ): InvoiceItemCategory {
   const norm = stripAccents(description).toLowerCase();
+  const normType = stripAccents(explicitType || '').toLowerCase();
 
-  // Credits / Payments (excluded from default purchase filter)
-  if (cardName === 'Cartão Atacadão') {
-    if (
-      /pagamento\s+(de\s+)?fatura|pagto\s+fatura|desconto\s+cart[ao]o|estorno|cr[eé]dito\s+em\s+fatura/i.test(
-        norm
-      ) ||
-      isNegative
-    ) {
+  // Explicit structured Tipo column priority (XLSX / CSV)
+  if (normType) {
+    if (/saldo[_\s-]*anterior|saldo[_\s-]*pendente|fatura[_\s-]*anterior/.test(normType)) {
+      return 'saldo_anterior';
+    }
+    if (/desconto/.test(normType)) {
+      return 'desconto';
+    }
+    if (/credito|pagamento|estorno/.test(normType)) {
       return 'credito_pagamento';
     }
-    if (/\banuidade\b|tarifa\s+de\s+anuidade/i.test(norm)) {
+    if (/anuidade/.test(normType)) {
       return 'tarifa_anuidade';
     }
-    if (/\biof\b|encargos|juros|multa/i.test(norm)) {
+    if (/encargo|tarifa|iof|juros/.test(normType)) {
       return 'encargo';
     }
-    return 'compra';
   }
 
-  // Banco Inter rules
+  // Saldo Anterior / Pendente (ALWAYS separated outside month purchase sum)
   if (
-    /pagamento\s+on\s*line|pagamento\s+(de\s+)?fatura|pagto\s+fatura|estorno|cr[eé]dito\s+em\s+fatura|cashback/i.test(
+    /saldo\s+anterior|saldo\s+pendente|fatura\s+anterior|saldo\s+restante|saldo\s+em\s+aberto/i.test(
+      norm
+    )
+  ) {
+    return 'saldo_anterior';
+  }
+
+  // Descontos (separated outside month purchase sum)
+  if (/desconto\s+cart[ao]o|desconto\s+em\s+fatura|\bdesconto\b/i.test(norm)) {
+    return 'desconto';
+  }
+
+  // Credits / Payments / Refunds (separated outside month purchase sum)
+  if (
+    /pagamento\s+on\s*line|pagamento\s+(de\s+)?fatura|pagto\s+fatura|estorno|cr[eé]dito\s+em\s+fatura|cashback|pgto\s+debito|pagamento\s+recebido/i.test(
       norm
     ) ||
     isNegative
   ) {
     return 'credito_pagamento';
   }
+
+  // Anuidade (incl. ANUIDADE Diferenciada) — DEBIT checked by default!
+  if (/\banuidade\b|tarifa\s+de\s+anuidade/i.test(norm)) {
+    return 'tarifa_anuidade';
+  }
+
+  // Encargos / IOF — DEBIT checked by default!
   if (/\biof\b|rev\s+juros\s+projetados|juros\s+projetados|juros\s+rotativo|encargos|multa/i.test(norm)) {
     return 'encargo';
   }
-  if (/\banuidade\b/i.test(norm)) {
-    return 'tarifa_anuidade';
-  }
+
   return 'compra';
+}
+
+function normalizeCardNameFromCell(raw: string, fallback: ImportCardName): ImportCardName {
+  const norm = stripAccents(raw || '').toLowerCase();
+  if (!norm) return fallback;
+  if (norm.includes('atacad')) return 'Cartão Atacadão';
+  if (norm.includes('inter')) return 'Banco Inter';
+  if (norm.includes('evandro')) return 'Cartão Evandro';
+  return raw.trim() || fallback;
 }
 
 function isAtacadaoSectionStart(line: string): boolean {
@@ -441,9 +474,11 @@ function parseSingleTransactionLine(
   competencia: string,
   currentCardMask?: string
 ): {
+  cardName: ImportCardName;
   description: string;
   normalizedDescription: string;
   purchaseDate: string;
+  dueDate?: string;
   amount: number;
   isNegative: boolean;
   currentInstallment: number;
@@ -456,27 +491,27 @@ function parseSingleTransactionLine(
 
   const dateInfo = extractDateFromLine(line, competencia, cardName);
 
-  // For real statements, require an explicit date on the line unless it's a clearly categorized line like ANUIDADE/IOF/PAGAMENTO
-  const looksLikeNonDatedFeeOrPayment =
-    /anuidade|pagamento\s+(?:de\s+fatura|on\s*line)|desconto\s+cart[ãa]o|\biof\b|rev\s+juros/i.test(
+  const looksLikeNonDatedFeeOrSpecial =
+    /anuidade|pagamento\s+(?:de\s+fatura|on\s*line)|desconto|\bsaldo\s+(?:anterior|pendente|restante)\b|fatura\s+anterior|\biof\b|rev\s+juros/i.test(
       line
     );
-  if (!dateInfo.hasExplicitDate && !looksLikeNonDatedFeeOrPayment) {
+  if (!dateInfo.hasExplicitDate && !looksLikeNonDatedFeeOrSpecial) {
     return null;
   }
 
-  // Remove matched amount and matched date from line before parsing installment + description
   let remaining = line;
   if (amountInfo.matchedToken) {
     const amtIdx = remaining.lastIndexOf(amountInfo.matchedToken);
     if (amtIdx !== -1) {
-      remaining = remaining.slice(0, amtIdx) + ' ' + remaining.slice(amtIdx + amountInfo.matchedToken.length);
+      remaining =
+        remaining.slice(0, amtIdx) + ' ' + remaining.slice(amtIdx + amountInfo.matchedToken.length);
     }
   }
   if (dateInfo.matchedToken) {
     const dtIdx = remaining.indexOf(dateInfo.matchedToken);
     if (dtIdx !== -1) {
-      remaining = remaining.slice(0, dtIdx) + ' ' + remaining.slice(dtIdx + dateInfo.matchedToken.length);
+      remaining =
+        remaining.slice(0, dtIdx) + ' ' + remaining.slice(dtIdx + dateInfo.matchedToken.length);
     }
   }
 
@@ -484,7 +519,6 @@ function parseSingleTransactionLine(
   const description = cleanDescriptionText(inst.cleanedText);
   if (!description || description.length < 2) return null;
 
-  // Discard pure numbers or stray headers that slipped through
   if (/^[\d.,\s/%-]+$/.test(description)) return null;
 
   const category = classifyStatementLine(description, amountInfo.isNegative, cardName);
@@ -492,6 +526,7 @@ function parseSingleTransactionLine(
   const inlineMask = extractInterCardMask(line) || currentCardMask;
 
   return {
+    cardName,
     description,
     normalizedDescription,
     purchaseDate: dateInfo.iso,
@@ -536,268 +571,244 @@ function matchesNextInvoiceReference(
   });
 }
 
-/**
- * Issuer-aware deterministic statement parser for Atacadão (Mastercard Gold) and Banco Inter.
- * Performs:
- * 1. Section gating ("LANÇAMENTOS NO BRASIL" for Atacadão; "Despesas da fatura" + "Próxima fatura" for Inter)
- * 2. Strict filtering of Parcele Fácil, CET, barcodes, legal footers, limits, and summary totals
- * 3. Canonical key + fuzzy (±1 day / ±R$ 0,05) duplicate verification against Lancamentos_Contas
- * 4. Remaining installment audit without duplicating already-existing future months or "Próxima fatura"
- */
-export function parseInvoiceStatement(
-  rawText: string,
-  cardName: ImportCardName,
-  invoiceCompetencia: string,
-  existingTransactions: FinanceTransaction[]
-): InvoiceParseResult {
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter((l) => l.length >= 3);
-
-  const statementTotalBRL = extractStatementTotalBRL(lines);
-
-  const hasAtacadaoSectionHeader =
-    cardName === 'Cartão Atacadão' && lines.some((l) => isAtacadaoSectionStart(l));
-  const hasInterSectionHeader =
-    cardName === 'Banco Inter' &&
-    lines.some((l) => isInterDespesasStart(l) || isInterProximaFaturaStart(l));
-
-  type SectionState = 'idle' | 'active' | 'proxima_fatura' | 'stopped';
-  let sectionState: SectionState =
-    hasAtacadaoSectionHeader || hasInterSectionHeader ? 'idle' : 'active';
-  let currentCardMask: string | undefined;
-  let discardedLinesCount = 0;
-
-  const rawCurrentEntries: Array<
-    NonNullable<ReturnType<typeof parseSingleTransactionLine>> & { rawLine: string }
-  > = [];
-  const nextInvoiceReference: NextInvoiceReferenceItem[] = [];
-  const nextComp = addMonthsToCompetencia(invoiceCompetencia, 1);
-
-  for (const line of lines) {
-    // Track Inter card mask headers even before/between items (e.g. "Cartão 5497****2042")
-    if (cardName === 'Banco Inter') {
-      const detectedMask = extractInterCardMask(line);
-      if (detectedMask) {
-        currentCardMask = detectedMask;
+function parseCsvLine(line: string, delimiter: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
       }
-
-      if (isInterProximaFaturaStart(line)) {
-        sectionState = 'proxima_fatura';
-        continue;
-      }
-      if (isInterDespesasStart(line)) {
-        sectionState = 'active';
-        continue;
-      }
-      if (isInterSectionStop(line)) {
-        if (hasInterSectionHeader) sectionState = 'stopped';
-        discardedLinesCount += 1;
-        continue;
-      }
+    } else if (ch === delimiter && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
     } else {
-      // Atacadão Mastercard Gold
-      if (isAtacadaoSectionStart(line)) {
-        sectionState = 'active';
-        continue;
-      }
-      if (isAtacadaoSectionStop(line)) {
-        if (hasAtacadaoSectionHeader) sectionState = 'stopped';
-        discardedLinesCount += 1;
-        continue;
-      }
+      cur += ch;
     }
+  }
+  out.push(cur.trim());
+  return out;
+}
 
-    if (sectionState === 'idle' || sectionState === 'stopped') {
-      discardedLinesCount += 1;
-      continue;
-    }
+interface StructuredRowCandidate {
+  cardName: ImportCardName;
+  description: string;
+  normalizedDescription: string;
+  purchaseDate: string;
+  dueDate?: string;
+  amount: number;
+  isNegative: boolean;
+  currentInstallment: number;
+  totalInstallments: number;
+  category: InvoiceItemCategory;
+  cardMask?: string;
+  rawLine: string;
+}
 
-    if (GLOBAL_DISCARD_PATTERNS.some((re) => re.test(line))) {
-      discardedLinesCount += 1;
-      continue;
-    }
+/**
+ * Attempts structured table parsing for XLSX/CSV with Portuguese headers:
+ * Cartao, Vencimento_Fatura, Data, Descricao, Parcela, Valor_RS, Tipo
+ */
+function tryParseStructuredRows(
+  rows2D: string[][],
+  defaultCardName: ImportCardName,
+  invoiceCompetencia: string
+): {
+  entries: StructuredRowCandidate[];
+  detectedColumns: string[];
+  detectedDueDate?: string;
+  discardedCount: number;
+} | null {
+  if (rows2D.length < 2) return null;
 
-    if (sectionState === 'proxima_fatura') {
-      const parsedNext = parseSingleTransactionLine(line, cardName, nextComp, currentCardMask);
-      if (parsedNext && parsedNext.category === 'compra') {
-        nextInvoiceReference.push({
-          cardMask: parsedNext.cardMask,
-          description: parsedNext.description,
-          normalizedDescription: parsedNext.normalizedDescription,
-          purchaseDate: parsedNext.purchaseDate,
-          installmentNumber: parsedNext.currentInstallment,
-          totalInstallments: parsedNext.totalInstallments,
-          amount: parsedNext.amount,
-          rawLine: line,
-        });
-      }
-      continue;
-    }
+  // Locate header row within first 5 rows
+  let headerIdx = -1;
+  let headersRaw: string[] = [];
+  let headersNorm: string[] = [];
 
-    // Active statement transactions section
-    const parsedLine = parseSingleTransactionLine(
-      line,
-      cardName,
-      invoiceCompetencia,
-      currentCardMask
+  for (let r = 0; r < Math.min(5, rows2D.length); r += 1) {
+    const row = rows2D[r].map((c) => (c || '').trim());
+    const norm = row.map(normalizeHeaderKey);
+    const hasDesc = norm.some((h) =>
+      ['descricao', 'estabelecimento', 'lancamento', 'historico', 'compra', 'item'].includes(h)
     );
-    if (!parsedLine) {
-      discardedLinesCount += 1;
-      continue;
+    const hasVal = norm.some((h) =>
+      ['valor_rs', 'valor_r', 'valor', 'valor_parcela', 'quantia', 'total'].includes(h)
+    );
+    if (hasDesc && hasVal) {
+      headerIdx = r;
+      headersRaw = row.filter(Boolean);
+      headersNorm = norm;
+      break;
     }
-
-    rawCurrentEntries.push({ ...parsedLine, rawLine: line });
   }
 
-  // Build ParsedInvoiceItem list with strict canonical key + fuzzy duplicate verification
-  const batchSeenKeys = new Set<string>();
-  const items: ParsedInvoiceItem[] = [];
+  if (headerIdx === -1) return null;
 
-  for (const entry of rawCurrentEntries) {
-    const canonicalKey = buildCanonicalKey({
-      cardName,
-      competencia: invoiceCompetencia,
-      description: entry.description,
-      installmentNumber: entry.currentInstallment,
-      totalInstallments: entry.totalInstallments,
-      amount: entry.amount,
-    });
+  const findCol = (aliases: string[]): number =>
+    headersNorm.findIndex((h) => aliases.includes(h));
 
-    let isDuplicate = false;
-    let duplicateReason: ParsedInvoiceItem['duplicateReason'];
-    let duplicateMatchSummary: string | undefined;
+  const idxCartao = findCol(['cartao', 'meio', 'forma_pagamento', 'meio_cartao']);
+  const idxVenc = findCol(['vencimento_fatura', 'vencimento', 'data_vencimento']);
+  const idxData = findCol(['data', 'data_compra', 'data_lancamento']);
+  const idxDesc = findCol([
+    'descricao',
+    'estabelecimento',
+    'lancamento',
+    'historico',
+    'compra',
+    'item',
+  ]);
+  const idxParcela = findCol(['parcela', 'parcelas', 'parc']);
+  const idxValor = findCol(['valor_rs', 'valor_r', 'valor', 'valor_parcela', 'quantia', 'total']);
+  const idxTipo = findCol(['tipo', 'categoria_fatura', 'natureza']);
 
-    const dbMatch = findDuplicateTransaction(
-      {
-        cardName,
-        competencia: invoiceCompetencia,
-        purchaseDate: entry.purchaseDate,
-        description: entry.description,
-        installmentNumber: entry.currentInstallment,
-        totalInstallments: entry.totalInstallments,
-        amount: entry.amount,
-      },
-      existingTransactions
-    );
+  const entries: StructuredRowCandidate[] = [];
+  let detectedDueDate: string | undefined;
+  let discardedCount = 0;
 
-    if (dbMatch) {
-      isDuplicate = true;
-      duplicateReason = dbMatch.reason;
-      duplicateMatchSummary = dbMatch.summary;
-    } else if (batchSeenKeys.has(canonicalKey)) {
-      isDuplicate = true;
-      duplicateReason = 'batch';
-      duplicateMatchSummary = 'Linha repetida nesta mesma fatura';
-    }
-    batchSeenKeys.add(canonicalKey);
+  for (let r = headerIdx + 1; r < rows2D.length; r += 1) {
+    const row = rows2D[r];
+    if (!row || row.every((c) => !String(c || '').trim())) continue;
 
-    const isLastInstallment =
-      entry.totalInstallments > 1 && entry.currentInstallment >= entry.totalInstallments;
-
-    // Count how many remaining installments (k+1..n) are NEW vs already in Lancamentos_Contas
-    let futureInstallmentsToCreate = 0;
-    let existingFutureCount = 0;
-
-    if (entry.category === 'compra' && entry.currentInstallment < entry.totalInstallments) {
-      for (let k = entry.currentInstallment + 1; k <= entry.totalInstallments; k += 1) {
-        const futureComp = addMonthsToCompetencia(
-          invoiceCompetencia,
-          k - entry.currentInstallment
-        );
-        const alreadyExists = findDuplicateTransaction(
-          {
-            cardName,
-            competencia: futureComp,
-            purchaseDate: entry.purchaseDate,
-            description: entry.description,
-            installmentNumber: k,
-            totalInstallments: entry.totalInstallments,
-            amount: entry.amount,
-          },
-          existingTransactions
-        );
-        if (alreadyExists) {
-          existingFutureCount += 1;
-        } else {
-          futureInstallmentsToCreate += 1;
-        }
-      }
+    const rawDesc = String(row[idxDesc] ?? '').trim();
+    const rawVal = String(row[idxValor] ?? '').trim();
+    if (!rawDesc || !rawVal) {
+      discardedCount += 1;
+      continue;
     }
 
-    const nextInvoiceConfirmed = matchesNextInvoiceReference(entry, nextInvoiceReference);
+    const rowCard =
+      idxCartao >= 0
+        ? normalizeCardNameFromCell(String(row[idxCartao] ?? ''), defaultCardName)
+        : defaultCardName;
 
-    // Default selection rule: ONLY non-duplicate purchases ('compra') are pre-selected!
-    // Credits/Payments, Tarifa/Anuidade, Encargos, and Duplicates are unchecked by default.
-    const defaultSelected = entry.category === 'compra' && !isDuplicate;
+    const rawVenc = idxVenc >= 0 ? String(row[idxVenc] ?? '').trim() : '';
+    const dueIso = rawVenc
+      ? extractDateFromLine(rawVenc, invoiceCompetencia, rowCard).iso
+      : undefined;
+    if (dueIso && !detectedDueDate) detectedDueDate = dueIso;
 
-    items.push({
-      tempId: generateId('TMP'),
-      selected: defaultSelected,
-      cardName,
-      cardMask: entry.cardMask,
-      category: entry.category,
-      expenseCategory: inferExpenseCategory(entry.description, 'cartao', entry.category),
-      description: entry.description,
-      normalizedDescription: entry.normalizedDescription,
-      purchaseDate: entry.purchaseDate,
-      invoiceCompetencia,
-      installmentAmount: entry.amount,
-      currentInstallment: entry.currentInstallment,
-      totalInstallments: entry.totalInstallments,
-      isLastInstallment,
-      canonicalKey,
-      isDuplicate,
-      duplicateReason,
-      duplicateMatchSummary,
-      futureInstallmentsToCreate,
-      existingFutureCount,
-      nextInvoiceConfirmed,
-      rawLine: entry.rawLine,
+    const rawData = idxData >= 0 ? String(row[idxData] ?? '').trim() : '';
+    const dateInfo = extractDateFromLine(rawData || rawDesc, invoiceCompetencia, rowCard);
+
+    const isNegative =
+      /^-/.test(rawVal) || /R\$\s*-/.test(rawVal) || /[-C]\s*$/i.test(rawVal);
+    const parsedNum = parseBRL(rawVal.replace(/[C-]/gi, ''));
+    if (!Number.isFinite(parsedNum) || parsedNum <= 0) {
+      discardedCount += 1;
+      continue;
+    }
+
+    const rawParcela = idxParcela >= 0 ? String(row[idxParcela] ?? '').trim() : '';
+    let inst = rawParcela
+      ? parseParcelaCell(rawParcela)
+      : { current: 1, total: 1 };
+    let cleanDesc = cleanDescriptionText(rawDesc);
+    if (inst.total === 1) {
+      const fromDesc = extractInstallmentInfo(cleanDesc, rowCard);
+      inst = { current: fromDesc.current, total: fromDesc.total };
+      cleanDesc = cleanDescriptionText(fromDesc.cleanedText);
+    }
+    if (!cleanDesc) {
+      discardedCount += 1;
+      continue;
+    }
+
+    const rawTipo = idxTipo >= 0 ? String(row[idxTipo] ?? '').trim() : '';
+    const category = classifyStatementLine(cleanDesc, isNegative, rowCard, rawTipo);
+
+    entries.push({
+      cardName: rowCard,
+      description: cleanDesc,
+      normalizedDescription: normalizeDescriptionForKey(cleanDesc),
+      purchaseDate: dateInfo.iso,
+      dueDate: dueIso,
+      amount: Number(parsedNum.toFixed(2)),
+      isNegative,
+      currentInstallment: inst.current,
+      totalInstallments: inst.total,
+      category,
+      rawLine: row.join(' ; '),
     });
   }
 
   return {
-    items,
-    nextInvoiceReference,
-    statementTotalBRL,
-    sectionUsed: hasAtacadaoSectionHeader
-      ? 'LANÇAMENTOS NO BRASIL'
-      : hasInterSectionHeader
-        ? 'Despesas da fatura'
-        : null,
-    discardedLinesCount,
+    entries,
+    detectedColumns: headersRaw,
+    detectedDueDate,
+    discardedCount,
   };
 }
 
+export interface ExtractedInvoiceFilePayload {
+  rawText: string;
+  sourceFormat: 'pdf' | 'xlsx' | 'csv' | 'text';
+  tableRows?: string[][];
+  isScannedPdfWarning?: boolean;
+  rawLinesCount: number;
+}
+
 /**
- * Extracts readable text lines from uploaded CSV, TXT, Excel (.xlsx/.xls), or PDF (.pdf) files.
+ * Extracts structured rows (for XLSX/CSV) or visual text lines (for PDF/TXT),
+ * plus scanned-PDF detection when a PDF has no selectable text layer.
  */
-export async function extractTextFromInvoiceFile(file: File): Promise<string> {
+export async function extractInvoiceFilePayload(
+  file: File
+): Promise<ExtractedInvoiceFilePayload> {
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
 
   if (ext === 'csv' || ext === 'txt') {
-    return file.text();
+    const rawText = await file.text();
+    const lines = rawText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const delimiter = lines[0]?.includes(';') ? ';' : lines[0]?.includes('\t') ? '\t' : ',';
+    const tableRows =
+      ext === 'csv' || (lines[0] && (lines[0].includes(';') || lines[0].includes(',')))
+        ? lines.map((l) => parseCsvLine(l, delimiter))
+        : undefined;
+    return {
+      rawText,
+      sourceFormat: ext === 'csv' ? 'csv' : 'text',
+      tableRows,
+      rawLinesCount: lines.length,
+    };
   }
 
   if (ext === 'xlsx' || ext === 'xls') {
     const buffer = await file.arrayBuffer();
     const workbook = XLSX.read(buffer, { type: 'array' });
-    const lines: string[] = [];
-    for (const sheetName of workbook.SheetNames) {
-      const sheet = workbook.Sheets[sheetName];
+    const allLines: string[] = [];
+    const primaryTableRows: string[][] = [];
+
+    for (let sIdx = 0; sIdx < workbook.SheetNames.length; sIdx += 1) {
+      const sheet = workbook.Sheets[workbook.SheetNames[sIdx]];
       const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false });
       for (const row of rows) {
         if (!Array.isArray(row)) continue;
-        const joined = row
-          .map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()))
-          .filter(Boolean)
-          .join(' ; ');
-        if (joined) lines.push(joined);
+        const cells = row.map((cell) =>
+          cell === null || cell === undefined ? '' : String(cell).trim()
+        );
+        if (cells.some(Boolean)) {
+          if (sIdx === 0) primaryTableRows.push(cells);
+          allLines.push(cells.filter(Boolean).join(' ; '));
+        }
       }
     }
-    return lines.join('\n');
+
+    return {
+      rawText: allLines.join('\n'),
+      sourceFormat: 'xlsx',
+      tableRows: primaryTableRows,
+      rawLinesCount: allLines.length,
+    };
   }
 
   if (ext === 'pdf') {
@@ -814,7 +825,6 @@ export async function extractTextFromInvoiceFile(file: File): Promise<string> {
       const page = await pdf.getPage(pageNum);
       const content = await page.getTextContent();
 
-      // Group text items by vertical Y coordinate to reconstruct visual statement rows
       const rowsByY = new Map<number, Array<{ x: number; text: string }>>();
       for (const item of content.items) {
         if (!('str' in item) || !item.str.trim()) continue;
@@ -836,8 +846,326 @@ export async function extractTextFromInvoiceFile(file: File): Promise<string> {
       }
     }
 
-    return allLines.join('\n');
+    const rawText = allLines.join('\n');
+    const readableChars = rawText.replace(/\s+/g, '').length;
+    const isScannedPdfWarning = pdf.numPages > 0 && (allLines.length < 3 || readableChars < 45);
+
+    return {
+      rawText,
+      sourceFormat: 'pdf',
+      isScannedPdfWarning,
+      rawLinesCount: allLines.length,
+    };
   }
 
-  throw new Error('Formato não suportado. Envie arquivos CSV, Excel (.xlsx/.xls), PDF ou TXT.');
+  throw new Error(
+    'Formato não suportado. Envie arquivos PDF (.pdf), Excel (.xlsx/.xls), CSV (.csv) ou TXT.'
+  );
+}
+
+/**
+ * Backward-compatible plain text extractor.
+ */
+export async function extractTextFromInvoiceFile(file: File): Promise<string> {
+  const payload = await extractInvoiceFilePayload(file);
+  return payload.rawText;
+}
+
+/**
+ * Bulletproof invoice statement parser supporting:
+ * 1. Structured XLSX / CSV tables with Portuguese headers (Cartao, Vencimento_Fatura, Data, Descricao, Parcela, Valor_RS, Tipo)
+ * 2. PDF / pasted text statements (Atacadão Mastercard Gold & Banco Inter)
+ * 3. ALL debit items pre-selected by default (including ANUIDADE Diferenciada & Encargos)
+ * 4. Credits/Payments/Refunds, Discounts, and Saldo Anterior/Pendente automatically separated OUTSIDE the purchase sum
+ * 5. Exact anti-duplicity validation by key (Cartao|Data|Valor|Parcela) — zero false positives on different days (e.g. 28/11 vs 22/11)
+ */
+export function parseInvoiceStatement(
+  rawText: string,
+  cardName: ImportCardName,
+  invoiceCompetencia: string,
+  existingTransactions: FinanceTransaction[],
+  options?: {
+    sourceFormat?: 'pdf' | 'xlsx' | 'csv' | 'text';
+    tableRows?: string[][];
+    isScannedPdfWarning?: boolean;
+  }
+): InvoiceParseResult {
+  const sourceFormat = options?.sourceFormat || 'text';
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length >= 2);
+
+  const statementTotalBRL = extractStatementTotalBRL(lines);
+
+  let rawCurrentEntries: StructuredRowCandidate[] = [];
+  const nextInvoiceReference: NextInvoiceReferenceItem[] = [];
+  let detectedColumns: string[] = [];
+  let detectedDueDate: string | undefined;
+  let discardedLinesCount = 0;
+  let sectionUsed: string | null = null;
+
+  // Attempt structured CSV/XLSX parsing first when tableRows provided or text looks delimited
+  const candidateRows =
+    options?.tableRows ||
+    (lines.length >= 2 && (lines[0].includes(';') || lines[0].includes(','))
+      ? lines.map((l) => parseCsvLine(l, lines[0].includes(';') ? ';' : ','))
+      : undefined);
+
+  const structuredAttempt = candidateRows
+    ? tryParseStructuredRows(candidateRows, cardName, invoiceCompetencia)
+    : null;
+
+  if (structuredAttempt && structuredAttempt.entries.length > 0) {
+    rawCurrentEntries = structuredAttempt.entries;
+    detectedColumns = structuredAttempt.detectedColumns;
+    detectedDueDate = structuredAttempt.detectedDueDate;
+    discardedLinesCount = structuredAttempt.discardedCount;
+    sectionUsed = `Tabela estruturada (${detectedColumns.join(', ')})`;
+  } else {
+    // Line-by-line issuer-aware statement parser (PDF / pasted text)
+    const hasAtacadaoSectionHeader =
+      cardName === 'Cartão Atacadão' && lines.some((l) => isAtacadaoSectionStart(l));
+    const hasInterSectionHeader =
+      cardName === 'Banco Inter' &&
+      lines.some((l) => isInterDespesasStart(l) || isInterProximaFaturaStart(l));
+
+    type SectionState = 'idle' | 'active' | 'proxima_fatura' | 'stopped';
+    let sectionState: SectionState =
+      hasAtacadaoSectionHeader || hasInterSectionHeader ? 'idle' : 'active';
+    let currentCardMask: string | undefined;
+    const nextComp = addMonthsToCompetencia(invoiceCompetencia, 1);
+
+    for (const line of lines) {
+      if (cardName === 'Banco Inter') {
+        const detectedMask = extractInterCardMask(line);
+        if (detectedMask) currentCardMask = detectedMask;
+
+        if (isInterProximaFaturaStart(line)) {
+          sectionState = 'proxima_fatura';
+          continue;
+        }
+        if (isInterDespesasStart(line)) {
+          sectionState = 'active';
+          continue;
+        }
+        if (isInterSectionStop(line)) {
+          if (hasInterSectionHeader) sectionState = 'stopped';
+          discardedLinesCount += 1;
+          continue;
+        }
+      } else {
+        if (isAtacadaoSectionStart(line)) {
+          sectionState = 'active';
+          continue;
+        }
+        if (isAtacadaoSectionStop(line)) {
+          if (hasAtacadaoSectionHeader) sectionState = 'stopped';
+          discardedLinesCount += 1;
+          continue;
+        }
+      }
+
+      if (sectionState === 'idle' || sectionState === 'stopped') {
+        // Still capture explicit Saldo Anterior lines outside sections if they carry a value
+        if (/saldo\s+(?:anterior|pendente)/i.test(line)) {
+          const parsedSaldo = parseSingleTransactionLine(
+            line,
+            cardName,
+            invoiceCompetencia,
+            currentCardMask
+          );
+          if (parsedSaldo && parsedSaldo.category === 'saldo_anterior') {
+            rawCurrentEntries.push({ ...parsedSaldo, rawLine: line });
+            continue;
+          }
+        }
+        discardedLinesCount += 1;
+        continue;
+      }
+
+      if (GLOBAL_DISCARD_PATTERNS.some((re) => re.test(line))) {
+        discardedLinesCount += 1;
+        continue;
+      }
+
+      if (sectionState === 'proxima_fatura') {
+        const parsedNext = parseSingleTransactionLine(line, cardName, nextComp, currentCardMask);
+        if (parsedNext && parsedNext.category === 'compra') {
+          nextInvoiceReference.push({
+            cardMask: parsedNext.cardMask,
+            description: parsedNext.description,
+            normalizedDescription: parsedNext.normalizedDescription,
+            purchaseDate: parsedNext.purchaseDate,
+            installmentNumber: parsedNext.currentInstallment,
+            totalInstallments: parsedNext.totalInstallments,
+            amount: parsedNext.amount,
+            rawLine: line,
+          });
+        }
+        continue;
+      }
+
+      const parsedLine = parseSingleTransactionLine(
+        line,
+        cardName,
+        invoiceCompetencia,
+        currentCardMask
+      );
+      if (!parsedLine) {
+        discardedLinesCount += 1;
+        continue;
+      }
+
+      rawCurrentEntries.push({ ...parsedLine, rawLine: line });
+    }
+
+    sectionUsed = hasAtacadaoSectionHeader
+      ? 'LANÇAMENTOS NO BRASIL'
+      : hasInterSectionHeader
+        ? 'Despesas da fatura'
+        : null;
+
+    if (structuredAttempt?.detectedColumns?.length) {
+      detectedColumns = structuredAttempt.detectedColumns;
+    } else if (rawCurrentEntries.length > 0) {
+      detectedColumns = ['Data', 'Descrição', 'Parcela', 'Valor_RS', 'Tipo'];
+    }
+  }
+
+  // Exact anti-duplicity index: Cartao|Data|Valor|Parcela
+  // Avoids false positives on purchases from different days (e.g. 28/11 vs 22/11)
+  const existingExactMap = new Map<string, FinanceTransaction>();
+  for (const tx of existingTransactions) {
+    const key = getTransactionAntiDuplicateKey(tx);
+    if (!existingExactMap.has(key)) {
+      existingExactMap.set(key, tx);
+    }
+  }
+
+  const batchSeenExactKeys = new Set<string>();
+  const items: ParsedInvoiceItem[] = [];
+
+  for (const entry of rawCurrentEntries) {
+    const resolvedCard = entry.cardName || cardName;
+    const antiDuplicateKey = buildExactAntiDuplicateKey({
+      cardName: resolvedCard,
+      purchaseDate: entry.purchaseDate,
+      amount: entry.amount,
+      installmentNumber: entry.currentInstallment,
+      totalInstallments: entry.totalInstallments,
+    });
+
+    const canonicalKey = buildCanonicalKey({
+      cardName: resolvedCard,
+      competencia: invoiceCompetencia,
+      description: entry.description,
+      installmentNumber: entry.currentInstallment,
+      totalInstallments: entry.totalInstallments,
+      amount: entry.amount,
+    });
+
+    let isDuplicate = false;
+    let duplicateReason: ParsedInvoiceItem['duplicateReason'];
+    let duplicateMatchSummary: string | undefined;
+
+    const exactDbMatch = existingExactMap.get(antiDuplicateKey);
+    if (exactDbMatch) {
+      isDuplicate = true;
+      duplicateReason = 'exact';
+      duplicateMatchSummary = `Chave exata já lançada (${resolvedCard} · ${exactDbMatch.purchaseDate} · ${exactDbMatch.installmentNumber}/${exactDbMatch.totalInstallments} · R$ ${exactDbMatch.amount.toFixed(2).replace('.', ',')})`;
+    } else if (batchSeenExactKeys.has(antiDuplicateKey)) {
+      isDuplicate = true;
+      duplicateReason = 'batch';
+      duplicateMatchSummary = 'Linha repetida com mesma chave (Cartão + Data + Valor + Parcela) nesta fatura';
+    }
+    batchSeenExactKeys.add(antiDuplicateKey);
+
+    const isLastInstallment =
+      entry.totalInstallments > 1 && entry.currentInstallment >= entry.totalInstallments;
+
+    // Count remaining future installments (k+1..n) not yet created in DB (exact key)
+    let futureInstallmentsToCreate = 0;
+    let existingFutureCount = 0;
+
+    if (isDebitInvoiceCategory(entry.category) && entry.currentInstallment < entry.totalInstallments) {
+      for (let k = entry.currentInstallment + 1; k <= entry.totalInstallments; k += 1) {
+        const futureExactKey = buildExactAntiDuplicateKey({
+          cardName: resolvedCard,
+          purchaseDate: entry.purchaseDate,
+          amount: entry.amount,
+          installmentNumber: k,
+          totalInstallments: entry.totalInstallments,
+        });
+        if (existingExactMap.has(futureExactKey)) {
+          existingFutureCount += 1;
+        } else {
+          futureInstallmentsToCreate += 1;
+        }
+      }
+    }
+
+    const nextInvoiceConfirmed = matchesNextInvoiceReference(entry, nextInvoiceReference);
+
+    // ALL debit items (compra, tarifa_anuidade incl. ANUIDADE Diferenciada, encargo) are checked by default unless exact duplicate!
+    // Credits/Payments, Discounts, and Saldo Anterior are ALWAYS unchecked & separated outside the purchase sum.
+    const defaultSelected = isDebitInvoiceCategory(entry.category) && !isDuplicate;
+
+    items.push({
+      tempId: generateId('TMP'),
+      selected: defaultSelected,
+      cardName: resolvedCard,
+      cardMask: entry.cardMask,
+      category: entry.category,
+      expenseCategory: inferExpenseCategory(entry.description, 'cartao', entry.category),
+      description: entry.description,
+      normalizedDescription: entry.normalizedDescription,
+      purchaseDate: entry.purchaseDate,
+      dueDate: entry.dueDate || detectedDueDate,
+      invoiceCompetencia,
+      installmentAmount: entry.amount,
+      currentInstallment: entry.currentInstallment,
+      totalInstallments: entry.totalInstallments,
+      isLastInstallment,
+      canonicalKey,
+      antiDuplicateKey,
+      isDuplicate,
+      duplicateReason,
+      duplicateMatchSummary,
+      forceImportDuplicate: false,
+      futureInstallmentsToCreate,
+      existingFutureCount,
+      nextInvoiceConfirmed,
+      rawLine: entry.rawLine,
+    });
+  }
+
+  let diagnosticsMessage = '';
+  if (options?.isScannedPdfWarning) {
+    diagnosticsMessage =
+      'Aviso: este PDF parece escaneado (imagem sem texto selecionável). Exporte em XLSX/CSV ou cole as linhas no campo de texto.';
+  } else if (items.length === 0) {
+    diagnosticsMessage =
+      detectedColumns.length > 0
+        ? `Colunas detectadas (${detectedColumns.join(', ')}), mas nenhum lançamento válido foi encontrado.`
+        : 'Nenhuma linha de fatura reconhecida. Para XLSX/CSV use os cabeçalhos: Cartao, Vencimento_Fatura, Data, Descricao, Parcela, Valor_RS, Tipo.';
+  } else {
+    const debitCount = items.filter((i) => isDebitInvoiceCategory(i.category)).length;
+    const sepCount = items.length - debitCount;
+    diagnosticsMessage = `${items.length} item(ns) lido(s) (${debitCount} débito(s), ${sepCount} separado(s) fora da soma) · Colunas: ${detectedColumns.join(', ') || 'Detecção automática'}`;
+  }
+
+  return {
+    items,
+    nextInvoiceReference,
+    statementTotalBRL,
+    sectionUsed,
+    discardedLinesCount,
+    sourceFormat,
+    detectedColumns,
+    isScannedPdfWarning: Boolean(options?.isScannedPdfWarning),
+    detectedDueDate,
+    rawLinesCount: lines.length,
+    diagnosticsMessage,
+  };
 }

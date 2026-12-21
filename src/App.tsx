@@ -75,7 +75,6 @@ import {
   appendAuditLog,
   applyBillOrPixEdit,
   buildCardCyclesFromCards,
-  createDatedBackupSnapshot,
   createInitialDB,
   DB_STORAGE_KEY,
   enqueuePendingSync,
@@ -102,6 +101,8 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickActionFab, type QuickCaptureMode } from './components/QuickActionFab';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
 import { APP_BUILD_TIME_BR, APP_VERSION } from './utils/appVersion';
+import { loadDBFromIndexedDB } from './storage/indexedDbMirror';
+import { downloadDatedExcelBackup } from './utils/backupWorkbook';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -164,6 +165,26 @@ export default function App() {
   useEffect(() => {
     saveLocalDB(db);
   }, [db]);
+
+  // Recover mirrored DB from IndexedDB if localStorage was cleared
+  useEffect(() => {
+    let active = true;
+    try {
+      const hasLocal = Boolean(window.localStorage.getItem(DB_STORAGE_KEY));
+      if (!hasLocal) {
+        void loadDBFromIndexedDB().then((mirrored) => {
+          if (active && mirrored && mirrored.transactions) {
+            setDb(mirrored);
+          }
+        });
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Privacy eye toggle
   const [hideValues, setHideValues] = useState<boolean>(() => {
@@ -259,6 +280,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [quickCaptureMode, setQuickCaptureMode] = useState<QuickCaptureMode>('manual');
+  const [invoiceImportSignal, setInvoiceImportSignal] = useState(0);
   const [justResetCache, setJustResetCache] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [toastTone, setToastTone] = useState<'success' | 'warning'>('success');
@@ -617,17 +639,8 @@ export default function App() {
   };
 
   const handleOneClickBackup = () => {
-    const snap = createDatedBackupSnapshot(dbRef.current);
-    const blob = new Blob([snap.json], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = snap.filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    notify(`Backup "${snap.filename}" salvo no dispositivo.`);
+    const { filename } = downloadDatedExcelBackup(dbRef.current);
+    notify(`Backup Excel 4 abas "${filename}" salvo no dispositivo.`);
   };
 
   const handleVerifySpreadsheetLink = useCallback(
@@ -2072,6 +2085,244 @@ export default function App() {
     );
   };
 
+  const handleQuickImportInvoice = useCallback(() => {
+    if (effectiveRole !== 'master') return;
+    if (isCycleLocked(dbRef.current, selectedCompetencia)) {
+      notify(
+        `O ciclo ${formatCompetenciaLong(selectedCompetencia)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de importar fatura.`,
+        'warning'
+      );
+      return;
+    }
+    setActiveTab('cartoes');
+    setInvoiceImportSignal((n) => n + 1);
+  }, [effectiveRole, selectedCompetencia, notify]);
+
+  const handleBulkMarkBillsPaid = (txs: FinanceTransaction[]) => {
+    if (accessStatus.role !== 'master' || txs.length === 0) return;
+
+    const lockedCycles = Array.from(
+      new Set(txs.map((t) => t.competencia).filter((c) => isCycleLocked(dbRef.current, c)))
+    );
+    if (lockedCycles.length > 0) {
+      notify(
+        `Ciclo(s) fechado(s): ${lockedCycles.map((c) => formatCompetenciaLong(c)).join(', ')}. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de alterar.`,
+        'warning'
+      );
+      return;
+    }
+
+    const unpaidTxs = txs.filter((t) => !t.checked);
+    if (unpaidTxs.length === 0) {
+      notify('Todos os itens selecionados já estão marcados como Pagos.', 'warning');
+      return;
+    }
+
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    const totalAmount = unpaidTxs.reduce((acc, item) => acc + item.amount, 0);
+
+    setDb((prev) => {
+      const realIdsToMark = new Set(
+        unpaidTxs.filter((t) => !t.id.startsWith('VIRTUAL-')).map((t) => t.id)
+      );
+      const virtualTxs = unpaidTxs.filter((t) => t.id.startsWith('VIRTUAL-'));
+
+      // Check if any virtual recurring item already has a materialized record in prev.transactions
+      const toMaterialize: FinanceTransaction[] = [];
+      for (const vtx of virtualTxs) {
+        const existing = vtx.recurringRuleId
+          ? prev.transactions.find(
+              (item) =>
+                item.recurringRuleId === vtx.recurringRuleId &&
+                item.competencia === vtx.competencia
+            )
+          : undefined;
+        if (existing) {
+          realIdsToMark.add(existing.id);
+        } else {
+          toMaterialize.push({
+            ...vtx,
+            id: generateId('FIX'),
+            checked: true,
+            paidAmount: vtx.amount,
+            checkedAt: nowIso,
+            createdBy: actor,
+          });
+        }
+      }
+
+      const updatedTransactions = prev.transactions.map((item) =>
+        realIdsToMark.has(item.id)
+          ? {
+              ...item,
+              checked: true,
+              paidAmount: item.amount,
+              checkedAt: nowIso,
+            }
+          : item
+      );
+
+      const next: LocalFinanceDB = {
+        ...prev,
+        transactions:
+          toMaterialize.length > 0
+            ? [...updatedTransactions, ...toMaterialize]
+            : updatedTransactions,
+      };
+
+      return enqueuePendingSync(
+        appendAuditLog(
+          next,
+          actor,
+          'Boletos/Pix marcados Pagos em bloco',
+          `${unpaidTxs.length} item(ns) — R$ ${totalAmount.toFixed(2)}`
+        ),
+        'tx',
+        `Lote pago (${unpaidTxs.length} itens)`
+      );
+    });
+
+    notify(
+      `${unpaidTxs.length} lançamento(s) marcado(s) como Pago(s) em um único lote (R$ ${totalAmount.toFixed(2).replace('.', ',')}).`
+    );
+  };
+
+  const handleBulkDeleteBills = (txs: FinanceTransaction[], scope: 'single' | 'future') => {
+    if (accessStatus.role !== 'master' || txs.length === 0) return;
+
+    const currentDb = dbRef.current;
+    const affectedCycles = new Set<string>();
+    for (const tx of txs) {
+      affectedCycles.add(tx.competencia);
+      if (scope === 'future') {
+        if (tx.isRecurring && tx.recurringRuleId) {
+          for (const item of currentDb.transactions) {
+            if (
+              item.recurringRuleId === tx.recurringRuleId &&
+              item.competencia >= tx.competencia
+            ) {
+              affectedCycles.add(item.competencia);
+            }
+          }
+        } else if (tx.groupId) {
+          for (const item of currentDb.transactions) {
+            if (item.groupId === tx.groupId && item.competencia >= tx.competencia) {
+              affectedCycles.add(item.competencia);
+            }
+          }
+        }
+      }
+    }
+
+    const lockedCycles = Array.from(affectedCycles).filter((c) => isCycleLocked(currentDb, c));
+    if (lockedCycles.length > 0) {
+      notify(
+        `Ciclo(s) fechado(s): ${lockedCycles.map((c) => formatCompetenciaLong(c)).join(', ')}. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de excluir.`,
+        'warning'
+      );
+      return;
+    }
+
+    const deletedBy = session?.email || 'master';
+    const deletedAt = new Date().toISOString();
+    const totalAmount = txs.reduce((acc, item) => acc + item.amount, 0);
+
+    const removedMap = new Map<string, FinanceTransaction>();
+    const deactivatedRuleIds = new Set<string>();
+    const skippedByRuleId = new Map<string, Set<string>>();
+
+    for (const tx of txs) {
+      if (tx.isRecurring && tx.recurringRuleId) {
+        if (scope === 'future') {
+          deactivatedRuleIds.add(tx.recurringRuleId);
+          for (const item of currentDb.transactions) {
+            if (
+              item.recurringRuleId === tx.recurringRuleId &&
+              item.competencia >= tx.competencia
+            ) {
+              removedMap.set(item.id, item);
+            }
+          }
+        } else {
+          if (!skippedByRuleId.has(tx.recurringRuleId)) {
+            skippedByRuleId.set(tx.recurringRuleId, new Set<string>());
+          }
+          skippedByRuleId.get(tx.recurringRuleId)!.add(tx.competencia);
+          if (!tx.id.startsWith('VIRTUAL-')) {
+            const match = currentDb.transactions.find((item) => item.id === tx.id);
+            if (match) removedMap.set(match.id, match);
+          }
+        }
+      } else if (scope === 'future' && tx.groupId) {
+        for (const item of currentDb.transactions) {
+          if (item.groupId === tx.groupId && item.competencia >= tx.competencia) {
+            removedMap.set(item.id, item);
+          }
+        }
+      } else if (!tx.id.startsWith('VIRTUAL-')) {
+        const match = currentDb.transactions.find((item) => item.id === tx.id);
+        if (match) removedMap.set(match.id, match);
+      }
+    }
+
+    let rulesChanged = false;
+    const nextRules = currentDb.recurringRules.map((rule) => {
+      if (deactivatedRuleIds.has(rule.id)) {
+        if (rule.active !== false) rulesChanged = true;
+        return { ...rule, active: false };
+      }
+      const toSkip = skippedByRuleId.get(rule.id);
+      if (toSkip && toSkip.size > 0) {
+        const merged = Array.from(new Set([...(rule.skippedCompetencias || []), ...toSkip]));
+        if (merged.length !== (rule.skippedCompetencias || []).length) {
+          rulesChanged = true;
+        }
+        return { ...rule, skippedCompetencias: merged };
+      }
+      return rule;
+    });
+
+    const nextTransactions = currentDb.transactions.filter((item) => !removedMap.has(item.id));
+    const newTrashItems: TrashItem[] = Array.from(removedMap.values()).map((original) => ({
+      id: generateId('TRASH'),
+      deletedAt,
+      deletedBy,
+      original,
+    }));
+
+    let nextDb: LocalFinanceDB = {
+      ...currentDb,
+      transactions: nextTransactions,
+      recurringRules: nextRules,
+      trash: [...newTrashItems, ...currentDb.trash].slice(0, 300),
+    };
+
+    nextDb = appendAuditLog(
+      nextDb,
+      deletedBy,
+      scope === 'future'
+        ? 'Exclusão em bloco (este e futuros)'
+        : 'Exclusão em bloco (Boletos/Pix)',
+      `${txs.length} item(ns) selecionado(s) — R$ ${totalAmount.toFixed(2)}`
+    );
+    nextDb = enqueuePendingSync(nextDb, 'tx', `Lote excluído (${txs.length} itens)`);
+    if (rulesChanged) {
+      nextDb = enqueuePendingSync(nextDb, 'other', `Recorrências atualizadas em bloco`);
+    }
+
+    setDb(nextDb);
+    if (isOnline && rulesChanged) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+
+    notify(
+      scope === 'future'
+        ? `${txs.length} item(ns) e recorrências futuras excluído(s) em um único lote.`
+        : `${txs.length} item(ns) excluído(s) deste mês em um único lote.`
+    );
+  };
+
   const handleRestoreTrashItem = (trashId: string) => {
     setDb((prev) => {
       const target = prev.trash.find((t) => t.id === trashId);
@@ -2736,6 +2987,7 @@ export default function App() {
             onChangePaymentFilter={setSelectedPaymentFilter}
             theme={theme}
             hideValues={hideValues}
+            openImportSignal={invoiceImportSignal}
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
             onDeleteTransaction={handleDeleteTransaction}
@@ -2754,8 +3006,10 @@ export default function App() {
             hideValues={hideValues}
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
+            onBulkMarkPaid={handleBulkMarkBillsPaid}
             onEditTransaction={handleEditBillOrPix}
             onDeleteTransaction={handleDeleteTransaction}
+            onBulkDeleteTransactions={handleBulkDeleteBills}
             onNotify={notify}
           />
         )}
@@ -2787,6 +3041,7 @@ export default function App() {
             onMigrateAndSaveCategories={handleMigrateAndSaveCategories}
             onOpenSyncModal={handleOpenSyncModal}
             onOpenSettings={() => setSettingsOpen(true)}
+            onCompareWithSheets={handleCompareWithSheets}
             onNotify={notify}
           />
         )}
@@ -2798,11 +3053,12 @@ export default function App() {
         </footer>
       </main>
 
-      {/* Floating "+" Quick Action FAB — Master: Manual/Foto/Áudio; Evandro: Cartão e Comprovante */}
+      {/* Floating "+" Quick Action FAB — Master: Manual/Foto/Áudio/Importar fatura; Evandro: Cartão e Comprovante */}
       <QuickActionFab
         visible={activeTab === 'fluxo' || activeTab === 'cartoes'}
         disabled={isCycleLocked(db, selectedCompetencia)}
         effectiveRole={effectiveRole}
+        onImportInvoice={effectiveRole === 'master' ? handleQuickImportInvoice : undefined}
         onSelectMode={(mode) => {
           setQuickCaptureMode(mode);
           setQuickCaptureOpen(true);

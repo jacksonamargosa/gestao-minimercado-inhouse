@@ -65,6 +65,8 @@ interface BoletosPixTabProps {
     scope: BillEditScope
   ) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
+  onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
+  onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -80,6 +82,8 @@ export function BoletosPixTab({
   onToggleChecked,
   onEditTransaction,
   onDeleteTransaction,
+  onBulkMarkPaid,
+  onBulkDeleteTransactions,
   onNotify,
 }: BoletosPixTabProps) {
   const categories = useMemo(() => getCategories(db), [db]);
@@ -98,14 +102,18 @@ export function BoletosPixTab({
   const [subcategoryOverride, setSubcategoryOverride] = useState('');
   const [note, setNote] = useState('');
 
-  // List filter state
+  // List filter & multi-selection state
   const [subFilter, setSubFilter] = useState<StatusSubFilter>('todos');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
   const [alertsExpanded, setAlertsExpanded] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
 
   useEffect(() => {
     setAlertsExpanded(false);
+    setSelectedIds(new Set());
+    setBulkDeleteModalOpen(false);
   }, [selectedCompetencia]);
 
   // Edit modal state
@@ -202,6 +210,94 @@ export function BoletosPixTab({
       return true;
     });
   }, [allCycleBills, subFilter, searchQuery]);
+
+  // Multi-selection scoped strictly to the currently filtered + searched list (WYSIWYG safety)
+  const selectedVisibleBills = useMemo(
+    () => filteredBills.filter((tx) => selectedIds.has(tx.id)),
+    [filteredBills, selectedIds]
+  );
+
+  const selectedSummary = useMemo(() => {
+    let totalAmount = 0;
+    let unpaidCount = 0;
+    let recurringSeriesCount = 0;
+    for (const tx of selectedVisibleBills) {
+      totalAmount += tx.amount;
+      if (!tx.checked) unpaidCount += 1;
+      if (isBillPartOfSeries(db, tx)) recurringSeriesCount += 1;
+    }
+    return {
+      count: selectedVisibleBills.length,
+      totalAmount: Number(totalAmount.toFixed(2)),
+      unpaidCount,
+      recurringSeriesCount,
+    };
+  }, [db, selectedVisibleBills]);
+
+  const allFilteredSelected =
+    filteredBills.length > 0 && selectedVisibleBills.length === filteredBills.length;
+  const someFilteredSelected =
+    selectedVisibleBills.length > 0 && selectedVisibleBills.length < filteredBills.length;
+
+  const toggleSelectRow = (txId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(txId)) next.delete(txId);
+      else next.add(txId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const tx of filteredBills) next.delete(tx.id);
+        return next;
+      });
+    } else {
+      setSelectedIds(new Set(filteredBills.map((tx) => tx.id)));
+    }
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setBulkDeleteModalOpen(false);
+  };
+
+  const handleBulkMarkPaidClick = () => {
+    if (cycleLocked) {
+      onNotify(
+        `O ciclo ${formatCompetenciaLong(selectedCompetencia)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de alterar.`,
+        'warning'
+      );
+      return;
+    }
+    const unpaid = selectedVisibleBills.filter((tx) => !tx.checked);
+    if (unpaid.length === 0) {
+      onNotify('Todos os itens selecionados já estão marcados como pagos.', 'warning');
+      return;
+    }
+    onBulkMarkPaid(unpaid);
+    clearSelection();
+  };
+
+  const handleConfirmBulkDelete = (scope: 'single' | 'future') => {
+    if (cycleLocked) {
+      onNotify(
+        `O ciclo ${formatCompetenciaLong(selectedCompetencia)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de excluir.`,
+        'warning'
+      );
+      setBulkDeleteModalOpen(false);
+      return;
+    }
+    if (selectedVisibleBills.length === 0) {
+      setBulkDeleteModalOpen(false);
+      return;
+    }
+    onBulkDeleteTransactions(selectedVisibleBills, scope);
+    clearSelection();
+  };
 
   const totals = useMemo(
     () => ({
@@ -808,6 +904,85 @@ export function BoletosPixTab({
             ))}
           </div>
 
+          {/* Select All Row (respecting active filter + search) */}
+          {filteredBills.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer select-none font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                <input
+                  type="checkbox"
+                  checked={allFilteredSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someFilteredSelected;
+                  }}
+                  onChange={toggleSelectAllFiltered}
+                  aria-label="Selecionar todos os itens visíveis"
+                  className="w-4 h-4 rounded accent-[#0057B8]"
+                />
+                <span>
+                  Selecionar todos ({filteredBills.length} visível
+                  {filteredBills.length === 1 ? '' : 'is'})
+                </span>
+              </label>
+              {selectedSummary.count > 0 && (
+                <span className="text-[11px] font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                  {selectedSummary.count} selecionado(s) ·{' '}
+                  {formatMoney(selectedSummary.totalAmount, hideValues)}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Bulk Action Bar when >= 1 item is selected */}
+          {selectedSummary.count > 0 && (
+            <div className="rounded-xl border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/45 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 p-3 flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  {selectedSummary.count} item(ns) selecionado(s) · Soma:{' '}
+                  <span className="num-value text-[#0057B8] dark:text-[#3B82F6]">
+                    {formatMoney(selectedSummary.totalAmount, hideValues)}
+                  </span>
+                </div>
+                {cycleLocked && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B45309] dark:text-[#FBBF24]">
+                    <Lock className="w-3.5 h-3.5" />
+                    Ciclo fechado (somente leitura)
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={cycleLocked || selectedSummary.unpaidCount === 0}
+                  onClick={handleBulkMarkPaidClick}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    Marcar como Pago
+                    {selectedSummary.unpaidCount > 0 ? ` (${selectedSummary.unpaidCount})` : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={cycleLocked}
+                  onClick={() => setBulkDeleteModalOpen(true)}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] dark:bg-[#EF4444] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Excluir ({selectedSummary.count})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={clearSelection}
+                  className="min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#CBD5E1] text-xs font-semibold hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors ml-auto"
+                >
+                  Limpar seleção
+                </button>
+              </div>
+            </div>
+          )}
+
           {filteredBills.length === 0 ? (
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-8 text-center">
               Nenhum boleto ou Pix encontrado neste filtro.
@@ -816,6 +991,7 @@ export function BoletosPixTab({
             <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
               {filteredBills.map((tx) => {
                 const st = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked);
+                const isSelected = selectedIds.has(tx.id);
                 const statusText =
                   st === 'pago'
                     ? 'Pago'
@@ -840,31 +1016,44 @@ export function BoletosPixTab({
                 return (
                   <div
                     key={tx.id}
-                    className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                    className={`py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-colors ${
+                      isSelected ? 'bg-[#0057B8]/5 dark:bg-[#3B82F6]/10 -mx-2 px-2 rounded-xl' : ''
+                    }`}
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <p
-                        className={`text-sm font-bold break-words ${
-                          tx.checked
-                            ? 'line-through text-[#64748B]'
-                            : 'text-[#0F172A] dark:text-[#F8FAFC]'
-                        }`}
-                      >
-                        {tx.description}
-                      </p>
-                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        {tx.boletoPixType || tx.paymentMethod}
-                        {tx.isRecurring ? ' · Recorrente mensal' : ''} · Venc.{' '}
-                        {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
-                        <span className={`font-bold ${statusClass}`}>{statusText}</span>
-                      </p>
-                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
-                        {tx.note ? ` · ${tx.note}` : ''}
-                      </p>
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <label className="pt-0.5 shrink-0 cursor-pointer flex items-center justify-center min-h-[28px] min-w-[24px]">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectRow(tx.id)}
+                          aria-label={`Selecionar ${tx.description}`}
+                          className="w-4 h-4 rounded accent-[#0057B8]"
+                        />
+                      </label>
+                      <div className="min-w-0 space-y-0.5">
+                        <p
+                          className={`text-sm font-bold break-words ${
+                            tx.checked
+                              ? 'line-through text-[#64748B]'
+                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                          }`}
+                        >
+                          {tx.description}
+                        </p>
+                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          {tx.boletoPixType || tx.paymentMethod}
+                          {tx.isRecurring ? ' · Recorrente mensal' : ''} · Venc.{' '}
+                          {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
+                          <span className={`font-bold ${statusClass}`}>{statusText}</span>
+                        </p>
+                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
+                          {tx.note ? ` · ${tx.note}` : ''}
+                        </p>
+                      </div>
                     </div>
 
-                    <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
+                    <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap pl-8 sm:pl-0">
                       <span className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
                         {formatMoney(tx.amount, hideValues)}
                       </span>
@@ -914,6 +1103,110 @@ export function BoletosPixTab({
           )}
         </section>
       </div>
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteModalOpen && selectedSummary.count > 0 && (
+        <div
+          className="fixed inset-0 z-[72] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmar exclusão em bloco"
+          onClick={() => setBulkDeleteModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                  <Trash2 className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444]" />
+                  <span>Excluir {selectedSummary.count} item(ns) em bloco?</span>
+                </h3>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · Soma total:{' '}
+                  <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(selectedSummary.totalAmount, hideValues)}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBulkDeleteModalOpen(false)}
+                aria-label="Fechar confirmação"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {selectedSummary.recurringSeriesCount > 0 && (
+              <div className="p-3 rounded-xl bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15 border border-[#B45309]/35 dark:border-[#F59E0B]/35 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-1">
+                <p className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    Atenção: {selectedSummary.recurringSeriesCount} item(ns) recorrente(s) / em
+                    série na seleção
+                  </span>
+                </p>
+                <p className="opacity-95">
+                  Escolha <strong>"Excluir apenas neste mês"</strong> para manter a recorrência
+                  ativa nos meses futuros, ou{' '}
+                  <strong>"Excluir e encerrar recorrências futuras"</strong> para desativar também
+                  os próximos ciclos. Os registros salvos irão para a Lixeira em um único lote.
+                </p>
+              </div>
+            )}
+
+            <div className="max-h-40 overflow-y-auto rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] divide-y divide-[#E2E8F0] dark:divide-[#243044] text-xs">
+              {selectedVisibleBills.map((tx) => (
+                <div
+                  key={tx.id}
+                  className="px-3 py-2 flex items-center justify-between gap-2"
+                >
+                  <span className="truncate font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                    {tx.description}
+                    {tx.isRecurring ? ' (Recorrente)' : ''}
+                  </span>
+                  <span className="font-bold num-value text-[#475569] dark:text-[#94A3B8] shrink-0">
+                    {formatMoney(tx.amount, hideValues)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={cycleLocked}
+                onClick={() => handleConfirmBulkDelete('single')}
+                className="w-full min-h-[44px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {selectedSummary.recurringSeriesCount > 0
+                  ? `Excluir ${selectedSummary.count} item(ns) apenas neste mês`
+                  : `Confirmar exclusão de ${selectedSummary.count} item(ns)`}
+              </button>
+              {selectedSummary.recurringSeriesCount > 0 && (
+                <button
+                  type="button"
+                  disabled={cycleLocked}
+                  onClick={() => handleConfirmBulkDelete('future')}
+                  className="w-full min-h-[44px] rounded-xl border border-[#B91C1C]/45 text-[#B91C1C] dark:text-[#EF4444] text-xs font-bold hover:bg-[#B91C1C]/10 disabled:opacity-50"
+                >
+                  Excluir e encerrar recorrências (este e futuros)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setBulkDeleteModalOpen(false)}
+                className="w-full min-h-[42px] rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Delete confirmation */}
       {confirmDeleteTx && (
