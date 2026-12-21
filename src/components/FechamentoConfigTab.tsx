@@ -3,10 +3,15 @@ import {
   AlertTriangle,
   Calculator,
   CheckCircle2,
+  CreditCard,
   Database,
+  HelpCircle,
   History,
   Info,
+  Landmark,
   Lock,
+  Plus,
+  Receipt,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -14,14 +19,19 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import type {
-  CategoryConfig,
-  EvandroReportSnapshot,
-  HistoricalClosingSummary,
-  LocalFinanceDB,
-  MainTab,
-  MonthlyClosingRecord,
-  SheetComparisonReport,
+import {
+  INTER_TRANSFER_ORIGINS,
+  type CategoryConfig,
+  type EvandroReportSnapshot,
+  type HistoricalCashViewMode,
+  type HistoricalClosingSummary,
+  type InterTransferEntry,
+  type InterTransferOrigin,
+  type InterTransferStatus,
+  type LocalFinanceDB,
+  type MainTab,
+  type MonthlyClosingRecord,
+  type SheetComparisonReport,
 } from '../types/finance';
 import {
   buildEvandroAccountabilitySnapshot,
@@ -30,6 +40,7 @@ import {
   computeMonthTotals,
   computePartnership7030Split,
   computeZeuRecoverySplit,
+  createInterTransferEntry,
   determineCycleConsolidationOrigin,
   findCycleDuplicatePairs,
   getCycleHistoricalFallback,
@@ -46,6 +57,7 @@ import {
   formatCompetenciaShort,
   formatISOToBR,
   formatMoney,
+  getTodayISO,
   parseBRL,
 } from '../utils/format';
 import { downloadDatedExcelBackup } from '../utils/backupWorkbook';
@@ -55,7 +67,22 @@ import { CategoryManagerSection } from './CategoryManagerSection';
 import { EvandroAccountabilityReport } from './EvandroAccountabilityReport';
 import { BusinessAnalysisCard } from './BusinessAnalysisCard';
 import { CycleNavigationBar } from './CycleNavigationBar';
+import { CycleVisualAnalysisAccordion } from './CycleVisualAnalysisAccordion';
+import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
+
+function formatCurrencyInputValue(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '';
+  return value.toLocaleString('pt-BR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function getDefaultDateForCompetencia(competencia: string): string {
+  const today = getTodayISO();
+  return today.startsWith(competencia) ? today : `${competencia}-01`;
+}
 
 interface FechamentoConfigTabProps {
   db: LocalFinanceDB;
@@ -93,6 +120,8 @@ interface FechamentoConfigTabProps {
   ) => Promise<{ report?: SheetComparisonReport; error?: string }>;
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
+  onRequestAddInterTransfer?: (entry: InterTransferEntry) => void;
+  onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -124,6 +153,8 @@ export function FechamentoConfigTab({
   onCompareWithSheets,
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
+  onRequestAddInterTransfer,
+  onOpenQuickCapture,
   onNotify,
 }: FechamentoConfigTabProps) {
   const totals = useMemo(
@@ -243,8 +274,19 @@ export function FechamentoConfigTab({
   const [includeEvolution3Cycles, setIncludeEvolution3Cycles] = useState(false);
   const [localBackupDoneAt, setLocalBackupDoneAt] = useState<string | null>(null);
   const [showLagTooltip, setShowLagTooltip] = useState(false);
+  const [activeTooltipKey, setActiveTooltipKey] = useState<string | null>(null);
+  const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
+  const [quickInterModalOpen, setQuickInterModalOpen] = useState(false);
+  const [quickInterOrigin, setQuickInterOrigin] =
+    useState<InterTransferOrigin>('Shoppbud -> Inter');
+  const [quickInterDate, setQuickInterDate] = useState(() =>
+    getDefaultDateForCompetencia(selectedCompetencia)
+  );
+  const [quickInterAmount, setQuickInterAmount] = useState('');
+  const [quickInterStatus, setQuickInterStatus] = useState<InterTransferStatus>('confirmada');
+  const [quickInterDescription, setQuickInterDescription] = useState('');
   const [toleranceInput, setToleranceInput] = useState(() =>
     toleranceBRL.toFixed(2).replace('.', ',')
   );
@@ -278,8 +320,27 @@ export function FechamentoConfigTab({
       latestCheckpoint?.grossSalesShoppbud ??
       savedClosing?.grossSales ??
       0;
-    const pwaVal =
-      interSummary.pwaInhouseToInter > 0
+    const histZeuSplit = histRec
+      ? computeZeuRecoverySplit(histRec.entradaZeuConfirmada)
+      : null;
+    const histInferredPwa =
+      histRec && histRec.entradaShoppbudInter > 0 && histZeuSplit
+        ? Math.max(
+            0,
+            Number(
+              (
+                histRec.totalEntradasInter -
+                histRec.entradaShoppbudInter -
+                histRec.entradaPagBankInter -
+                histZeuSplit.restock50 -
+                histZeuSplit.surplus30
+              ).toFixed(2)
+            )
+          )
+        : 0;
+    const pwaVal = histRec
+      ? histInferredPwa
+      : interSummary.pwaInhouseToInter > 0
         ? interSummary.pwaInhouseToInter
         : savedClosing?.interPwaInhouseTotal ?? 0;
     const shoppbudVal = histRec
@@ -312,15 +373,16 @@ export function FechamentoConfigTab({
         ? savedClosing.evandroAdvances
         : autoAdvances;
 
-    setGrossInput(gross > 0 ? gross.toFixed(2).replace('.', ',') : '');
-    setPwaInhouseInput(pwaVal > 0 ? pwaVal.toFixed(2).replace('.', ',') : '');
-    setShoppbudAvailInput(shoppbudVal > 0 ? shoppbudVal.toFixed(2).replace('.', ',') : '');
-    setPagbankInput(pagbankVal > 0 ? pagbankVal.toFixed(2).replace('.', ',') : '');
-    setExtraZeuInput(zeuVal > 0 ? zeuVal.toFixed(2).replace('.', ',') : '');
+    setGrossInput(formatCurrencyInputValue(gross));
+    setPwaInhouseInput(formatCurrencyInputValue(pwaVal));
+    setShoppbudAvailInput(formatCurrencyInputValue(shoppbudVal));
+    setPagbankInput(formatCurrencyInputValue(pagbankVal));
+    setExtraZeuInput(formatCurrencyInputValue(zeuVal));
     setZeuAdjustmentReason(savedClosing?.zeuManualAdjustmentReason || '');
-    setAdvancesInput(advVal > 0 ? advVal.toFixed(2).replace('.', ',') : '');
+    setAdvancesInput(formatCurrencyInputValue(advVal));
     setNotesInput(histRec?.observacoes || savedClosing?.notes || '');
     setDivergenceJustification(savedClosing?.sheetDivergenceJustification || '');
+    setActiveTooltipKey(null);
   }, [
     selectedCompetencia,
     histRec,
@@ -377,13 +439,45 @@ export function FechamentoConfigTab({
     };
   }, [cycleTxs, totals.boletosPixFixosTotal]);
 
+  const outflowBreakdown = useMemo(() => {
+    let fixas = 0;
+    let cartoes = 0;
+    let diversosReposicao = 0;
+    for (const tx of cycleTxs) {
+      if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
+        cartoes += tx.amount;
+      } else if (
+        tx.isRecurring ||
+        tx.category === 'Contas Fixas' ||
+        tx.category === 'Monitoramento'
+      ) {
+        fixas += tx.amount;
+      } else {
+        diversosReposicao += tx.amount;
+      }
+    }
+    return {
+      fixas: Number(fixas.toFixed(2)),
+      cartoes: Number(cartoes.toFixed(2)),
+      diversosReposicao: Number(diversosReposicao.toFixed(2)),
+    };
+  }, [cycleTxs]);
+
+  const currentCycleRetiradaCrystian = Number(
+    Math.max(
+      0,
+      db.historicoFechamento?.[selectedCompetencia]?.retiradaInvestimentoCrystian || 0
+    ).toFixed(2)
+  );
+
+  const editedEntriesSum = Number((netReceived + zeuNetCash).toFixed(2));
   const totalDespesasCiclo = histRec ? histRec.totalCompromissos : totals.totalContasPagar;
-  const totalEntradasLiquidas = histRec
-    ? histRec.totalEntradasInter
-    : Number((netReceived + zeuNetCash).toFixed(2));
-  const netProfit = histRec
-    ? histRec.liquidoTotal
-    : Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
+  const totalEntradasLiquidas =
+    histRec && cycleLocked ? histRec.totalEntradasInter : editedEntriesSum;
+  const netProfit =
+    histRec && cycleLocked
+      ? histRec.liquidoTotal
+      : Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
   const hasProfit = netProfit > 0;
   const semDistribuicaoDeficit = !hasProfit;
   const closingSplit = computePartnership7030Split(selectedCompetencia, netProfit);
@@ -471,6 +565,35 @@ export function FechamentoConfigTab({
       return;
     }
     if (isHistoricalFallback && !historicalFallback.hasDetailedData) {
+      if (totalEntradasLiquidas === 0 && totalDespesasCiclo === 0) {
+        onNotify(
+          'Ciclo em Modo Histórico/Consolidado (sem lançamentos individuais). Protegido contra fechamento acidental com R$ 0,00.',
+          'warning'
+        );
+        return;
+      }
+      if (histRec && onSaveHistoricalCycle) {
+        const updatedSummary: HistoricalClosingSummary = {
+          ...histRec,
+          status: lockAfterSave ? 'Travado' : 'Aberto',
+          vendaBrutaRefMesAnt: Number(grossSales.toFixed(2)),
+          entradaShoppbudInter: Number(shoppbudEntry.toFixed(2)),
+          entradaPagBankInter: Number(pagbankEntry.toFixed(2)),
+          entradaZeuConfirmada: Number(zeuGrossVal.toFixed(2)),
+          totalEntradasInter: totalEntradasLiquidas,
+          totalCompromissos: totalDespesasCiclo,
+          liquidoTotal: netProfit,
+          retidoLoja70: masterShare70,
+          repasseEvandro30: evandroShare30,
+          adiantamentosEvandro: Number(evandroAdvances.toFixed(2)),
+          observacoes: notesInput.trim() || undefined,
+        };
+        void onSaveHistoricalCycle(updatedSummary);
+        if (lockAfterSave) {
+          onToggleCycleLock(selectedCompetencia, true);
+        }
+        return;
+      }
       onNotify(
         'Ciclo em Modo Histórico/Consolidado (sem lançamentos individuais). Protegido contra fechamento acidental com R$ 0,00.',
         'warning'
@@ -601,6 +724,48 @@ export function FechamentoConfigTab({
     onNotify(`Backup Excel 4 abas "${filename}" salvo no dispositivo.`);
   };
 
+  const openQuickInterModal = () => {
+    if (cycleLocked) {
+      onNotify('Reabra o ciclo para lançar novas entradas no Inter.', 'warning');
+      return;
+    }
+    setQuickInterOrigin('Shoppbud -> Inter');
+    setQuickInterDate(getDefaultDateForCompetencia(selectedCompetencia));
+    setQuickInterAmount('');
+    setQuickInterStatus('confirmada');
+    setQuickInterDescription('');
+    setQuickInterModalOpen(true);
+  };
+
+  const handleSubmitQuickInter = () => {
+    const parsed = parseBRL(quickInterAmount);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      onNotify('Informe um valor válido maior que R$ 0,00 para a entrada no Inter.', 'warning');
+      return;
+    }
+    const entry = createInterTransferEntry({
+      competencia: selectedCompetencia,
+      origin: quickInterOrigin,
+      date: quickInterDate || getDefaultDateForCompetencia(selectedCompetencia),
+      grossAmount: Number(parsed.toFixed(2)),
+      status: quickInterStatus,
+      note:
+        quickInterDescription.trim() ||
+        `${quickInterOrigin} (${formatCompetenciaShort(selectedCompetencia)})`,
+      createdBy: currentUserEmail,
+    });
+    if (onRequestAddInterTransfer) {
+      onRequestAddInterTransfer(entry);
+    } else {
+      onNotify('Ação de entrada no Inter indisponível nesta visualização.', 'warning');
+    }
+    setQuickInterModalOpen(false);
+  };
+
+  const toggleFieldTooltip = (key: string) => {
+    setActiveTooltipKey((prev) => (prev === key ? null : key));
+  };
+
   return (
     <div className="space-y-4">
       {/* Header + Year/Month/Full History Navigation */}
@@ -632,52 +797,173 @@ export function FechamentoConfigTab({
             onChangeCompetencia={onChangeCompetencia}
             hideValues={hideValues}
             isMaster={true}
+            cashViewMode={cashViewMode}
+            onChangeCashViewMode={setCashViewMode}
             onSaveHistoricalCycle={onSaveHistoricalCycle}
             onDeleteHistoricalCycle={onDeleteHistoricalCycle}
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
-          {onOpenAuditDrawer && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+          <div className="flex flex-wrap items-center gap-2">
+            {cycleLocked ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setReopenReason('');
+                  setReopenModalOpen(true);
+                }}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors"
+              >
+                <Unlock className="w-3.5 h-3.5 shrink-0" />
+                <span>Reabrir para editar</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={lockBlockedBySync || lockBlockedByDivergence}
+                onClick={() => handleSaveAndLock(true)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>Salvar e Travar Ciclo</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenAuditDrawer && (
+              <button
+                type="button"
+                onClick={() => onOpenAuditDrawer('logs')}
+                className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
+              >
+                <History className="w-3.5 h-3.5 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
+                <span>Auditoria / Logs</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => onOpenAuditDrawer('logs')}
+              onClick={onOpenSettings}
               className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
             >
-              <History className="w-3.5 h-3.5 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
-              <span>Auditoria / Logs</span>
+              <Settings className="w-3.5 h-3.5 shrink-0" />
+              <span>Planilha & Cartões</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
-          >
-            <Settings className="w-3.5 h-3.5 shrink-0" />
-            <span>Planilha & Cartões</span>
-          </button>
+          </div>
         </div>
       </div>
 
       {/* Read-Only Fallback Banner for Historico_Fechamento Consolidated Cycles */}
       {isHistoricalFallback && histRec && (
-        <div className="print:hidden rounded-2xl p-3.5 border border-[#0057B8]/40 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-          <div className="flex items-start gap-2.5">
+        <div className="print:hidden rounded-2xl p-3.5 border border-[#0057B8]/40 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0">
             <Database className="w-4 h-4 shrink-0 mt-0.5 text-[#0057B8] dark:text-[#3B82F6]" />
             <div>
               <p className="font-bold flex flex-wrap items-center gap-2">
                 <span>Modo Histórico/Consolidado (Historico_Fechamento)</span>
                 <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white dark:bg-[#141B29] border border-[#0057B8]/30 text-[#0057B8] dark:text-[#3B82F6]">
-                  Status: {histRec.status}
+                  Status: {cycleLocked ? 'Travado' : 'Aberto'}
                 </span>
               </p>
               <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                Sem lançamentos individuais neste ciclo — exibindo totais consolidados de
-                Historico_Fechamento. Fechamento acidental com R$ 0,00 bloqueado automaticamente.
+                {cycleLocked
+                  ? 'Sem lançamentos individuais neste ciclo — exibindo totais consolidados protegidos contra sobrescrita acidental com R$ 0,00.'
+                  : 'Ciclo reaberto para edição — altere os valores abaixo ou use os atalhos rápidos para registrar entradas, contas ou faturas.'}
               </p>
             </div>
           </div>
+          {cycleLocked && (
+            <button
+              type="button"
+              onClick={() => {
+                setReopenReason('');
+                setReopenModalOpen(true);
+              }}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+            >
+              <Unlock className="w-3.5 h-3.5 shrink-0" />
+              <span>Reabrir para editar</span>
+            </button>
+          )}
         </div>
+      )}
+
+      {/* Locked Banner for Non-Historical Closed Cycles */}
+      {cycleLocked && !isHistoricalFallback && (
+        <div className="print:hidden rounded-2xl p-3.5 border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#047857]/8 dark:bg-[#10B981]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#047857] dark:text-[#10B981]" />
+            <div>
+              <p className="font-bold text-[#047857] dark:text-[#10B981]">
+                Ciclo fechado e travado
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                Campos e lançamentos de {formatCompetenciaLong(selectedCompetencia)} estão
+                protegidos. Clique em &ldquo;Reabrir para editar&rdquo; caso precise ajustar este
+                mês.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setReopenReason('');
+              setReopenModalOpen(true);
+            }}
+            className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+          >
+            <Unlock className="w-3.5 h-3.5 shrink-0" />
+            <span>Reabrir para editar</span>
+          </button>
+        </div>
+      )}
+
+      {/* Quick-Entry Shortcuts Bar (Visible whenever cycle is Aberto / unlocked) */}
+      {!cycleLocked && (
+        <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6]" />
+                <span>Atalhos Rápidos do Ciclo ({formatCompetenciaShort(selectedCompetencia)})</span>
+              </h2>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Lance diretamente neste mês aberto — compras parceladas (1/N) são projetadas
+                automaticamente nos ciclos futuros.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={openQuickInterModal}
+              className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#047857]/8 dark:bg-[#10B981]/12 hover:bg-[#047857]/15 dark:hover:bg-[#10B981]/20 text-[#047857] dark:text-[#34D399] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <Landmark className="w-4 h-4 shrink-0" />
+              <span>+ Nova Entrada (Inter)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenQuickCapture?.('fixed_debit')}
+              className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/35 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 hover:bg-[#0057B8]/15 dark:hover:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#60A5FA] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <Receipt className="w-4 h-4 shrink-0" />
+              <span>+ Conta Fixa / Débito</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenQuickCapture?.('card_installment')}
+              className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#B45309]/35 dark:border-[#F59E0B]/35 bg-[#B45309]/8 dark:bg-[#F59E0B]/12 hover:bg-[#B45309]/15 dark:hover:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#FBBF24] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <CreditCard className="w-4 h-4 shrink-0" />
+              <span>+ Fatura / Compra Cartão (1/N)</span>
+            </button>
+          </div>
+        </section>
       )}
 
       {/* Anti-Duplicity Audit Before Closing */}
@@ -935,112 +1221,303 @@ export function FechamentoConfigTab({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Venda Bruta (Ref. Mês Ant.)
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                disabled={cycleLocked}
-                value={grossInput}
-                onChange={(e) => setGrossInput(e.target.value)}
-                placeholder="R$ 0,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
-              />
-            </label>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {/* Venda Bruta */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-venda-bruta"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Venda Bruta
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('gross')}
+                  title="Faturamento bruto Shoppbud do mês anterior de referência (base para calcular o teto de reposição e a retenção da franquia)."
+                  aria-label="Ajuda sobre Venda Bruta"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'gross' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Faturamento bruto de referência (mês anterior). Separado do caixa do Inter;
+                  calcula a retenção Shoppbud e o teto de reposição.
+                </p>
+              )}
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                  R$
+                </span>
+                <input
+                  id="fechamento-venda-bruta"
+                  type="text"
+                  inputMode="decimal"
+                  disabled={cycleLocked}
+                  value={grossInput}
+                  onChange={(e) => setGrossInput(e.target.value)}
+                  onBlur={() => setGrossInput(formatCurrencyInputValue(parseBRL(grossInput)))}
+                  placeholder="0,00"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm sm:text-base font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
+                />
+              </div>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                PWA InHouse (dia 01) → Inter
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                disabled={cycleLocked}
-                value={pwaInhouseInput}
-                onChange={(e) => setPwaInhouseInput(e.target.value)}
-                placeholder="R$ 0,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
-              />
-            </label>
+            {/* PWA InHouse */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-pwa-inhouse"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  PWA InHouse
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('pwa')}
+                  title="Repasse PWA InHouse que cai no Banco Inter no dia 01 do ciclo."
+                  aria-label="Ajuda sobre PWA InHouse"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'pwa' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Entrada do PWA InHouse (dia 01) creditada diretamente no Banco Inter.
+                </p>
+              )}
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                  R$
+                </span>
+                <input
+                  id="fechamento-pwa-inhouse"
+                  type="text"
+                  inputMode="decimal"
+                  disabled={cycleLocked}
+                  value={pwaInhouseInput}
+                  onChange={(e) => setPwaInhouseInput(e.target.value)}
+                  onBlur={() =>
+                    setPwaInhouseInput(formatCurrencyInputValue(parseBRL(pwaInhouseInput)))
+                  }
+                  placeholder="0,00"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm sm:text-base font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
+                />
+              </div>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Shoppbud → Inter
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                disabled={cycleLocked}
-                value={shoppbudAvailInput}
-                onChange={(e) => setShoppbudAvailInput(e.target.value)}
-                placeholder="R$ 0,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
-              />
-            </label>
+            {/* Shoppbud -> Inter */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-shoppbud-inter"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Shoppbud → Inter
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('shoppbud')}
+                  title="Valor líquido resgatado da Shoppbud que entrou na conta do Banco Inter neste ciclo."
+                  aria-label="Ajuda sobre Shoppbud para Inter"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'shoppbud' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Valor líquido transferido da Shoppbud para o Banco Inter. Usado no cálculo da
+                  retenção pura da Shoppbud.
+                </p>
+              )}
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                  R$
+                </span>
+                <input
+                  id="fechamento-shoppbud-inter"
+                  type="text"
+                  inputMode="decimal"
+                  disabled={cycleLocked}
+                  value={shoppbudAvailInput}
+                  onChange={(e) => setShoppbudAvailInput(e.target.value)}
+                  onBlur={() =>
+                    setShoppbudAvailInput(formatCurrencyInputValue(parseBRL(shoppbudAvailInput)))
+                  }
+                  placeholder="0,00"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm sm:text-base font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
+                />
+              </div>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                PagBank → Inter
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                disabled={cycleLocked}
-                value={pagbankInput}
-                onChange={(e) => setPagbankInput(e.target.value)}
-                placeholder="R$ 0,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
-              />
-            </label>
-          </div>
+            {/* PagBank -> Inter */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-pagbank-inter"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  PagBank → Inter
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('pagbank')}
+                  title="Repasses recebidos do PagBank na conta do Banco Inter durante este ciclo."
+                  aria-label="Ajuda sobre PagBank para Inter"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'pagbank' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Saldo transferido do PagBank para o Banco Inter (não distorce o percentual de
+                  retenção da Shoppbud).
+                </p>
+              )}
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                  R$
+                </span>
+                <input
+                  id="fechamento-pagbank-inter"
+                  type="text"
+                  inputMode="decimal"
+                  disabled={cycleLocked}
+                  value={pagbankInput}
+                  onChange={(e) => setPagbankInput(e.target.value)}
+                  onBlur={() => setPagbankInput(formatCurrencyInputValue(parseBRL(pagbankInput)))}
+                  placeholder="0,00"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm sm:text-base font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
+                />
+              </div>
+            </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Zeu Confirmado → Inter (50/20/30)
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                disabled={cycleLocked}
-                value={extraZeuInput}
-                onChange={(e) => setExtraZeuInput(e.target.value)}
-                placeholder="R$ 0,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
-              />
-            </label>
+            {/* Zeu Confirmado */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-zeu-confirmado"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Zeu Confirmado
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('zeu')}
+                  title="Recuperações Zeu já confirmadas no extrato do Banco Inter (rateio automático 50% reposição / 20% comissão Zeu / 30% excedente)."
+                  aria-label="Ajuda sobre Zeu Confirmado"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'zeu' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Bruto recuperado pela Zeu já confirmado no Inter. Aplica automaticamente o rateio
+                  50/20/30 (80% efetivo no caixa).
+                </p>
+              )}
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                  R$
+                </span>
+                <input
+                  id="fechamento-zeu-confirmado"
+                  type="text"
+                  inputMode="decimal"
+                  disabled={cycleLocked}
+                  value={extraZeuInput}
+                  onChange={(e) => setExtraZeuInput(e.target.value)}
+                  onBlur={() => setExtraZeuInput(formatCurrencyInputValue(parseBRL(extraZeuInput)))}
+                  placeholder="0,00"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm sm:text-base font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
+                />
+              </div>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Adiantamentos Evandro (separado)
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                disabled={cycleLocked}
-                value={advancesInput}
-                onChange={(e) => setAdvancesInput(e.target.value)}
-                placeholder="R$ 0,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
-              />
-            </label>
+            {/* Adiantamentos Evandro */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-adiantamentos-evandro"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Adiantamentos Evandro
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('advances')}
+                  title="Valores adiantados ao Evandro no ciclo — descontados apenas da parte dele (30%), sem alterar o Resultado Líquido da loja."
+                  aria-label="Ajuda sobre Adiantamentos Evandro"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'advances' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Controlado separado das despesas da loja: abate somente o repasse final (30%) do
+                  Evandro.
+                </p>
+              )}
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                  R$
+                </span>
+                <input
+                  id="fechamento-adiantamentos-evandro"
+                  type="text"
+                  inputMode="decimal"
+                  disabled={cycleLocked}
+                  value={advancesInput}
+                  onChange={(e) => setAdvancesInput(e.target.value)}
+                  onBlur={() => setAdvancesInput(formatCurrencyInputValue(parseBRL(advancesInput)))}
+                  placeholder="0,00"
+                  className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm sm:text-base font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
+                />
+              </div>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Observações do fechamento
-              </span>
+            {/* Observações */}
+            <div className="md:col-span-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="fechamento-observacoes"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Observações
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleFieldTooltip('notes')}
+                  title="Anotações curtas de conferência que ficam salvas junto ao fechamento e à planilha."
+                  aria-label="Ajuda sobre Observações"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {activeTooltipKey === 'notes' && (
+                <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
+                  Notas de conferência do fechamento (ex.: extrato Inter conferido, ajuste de
+                  fatura).
+                </p>
+              )}
               <input
+                id="fechamento-observacoes"
                 type="text"
                 disabled={cycleLocked}
                 value={notesInput}
                 onChange={(e) => setNotesInput(e.target.value)}
-                placeholder="Ex.: Conferido com extrato Inter"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60"
+                placeholder="Ex.: Conferido com extrato do Banco Inter"
+                className="w-full min-h-[48px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-65"
               />
-            </label>
+            </div>
           </div>
 
           {/* Pending Zeu Guard Notice */}
@@ -1610,10 +2087,30 @@ export function FechamentoConfigTab({
         </section>
       </div>
 
+      {/* Accordion Recolhível: Análise Visual do Período (3 Gráficos + Resumo Estatístico Determinístico) */}
+      <CycleVisualAnalysisAccordion
+        db={db}
+        selectedCompetencia={selectedCompetencia}
+        theme={theme}
+        hideValues={hideValues}
+        cashViewMode={cashViewMode}
+        onChangeCashViewMode={setCashViewMode}
+        vendaBruta={grossSales}
+        entradasInter={totalEntradasLiquidas}
+        totalSaidas={totalDespesasCiclo}
+        liquidoReal={netProfit}
+        retiradaCrystian={currentCycleRetiradaCrystian}
+        masterShare70={masterShare70}
+        evandroShare30={evandroShare30}
+        isHistoricalFallback={isHistoricalFallback}
+        outflowBreakdown={outflowBreakdown}
+      />
+
       {/* Caixa Executiva: Análise do Negócio (Histórico) */}
       <BusinessAnalysisCard
         db={db}
         hideValues={hideValues}
+        cashViewMode={cashViewMode}
         onSelectCompetencia={onChangeCompetencia}
       />
 
@@ -1722,6 +2219,150 @@ export function FechamentoConfigTab({
                 className="min-h-[44px] px-5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-sm font-bold disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Confirmar reabertura
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: + Nova Entrada (Inter) — Atalho Rápido no Fechamento */}
+      {quickInterModalOpen && (
+        <div
+          className="print:hidden fixed inset-0 z-[75] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="quick-inter-modal-title"
+          onClick={() => setQuickInterModalOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-md bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between gap-2">
+              <div>
+                <h3
+                  id="quick-inter-modal-title"
+                  className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2"
+                >
+                  <Landmark className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
+                  <span>Nova Entrada (Banco Inter)</span>
+                </h3>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · reflete imediatamente no
+                  fechamento
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickInterModalOpen(false)}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8]"
+                aria-label="Fechar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Origem da entrada
+                </span>
+                <select
+                  value={quickInterOrigin}
+                  onChange={(e) => setQuickInterOrigin(e.target.value as InterTransferOrigin)}
+                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  {INTER_TRANSFER_ORIGINS.map((orig) => (
+                    <option key={orig} value={orig}>
+                      {orig}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Data
+                  </span>
+                  <input
+                    type="date"
+                    value={quickInterDate}
+                    onChange={(e) => setQuickInterDate(e.target.value)}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Valor
+                  </span>
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                      R$
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={quickInterAmount}
+                      onChange={(e) => setQuickInterAmount(e.target.value)}
+                      onBlur={() =>
+                        setQuickInterAmount(formatCurrencyInputValue(parseBRL(quickInterAmount)))
+                      }
+                      placeholder="0,00"
+                      className="w-full min-h-[46px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                    />
+                  </div>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {(['confirmada', 'pendente'] as InterTransferStatus[]).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setQuickInterStatus(st)}
+                    className={`min-h-[42px] rounded-xl text-xs font-bold border transition-colors ${
+                      quickInterStatus === st
+                        ? st === 'confirmada'
+                          ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] border-transparent'
+                          : 'bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] border-transparent'
+                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    {st === 'confirmada' ? 'Confirmado no extrato' : 'Pendente (aguardando)'}
+                  </button>
+                ))}
+              </div>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Descrição (opcional)
+                </span>
+                <input
+                  type="text"
+                  value={quickInterDescription}
+                  onChange={(e) => setQuickInterDescription(e.target.value)}
+                  placeholder="Ex.: Resgate Shoppbud / Repasse PWA dia 01"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </label>
+            </div>
+
+            <div className="px-5 py-4 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setQuickInterModalOpen(false)}
+                className="min-h-[44px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#475569] dark:text-[#94A3B8]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmitQuickInter}
+                className="min-h-[44px] px-5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-sm font-bold"
+              >
+                Salvar entrada
               </button>
             </div>
           </div>

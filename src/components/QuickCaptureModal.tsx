@@ -78,9 +78,12 @@ interface SpeechRecognitionLike extends EventTarget {
   stop: () => void;
 }
 
+export type QuickCapturePreset = 'default' | 'fixed_debit' | 'card_installment';
+
 interface QuickCaptureModalProps {
   open: boolean;
   initialMode: QuickCaptureMode;
+  initialPreset?: QuickCapturePreset;
   db: LocalFinanceDB;
   effectiveRole?: UserRole;
   currentUserEmail: string;
@@ -104,6 +107,7 @@ function getPreferredCardLabel(name: string, shortLabel?: string): string {
 export function QuickCaptureModal({
   open,
   initialMode,
+  initialPreset = 'default',
   db,
   effectiveRole = 'master',
   currentUserEmail,
@@ -206,13 +210,32 @@ export function QuickCaptureModal({
       isOperationalUser && initialMode === 'audio' ? 'manual' : initialMode;
     setMode(nextMode);
     setCaptureOrigin(nextMode);
-    setPaymentChoice(`card:${activeCards[0]?.name || 'Cartão Atacadão'}`);
-    setRecurrenceMode('avista');
+
+    const todayISO = getTodayISO();
+    const defaultDateForCycle =
+      selectedCompetencia && selectedCompetencia !== todayISO.slice(0, 7)
+        ? `${selectedCompetencia}-10`
+        : todayISO;
+
+    if (!isOperationalUser && initialPreset === 'fixed_debit') {
+      setPaymentChoice('pix');
+      setRecurrenceMode('fixo');
+      setPurchaseDate(defaultDateForCycle);
+    } else if (initialPreset === 'card_installment') {
+      setPaymentChoice(`card:${activeCards[0]?.name || 'Cartão Atacadão'}`);
+      setRecurrenceMode('parcelado');
+      setInstallments(2);
+      setPurchaseDate(defaultDateForCycle);
+    } else {
+      setPaymentChoice(`card:${activeCards[0]?.name || 'Cartão Atacadão'}`);
+      setRecurrenceMode('avista');
+      setInstallments(2);
+      setPurchaseDate(todayISO);
+    }
+
     setDescription('');
     setAmountInput('');
     setAmountMode('total');
-    setInstallments(2);
-    setPurchaseDate(getTodayISO());
     setAttachmentNote('');
     setCategoryOverride('');
     setSubcategoryOverride('');
@@ -227,7 +250,7 @@ export function QuickCaptureModal({
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
-  }, [open, initialMode, activeCards, isOperationalUser]);
+  }, [open, initialMode, initialPreset, selectedCompetencia, activeCards, isOperationalUser]);
 
   // Revoke object URL on unmount
   useEffect(() => {

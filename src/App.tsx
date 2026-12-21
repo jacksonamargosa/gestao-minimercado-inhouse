@@ -110,7 +110,7 @@ import { SyncConfirmModal } from './components/SyncConfirmModal';
 import { MobileMenuSheet } from './components/MobileMenuSheet';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickActionFab, type QuickCaptureMode } from './components/QuickActionFab';
-import { QuickCaptureModal } from './components/QuickCaptureModal';
+import { QuickCaptureModal, type QuickCapturePreset } from './components/QuickCaptureModal';
 import { APP_BUILD_TIME_BR, APP_VERSION } from './utils/appVersion';
 import { loadDBFromIndexedDB } from './storage/indexedDbMirror';
 import { downloadDatedExcelBackup } from './utils/backupWorkbook';
@@ -295,6 +295,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [quickCaptureMode, setQuickCaptureMode] = useState<QuickCaptureMode>('manual');
+  const [quickCapturePreset, setQuickCapturePreset] = useState<QuickCapturePreset>('default');
   const [invoiceImportSignal, setInvoiceImportSignal] = useState(0);
   const [justResetCache, setJustResetCache] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -2075,12 +2076,27 @@ export default function App() {
       delete nextLockedCycles[competencia];
     }
 
+    const existingHist = dbRef.current.historicoFechamento?.[competencia];
+    const updatedHist: HistoricalClosingSummary | null = existingHist
+      ? {
+          ...existingHist,
+          status: lock ? 'Travado' : 'Aberto',
+        }
+      : null;
+    const nextHistoricoFechamento = updatedHist
+      ? {
+          ...(dbRef.current.historicoFechamento || {}),
+          [competencia]: updatedHist,
+        }
+      : dbRef.current.historicoFechamento;
+
     const nextDb = enqueuePendingSync(
       appendAuditLog(
         {
           ...dbRef.current,
           monthlyClosings: nextClosings,
           lockedCycles: nextLockedCycles,
+          historicoFechamento: nextHistoricoFechamento,
         },
         actor,
         lock ? 'Ciclo travado (fechado)' : 'Ciclo reaberto para ajuste',
@@ -2097,6 +2113,17 @@ export default function App() {
     );
     if (isOnline) {
       void pushConfigToSheetsBackground(nextDb);
+      const spreadsheetId = nextDb.sheetsMeta.spreadsheetId?.trim();
+      const token = accessToken || getCachedAccessToken();
+      if (updatedHist && token && spreadsheetId) {
+        void upsertHistoricoFechamentoRowBackground(
+          token,
+          spreadsheetId,
+          updatedHist
+        ).catch(() => {
+          // Keep local status update in pending queue if background Sheets write fails
+        });
+      }
     }
   };
 
@@ -3354,6 +3381,12 @@ export default function App() {
             onCompareWithSheets={handleCompareWithSheets}
             onSaveHistoricalCycle={handleSaveHistoricalCycle}
             onDeleteHistoricalCycle={handleDeleteHistoricalCycle}
+            onRequestAddInterTransfer={handleRequestAddInterTransfer}
+            onOpenQuickCapture={(preset) => {
+              setQuickCapturePreset(preset);
+              setQuickCaptureMode('manual');
+              setQuickCaptureOpen(true);
+            }}
             onNotify={notify}
           />
         )}
@@ -3372,6 +3405,7 @@ export default function App() {
         effectiveRole={effectiveRole}
         onImportInvoice={effectiveRole === 'master' ? handleQuickImportInvoice : undefined}
         onSelectMode={(mode) => {
+          setQuickCapturePreset('default');
           setQuickCaptureMode(mode);
           setQuickCaptureOpen(true);
         }}
@@ -3381,11 +3415,15 @@ export default function App() {
       <QuickCaptureModal
         open={quickCaptureOpen}
         initialMode={quickCaptureMode}
+        initialPreset={quickCapturePreset}
         db={db}
         effectiveRole={effectiveRole}
         currentUserEmail={session.email}
         selectedCompetencia={selectedCompetencia}
-        onClose={() => setQuickCaptureOpen(false)}
+        onClose={() => {
+          setQuickCaptureOpen(false);
+          setQuickCapturePreset('default');
+        }}
         onRequestAddTransactions={handleRequestAddTransactions}
         onNotify={notify}
       />
