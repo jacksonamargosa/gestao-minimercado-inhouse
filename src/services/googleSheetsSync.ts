@@ -18,6 +18,7 @@ import {
   type InterTransferEntry,
   type InterTransferOrigin,
   type LocalFinanceDB,
+  type LockedCycleImportConflict,
   type MonthlyClosingRecord,
   type MonthlyPaymentTemplateItem,
   type PaymentMethod,
@@ -48,6 +49,7 @@ import {
   getTransactionSubcategory,
   inferExpenseCategory,
   inferSheetExpenseType,
+  isCycleLocked,
   mapLegacyCategoryToTaxonomy,
   normalizeDescriptionForKey,
   normalizeQuickSuggestionsList,
@@ -1002,24 +1004,31 @@ function parseCardOrPayment(
 }
 
 /**
- * Pulls all 4 tabs from Google Sheets via batchGet.
- * By default merges non-destructively into LocalFinanceDB; when `options.overwriteLocal` is true,
- * replaces local transactions/closings/trash with the exact contents of the spreadsheet.
+ * Pulls legacy tabs + structured tabs (`Historico_Fechamento`, `Lancamentos_Saidas`, `Lancamentos_Entradas`)
+ * from Google Sheets.
+ * - By default merges non-destructively into LocalFinanceDB.
+ * - When `options.overwriteLocal` is true, replaces local cache with spreadsheet data.
+ * - When `options.preserveLockedLocalCycles` is also true, locally locked cycles that already hold local
+ *   data (e.g. Dezembro 2026) are NEVER erased; instead, local entries are preserved and returned in
+ *   `preservedLockedConflicts` so the user sees a side-by-side conflict/comparison alert.
  */
 export async function pullFromGoogleSheets(
   accessToken: string,
   spreadsheetId: string,
   localDb: LocalFinanceDB,
-  options?: { overwriteLocal?: boolean }
+  options?: { overwriteLocal?: boolean; preserveLockedLocalCycles?: boolean }
 ): Promise<{
   mergedDb: LocalFinanceDB;
   importedCounts: {
     lancamentos: number;
     fechamentos: number;
     lixeira: number;
+    historicoFechamento: number;
   };
+  preservedLockedConflicts: LockedCycleImportConflict[];
 }> {
   const overwriteLocal = Boolean(options?.overwriteLocal);
+  const preserveLockedLocalCycles = Boolean(options?.preserveLockedLocalCycles);
   const ranges = [
     `${SHEET_TABS.FECHAMENTO}!A2:T500`,
     `${SHEET_TABS.LANCAMENTOS}!A1:P5000`,
@@ -1039,19 +1048,73 @@ export async function pullFromGoogleSheets(
   const configRows = data.valueRanges?.[2]?.values || [];
   const lixeiraRows = data.valueRanges?.[3]?.values || [];
 
-  // Also fetch Historico_Fechamento (consolidated historical table, e.g., 2022-09 to 2026+)
-  // Gracefully ignored if the tab does not exist yet on an older spreadsheet.
+  // Fetch Historico_Fechamento (with case/accent-insensitive sheet title fallback if needed)
+  // plus optional Lancamentos_Saidas & Lancamentos_Entradas structured tabs.
+  const normTabTitle = (t: string) =>
+    (t || '')
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_');
+
   let rawHistoricoRows: string[][] = [];
+  let rawStructuredSaidasRows: string[][] = [];
+  let rawStructuredEntradasRows: string[][] = [];
+
   try {
-    const histData = await googleFetch<{ values?: string[][] }>(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-        `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:R5000`
-      )}`,
+    const meta = await googleFetch<{
+      sheets?: Array<{ properties?: { title?: string } }>;
+    }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`,
       accessToken
     );
-    rawHistoricoRows = histData.values || [];
-  } catch {
-    rawHistoricoRows = [];
+    const allTitles = (meta.sheets || [])
+      .map((s) => s.properties?.title || '')
+      .filter(Boolean);
+
+    const histTitle =
+      allTitles.find((t) => normTabTitle(t) === 'historico_fechamento') ||
+      allTitles.find(
+        (t) => normTabTitle(t).includes('historico') && normTabTitle(t).includes('fechamento')
+      );
+    const saidasTitle = allTitles.find((t) => normTabTitle(t) === 'lancamentos_saidas');
+    const entradasTitle = allTitles.find((t) => normTabTitle(t) === 'lancamentos_entradas');
+
+    const extraRanges: Array<{ key: 'hist' | 'saidas' | 'entradas'; range: string }> = [];
+    if (histTitle) extraRanges.push({ key: 'hist', range: `'${histTitle.replace(/'/g, "''")}'!A1:Z5000` });
+    if (saidasTitle) extraRanges.push({ key: 'saidas', range: `'${saidasTitle.replace(/'/g, "''")}'!A1:O10000` });
+    if (entradasTitle) extraRanges.push({ key: 'entradas', range: `'${entradasTitle.replace(/'/g, "''")}'!A1:L5000` });
+
+    if (extraRanges.length > 0) {
+      const extraQs = extraRanges.map((r) => `ranges=${encodeURIComponent(r.range)}`).join('&');
+      const extraData = await googleFetch<{
+        valueRanges?: Array<{ values?: string[][] }>;
+      }>(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${extraQs}`,
+        accessToken
+      );
+      extraRanges.forEach((item, idx) => {
+        const vals = extraData.valueRanges?.[idx]?.values || [];
+        if (item.key === 'hist') rawHistoricoRows = vals;
+        if (item.key === 'saidas') rawStructuredSaidasRows = vals;
+        if (item.key === 'entradas') rawStructuredEntradasRows = vals;
+      });
+    }
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    // Direct fallback read for Historico_Fechamento if metadata lookup failed
+    try {
+      const histData = await googleFetch<{ values?: string[][] }>(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+          `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:Z5000`
+        )}`,
+        accessToken
+      );
+      rawHistoricoRows = histData.values || [];
+    } catch {
+      rawHistoricoRows = [];
+    }
   }
 
   // Detect whether Lancamentos_Contas uses the new 16-col schema (with Categoria at index 3)
@@ -1575,26 +1638,190 @@ export async function pullFromGoogleSheets(
   }
   for (const rule of remoteRecurringRules) recurringById.set(rule.id, rule);
 
-  // 5. Parse Historico_Fechamento (read-only consolidated fallback for 2022-09..2026+ cycles)
-  const mergedHistorico: Record<string, HistoricalClosingSummary> = overwriteLocal
-    ? {}
-    : { ...(localDb.historicoFechamento || {}) };
-
+  // 5. Parse structured Lancamentos_Saidas & Lancamentos_Entradas (if populated for cycles missing from legacy tabs)
   const parseSheetNumber = (raw: unknown): number => {
     if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
     if (typeof raw !== 'string') return 0;
     return parseBRL(raw.replace(/−/g, '-').replace(/%/g, '').trim());
   };
 
+  const PT_MONTH_MAP: Record<string, string> = {
+    jan: '01', janeiro: '01',
+    fev: '02', feb: '02', fevereiro: '02',
+    mar: '03', marco: '03',
+    abr: '04', apr: '04', abril: '04',
+    mai: '05', may: '05', maio: '05',
+    jun: '06', junho: '06',
+    jul: '07', julho: '07',
+    ago: '08', aug: '08', agosto: '08',
+    set: '09', sep: '09', setembro: '09',
+    out: '10', oct: '10', outubro: '10',
+    nov: '11', novembro: '11',
+    dez: '12', dec: '12', dezembro: '12',
+  };
+
   const normalizeCicloCell = (raw: string): string => {
     const clean = (raw || '').trim().replace(/^'/, '');
+    if (!clean) return '';
     if (/^\d{4}-\d{2}$/.test(clean)) return clean;
-    const isoPrefix = /^(\d{4})-(\d{2})-\d{2}/.exec(clean);
-    if (isoPrefix) return `${isoPrefix[1]}-${isoPrefix[2]}`;
-    const mmyyyy = /^(\d{2})\/(\d{4})$/.exec(clean);
-    if (mmyyyy) return `${mmyyyy[2]}-${mmyyyy[1]}`;
+    const yyyySlashMm = /^(\d{4})\/(\d{1,2})$/.exec(clean);
+    if (yyyySlashMm) return `${yyyySlashMm[1]}-${yyyySlashMm[2].padStart(2, '0')}`;
+    const isoPrefix = /^(\d{4})-(\d{1,2})-\d{1,2}/.exec(clean);
+    if (isoPrefix) return `${isoPrefix[1]}-${isoPrefix[2].padStart(2, '0')}`;
+    const mmyyyy = /^(\d{1,2})\/(\d{4})$/.exec(clean);
+    if (mmyyyy) return `${mmyyyy[2]}-${mmyyyy[1].padStart(2, '0')}`;
+    const ddmmyyyy = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(clean);
+    if (ddmmyyyy) return `${ddmmyyyy[3]}-${ddmmyyyy[2].padStart(2, '0')}`;
+    const normWord = clean
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const mNameYear = /^([a-z]{3,12})[\s/\-.]+(\d{4})$/.exec(normWord);
+    if (mNameYear && PT_MONTH_MAP[mNameYear[1]]) {
+      return `${mNameYear[2]}-${PT_MONTH_MAP[mNameYear[1]]}`;
+    }
+    const yearMName = /^(\d{4})[\s/\-.]+([a-z]{3,12})$/.exec(normWord);
+    if (yearMName && PT_MONTH_MAP[yearMName[2]]) {
+      return `${yearMName[1]}-${PT_MONTH_MAP[yearMName[2]]}`;
+    }
     return '';
   };
+
+  // Hydrate individual entries from Lancamentos_Saidas if present and not already loaded from Lancamentos_Contas
+  if (rawStructuredSaidasRows.length > 1) {
+    const sHeader = rawStructuredSaidasRows[0] || [];
+    const sNorm = (s: string) =>
+      (s || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_');
+    const sIdx = new Map<string, number>();
+    sHeader.forEach((h, i) => {
+      const k = sNorm(h);
+      if (k) sIdx.set(k, i);
+    });
+    const sCell = (row: string[], keys: string[], fallback: number) => {
+      for (const k of keys) {
+        const idx = sIdx.get(k);
+        if (idx !== undefined && row[idx] !== undefined) return row[idx];
+      }
+      return row[fallback] || '';
+    };
+    const cyclesAlreadyLoadedFromLegacy = new Set<string>(
+      Array.from(txById.values()).map((t) => t.competencia)
+    );
+    for (const row of rawStructuredSaidasRows.slice(1)) {
+      const comp = normalizeCicloCell(sCell(row, ['ciclo', 'competencia'], 1));
+      const description = (sCell(row, ['descricao'], 5) || '').trim();
+      const amount = parseSheetNumber(sCell(row, ['valor_rs', 'valor'], 9));
+      if (!comp || !description || amount <= 0) continue;
+      // Only hydrate cycles that didn't already come from Lancamentos_Contas to avoid duplication
+      if (cyclesAlreadyLoadedFromLegacy.has(comp)) continue;
+      const id = (sCell(row, ['id_unico', 'id'], 0) || '').trim() || generateId('SHS');
+      if (txById.has(id)) continue;
+      const purchaseDate = normalizeToISODate(sCell(row, ['data_compra', 'data'], 2)) || `${comp}-01`;
+      const dueDate = normalizeToISODate(sCell(row, ['vencimento_fatura'], 3)) || undefined;
+      const forma = (sCell(row, ['forma_pagamento', 'meio_cartao'], 4) || '').trim();
+      const rawCat = (sCell(row, ['categoria'], 6) || '').trim();
+      const inst = parseInstallmentPair(sCell(row, ['parcela'], 7) || '1/1');
+      const groupId = (sCell(row, ['id_serie', 'grupo_id'], 8) || '').trim() || id;
+      const statusStr = (sCell(row, ['status'], 11) || '').trim().toLowerCase();
+      const checked = statusStr === 'pago' || statusStr === 'conferido';
+      const parsed = parseCardOrPayment('', forma);
+      const mappedTaxonomy = mapLegacyCategoryToTaxonomy(rawCat, undefined, description, parsed.kind, localDb.categories);
+      const canonicalKey = buildCanonicalKey({
+        cardName: parsed.kind === 'cartao' ? parsed.cardName || 'cartao' : parsed.paymentMethod,
+        competencia: comp,
+        description,
+        installmentNumber: inst.current,
+        totalInstallments: inst.total,
+        amount,
+      });
+      if (txIdByCanonical.has(canonicalKey)) continue;
+      remoteTxCount += 1;
+      const tx: FinanceTransaction = {
+        id,
+        groupId,
+        kind: parsed.kind,
+        sheetType: parsed.sheetType,
+        category: mappedTaxonomy.category,
+        subcategory: mappedTaxonomy.subcategory,
+        cardName: parsed.cardName,
+        paymentMethod: parsed.paymentMethod,
+        boletoPixType: parsed.kind === 'fixo' ? (parsed.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix') : undefined,
+        dueDate: parsed.kind === 'fixo' ? dueDate || purchaseDate : undefined,
+        invoiceDueDate: parsed.kind === 'cartao' ? dueDate : undefined,
+        description,
+        purchaseDate,
+        competencia: comp,
+        amount: Number(amount.toFixed(2)),
+        paidAmount: checked ? Number(amount.toFixed(2)) : 0,
+        totalPurchaseAmount: Number((amount * inst.total).toFixed(2)),
+        installmentNumber: inst.current,
+        totalInstallments: inst.total,
+        isRecurring: (sCell(row, ['origem'], 12) || '').toLowerCase().includes('recorr'),
+        checked,
+        source: 'sheets',
+        fingerprint: canonicalKey,
+      };
+      txById.set(id, tx);
+      txIdByCanonical.set(canonicalKey, id);
+    }
+  }
+
+  // Hydrate individual entries from Lancamentos_Entradas if present for cycles missing from ENTRADA_INTER
+  if (rawStructuredEntradasRows.length > 1) {
+    const eHeader = rawStructuredEntradasRows[0] || [];
+    const eNorm = (s: string) =>
+      (s || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_');
+    const eIdx = new Map<string, number>();
+    eHeader.forEach((h, i) => {
+      const k = eNorm(h);
+      if (k) eIdx.set(k, i);
+    });
+    const eCell = (row: string[], keys: string[], fallback: number) => {
+      for (const k of keys) {
+        const idx = eIdx.get(k);
+        if (idx !== undefined && row[idx] !== undefined) return row[idx];
+      }
+      return row[fallback] || '';
+    };
+    const cyclesAlreadyLoadedTransfers = new Set<string>(
+      Array.from(trfById.values()).map((t) => t.competencia)
+    );
+    for (const row of rawStructuredEntradasRows.slice(1)) {
+      const comp = normalizeCicloCell(eCell(row, ['ciclo', 'competencia'], 1));
+      const grossAmount = parseSheetNumber(eCell(row, ['valor_bruto', 'valor'], 5));
+      if (!comp || grossAmount <= 0) continue;
+      if (cyclesAlreadyLoadedTransfers.has(comp)) continue;
+      const id = (eCell(row, ['id_unico', 'id'], 0) || '').trim() || generateId('TRFS');
+      if (trfById.has(id)) continue;
+      const rawOrigin = (eCell(row, ['origem'], 3) || '').trim().toLowerCase();
+      const origin: InterTransferOrigin = rawOrigin.includes('pwa')
+        ? 'PWA InHouse -> Inter'
+        : rawOrigin.includes('shoppbud')
+          ? 'Shoppbud -> Inter'
+          : rawOrigin.includes('zeu')
+            ? 'Zeu -> Inter'
+            : 'PagBank -> Inter';
+      const date = normalizeToISODate(eCell(row, ['data_entrada', 'data'], 2)) || `${comp}-01`;
+      const statusRaw = (eCell(row, ['status'], 10) || '').trim().toLowerCase();
+      const status = statusRaw.includes('pend') ? 'pendente' : 'confirmada';
+      const note = (eCell(row, ['descricao_ref', 'descricao'], 4) || '').trim() || undefined;
+      trfById.set(id, {
+        id,
+        competencia: comp,
+        date,
+        origin,
+        grossAmount: Number(grossAmount.toFixed(2)),
+        status,
+        note,
+      });
+    }
+  }
+
+  // 6. Parse Historico_Fechamento (read-only consolidated fallback for 2022-09..2026+ cycles)
+  const mergedHistorico: Record<string, HistoricalClosingSummary> = overwriteLocal
+    ? {}
+    : { ...(localDb.historicoFechamento || {}) };
+  let importedHistoricoCount = 0;
 
   if (rawHistoricoRows.length > 0) {
     const headerRow = rawHistoricoRows[0] || [];
@@ -1610,7 +1837,11 @@ export async function pullFromGoogleSheets(
       const k = normHeader(h);
       if (k) colIndexMap.set(k, idx);
     });
-    const firstRowIsHeader = colIndexMap.has('ciclo') || colIndexMap.has('total_entradas_inter');
+    const firstRowIsHeader =
+      colIndexMap.has('ciclo') ||
+      colIndexMap.has('total_entradas_inter') ||
+      colIndexMap.has('mes') ||
+      colIndexMap.has('competencia');
     const dataRows = firstRowIsHeader ? rawHistoricoRows.slice(1) : rawHistoricoRows;
 
     const getCell = (row: string[], keys: string[], fallbackIdx: number): string => {
@@ -1625,35 +1856,35 @@ export async function pullFromGoogleSheets(
       const ciclo = normalizeCicloCell(getCell(row, ['ciclo', 'mes', 'competencia'], 0));
       if (!ciclo) continue;
 
-      const rawStatus = (getCell(row, ['status'], 2) || '').trim() || 'Aberto';
+      const rawStatus = (getCell(row, ['status', 'status_fechamento'], 2) || '').trim() || 'Aberto';
       const vendaBrutaRefMesAnt = parseSheetNumber(
-        getCell(row, ['venda_bruta_ref_mes_ant', 'venda_bruta', 'vendas_brutas'], 3)
+        getCell(row, ['venda_bruta_ref_mes_ant', 'venda_bruta', 'vendas_brutas', 'faturamento_bruto'], 3)
       );
       const retencaoShoppbudPct = parseSheetNumber(
-        getCell(row, ['retencao_shoppbud_pct', 'retencao_pct'], 4)
+        getCell(row, ['retencao_shoppbud_pct', 'retencao_pct', 'retencao_shoppbud'], 4)
       );
       const entradaShoppbudInter = parseSheetNumber(
-        getCell(row, ['entrada_shoppbud_inter'], 5)
+        getCell(row, ['entrada_shoppbud_inter', 'shoppbud_inter'], 5)
       );
       const entradaPagBankInter = parseSheetNumber(
-        getCell(row, ['entrada_pagbank_inter'], 6)
+        getCell(row, ['entrada_pagbank_inter', 'pagbank_inter'], 6)
       );
       const entradaZeuConfirmada = parseSheetNumber(
-        getCell(row, ['entrada_zeu_confirmada'], 7)
+        getCell(row, ['entrada_zeu_confirmada', 'zeu_inter'], 7)
       );
       const totalEntradasInter = parseSheetNumber(
-        getCell(row, ['total_entradas_inter', 'entradas_inter', 'total_entradas'], 8)
+        getCell(row, ['total_entradas_inter', 'entradas_inter', 'total_entradas', 'entradas'], 8)
       );
       const totalCompromissos = parseSheetNumber(
-        getCell(row, ['total_compromissos', 'debitos', 'total_saidas'], 9)
+        getCell(row, ['total_compromissos', 'debitos', 'total_saidas', 'compromissos'], 9)
       );
       const pagoNoCiclo = parseSheetNumber(getCell(row, ['pago_no_ciclo'], 10));
       const pendenteNoCiclo = parseSheetNumber(getCell(row, ['pendente_no_ciclo'], 11));
       const liquidoTotal = parseSheetNumber(
-        getCell(row, ['liquido_total', 'saldo_liquido', 'lucro_liquido'], 12)
+        getCell(row, ['liquido_total', 'saldo_liquido', 'lucro_liquido', 'saldo'], 12)
       );
-      const retidoLoja70 = parseSheetNumber(getCell(row, ['retido_loja_70'], 13));
-      const repasseEvandro30 = parseSheetNumber(getCell(row, ['repasse_evandro_30'], 14));
+      const retidoLoja70 = parseSheetNumber(getCell(row, ['retido_loja_70', 'loja_70'], 13));
+      const repasseEvandro30 = parseSheetNumber(getCell(row, ['repasse_evandro_30', 'evandro_30'], 14));
       const adiantamentosEvandro = parseSheetNumber(getCell(row, ['adiantamentos_evandro'], 15));
       const deficitRaw = (getCell(row, ['sem_distribuicao_deficit'], 16) || '').trim().toLowerCase();
       const semDistribuicaoDeficit =
@@ -1683,9 +1914,13 @@ export async function pullFromGoogleSheets(
         source: 'sheets_historico',
       };
       mergedHistorico[ciclo] = summary;
+      importedHistoricoCount += 1;
 
       // Auto-lock cycles whose Historico_Fechamento Status is Travado or Fechado
-      const statusNorm = rawStatus.toLowerCase();
+      const statusNorm = rawStatus
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
       if (statusNorm === 'travado' || statusNorm === 'fechado') {
         if (!remoteLockedCycles[ciclo]) {
           remoteLockedCycles[ciclo] = {
@@ -1693,6 +1928,170 @@ export async function pullFromGoogleSheets(
             lockedBy: 'Historico_Fechamento',
           };
         }
+        // Prevent a R$ 0,00 legacy Fechamento_Mensal row from masking a locked historical consolidated cycle
+        const legacyRec = mergedClosings[ciclo];
+        if (legacyRec) {
+          const legacyIsZero =
+            Math.abs(legacyRec.grossSales || 0) < 0.005 &&
+            Math.abs(legacyRec.netReceived || 0) < 0.005 &&
+            Math.abs(legacyRec.totalCards || 0) < 0.005 &&
+            Math.abs(legacyRec.totalBillsFixed || 0) < 0.005 &&
+            Math.abs(legacyRec.netProfit || 0) < 0.005;
+          const histHasRealNumbers =
+            Math.abs(summary.vendaBrutaRefMesAnt) > 0.005 ||
+            Math.abs(summary.totalEntradasInter) > 0.005 ||
+            Math.abs(summary.totalCompromissos) > 0.005 ||
+            Math.abs(summary.liquidoTotal) > 0.005;
+          if (legacyIsZero && histHasRealNumbers) {
+            delete mergedClosings[ciclo];
+          }
+        }
+      }
+    }
+  }
+
+  // 7. Protect locally locked cycles with existing local data (especially Dezembro 2026 / 2026-12)
+  // during "Importar da Planilha (Sobrescrever App)" so local locked data is NEVER erased silently.
+  const preservedLockedConflicts: LockedCycleImportConflict[] = [];
+  if (overwriteLocal && preserveLockedLocalCycles) {
+    const candidateLockedCycles = new Set<string>();
+    Object.keys(localDb.lockedCycles || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && candidateLockedCycles.add(c));
+    Object.entries(localDb.monthlyClosings || {}).forEach(([c, rec]) => {
+      if (/^\d{4}-\d{2}$/.test(c) && (rec.cycleLocked || rec.status === 'Fechado')) {
+        candidateLockedCycles.add(c);
+      }
+    });
+
+    for (const comp of Array.from(candidateLockedCycles).sort()) {
+      if (!isCycleLocked(localDb, comp)) continue;
+      const localTxs = (localDb.transactions || []).filter((t) => t.competencia === comp);
+      const localTrfs = (localDb.interTransfers || []).filter((t) => t.competencia === comp);
+      const localCps = (localDb.checkpoints || []).filter((c) => c.competencia === comp);
+      const localClosing = localDb.monthlyClosings?.[comp];
+      const localClosingHasValues = Boolean(
+        localClosing &&
+          (Math.abs(localClosing.grossSales || 0) > 0.005 ||
+            Math.abs(localClosing.netReceived || 0) > 0.005 ||
+            Math.abs(localClosing.totalCards || 0) > 0.005 ||
+            Math.abs(localClosing.totalBillsFixed || 0) > 0.005 ||
+            Math.abs(localClosing.netProfit || 0) > 0.005)
+      );
+      const hasLocalCycleData =
+        localTxs.length > 0 || localTrfs.length > 0 || localCps.length > 0 || localClosingHasValues;
+      if (!hasLocalCycleData) continue;
+
+      // Capture what the spreadsheet had for this cycle before protecting local entries
+      const sheetTxsForComp = Array.from(txById.values()).filter((t) => t.competencia === comp);
+      const sheetTrfsForComp = Array.from(trfById.values()).filter((t) => t.competencia === comp);
+      const sheetHistForComp = mergedHistorico[comp];
+      const sheetClosingForComp = mergedClosings[comp];
+
+      const localInter = computeInterCashSummary(localDb, comp);
+      const localTotals = computeMonthTotals(localDb, comp);
+      const localEntradas =
+        localInter.interTotalAvailable > 0
+          ? Number(localInter.interTotalAvailable.toFixed(2))
+          : Number(
+              (
+                (localClosing?.interPwaInhouseTotal || 0) +
+                (localClosing?.interShoppbudTotal ?? localClosing?.shoppbudAvailable ?? localClosing?.netReceived ?? 0) +
+                (localClosing?.interPagBankTotal ?? localClosing?.pagbankBalance ?? 0)
+              ).toFixed(2)
+            );
+      const localSaidas = Number(localTotals.totalContasPagar.toFixed(2));
+      const localLiquido =
+        localClosing?.netProfit !== undefined
+          ? Number(localClosing.netProfit.toFixed(2))
+          : Number((localEntradas - localSaidas).toFixed(2));
+
+      const sheetSaidasFromTxs = Number(
+        sheetTxsForComp.reduce((acc, t) => acc + t.amount, 0).toFixed(2)
+      );
+      const sheetEntradasFromTrfs = Number(
+        sheetTrfsForComp
+          .filter((t) => t.status !== 'pendente')
+          .reduce((acc, t) => acc + (t.origin === 'Zeu -> Inter' ? t.grossAmount * 0.8 : t.grossAmount), 0)
+          .toFixed(2)
+      );
+      const sheetEntradas =
+        sheetEntradasFromTrfs > 0
+          ? sheetEntradasFromTrfs
+          : sheetHistForComp?.totalEntradasInter ?? sheetClosingForComp?.netReceived ?? 0;
+      const sheetSaidas =
+        sheetSaidasFromTxs > 0
+          ? sheetSaidasFromTxs
+          : sheetHistForComp?.totalCompromissos ??
+            Number(((sheetClosingForComp?.totalCards || 0) + (sheetClosingForComp?.totalBillsFixed || 0)).toFixed(2));
+      const sheetLiquido =
+        sheetTxsForComp.length > 0 || sheetTrfsForComp.length > 0
+          ? Number((sheetEntradas - sheetSaidas).toFixed(2))
+          : sheetHistForComp?.liquidoTotal ?? sheetClosingForComp?.netProfit ?? 0;
+
+      // Remove remote entries for this locked cycle and preserve ALL local entries untouched
+      for (const [k, tx] of Array.from(txById.entries())) {
+        if (tx.competencia === comp) txById.delete(k);
+      }
+      for (const localTx of localTxs) {
+        txById.set(localTx.id, localTx);
+      }
+
+      for (const [k, trf] of Array.from(trfById.entries())) {
+        if (trf.competencia === comp) trfById.delete(k);
+      }
+      for (const localTrf of localTrfs) {
+        trfById.set(localTrf.id, localTrf);
+      }
+
+      for (const [k, cp] of Array.from(cpById.entries())) {
+        if (cp.competencia === comp) cpById.delete(k);
+      }
+      for (const localCp of localCps) {
+        cpById.set(localCp.id, localCp);
+      }
+
+      if (localClosing) {
+        mergedClosings[comp] = localClosing;
+      }
+      if (localDb.reportSnapshots?.[comp]) {
+        remoteReportSnapshots[comp] = localDb.reportSnapshots[comp];
+      }
+      if (localDb.shoppbudByMonth?.[comp]) {
+        remoteShoppbud[comp] = localDb.shoppbudByMonth[comp];
+      }
+      remoteLockedCycles[comp] = localDb.lockedCycles?.[comp] || {
+        lockedAt: localClosing?.lockedAt || localClosing?.closedAt || new Date().toISOString(),
+        lockedBy: localClosing?.lockedBy || localDb.masterEmail,
+      };
+
+      const hasDifference =
+        sheetTxsForComp.length !== localTxs.length ||
+        sheetTrfsForComp.length !== localTrfs.length ||
+        Math.abs(localEntradas - sheetEntradas) > 0.05 ||
+        Math.abs(localSaidas - sheetSaidas) > 0.05 ||
+        Math.abs(localLiquido - sheetLiquido) > 0.05;
+
+      // Always alert for Dezembro 2026 (2026-12) or whenever any difference exists on a locked cycle
+      if (comp === '2026-12' || hasDifference) {
+        preservedLockedConflicts.push({
+          competencia: comp,
+          localTransactionsCount: localTxs.length,
+          localTransfersCount: localTrfs.length,
+          localEntradasInter: localEntradas,
+          localSaidasTotal: localSaidas,
+          localLiquido,
+          sheetTransactionsCount: sheetTxsForComp.length,
+          sheetTransfersCount: sheetTrfsForComp.length,
+          sheetEntradasInter: Number(sheetEntradas.toFixed(2)),
+          sheetSaidasTotal: Number(sheetSaidas.toFixed(2)),
+          sheetLiquido: Number(sheetLiquido.toFixed(2)),
+          sheetHistoricoStatus: sheetHistForComp?.status,
+          reason:
+            sheetTxsForComp.length === 0 && localTxs.length > 0
+              ? 'Ciclo travado com lançamentos locais preservados (a planilha não possui lançamentos individuais para este ciclo).'
+              : hasDifference
+                ? 'Ciclo travado com divergência entre os dados locais e a planilha — lançamentos locais preservados sem sobrescrita.'
+                : 'Ciclo travado localmente preservado intacto durante a importação.',
+        });
       }
     }
   }
@@ -1741,7 +2140,9 @@ export async function pullFromGoogleSheets(
       lancamentos: remoteTxCount,
       fechamentos: fechamentoCount,
       lixeira: remoteTrashCount,
+      historicoFechamento: importedHistoricoCount,
     },
+    preservedLockedConflicts,
   };
 }
 

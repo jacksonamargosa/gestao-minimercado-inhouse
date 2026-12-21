@@ -36,6 +36,7 @@ import type {
   InterTransferDuplicatePair,
   InterTransferEntry,
   LocalFinanceDB,
+  LockedCycleImportConflict,
   MainTab,
   MonthlyClosingRecord,
   MonthlyPaymentTemplateItem,
@@ -48,7 +49,12 @@ import type {
   UserRole,
 } from './types/finance';
 import { useTheme } from './hooks/useTheme';
-import { formatCompetenciaLong, generateId, getCurrentCompetencia } from './utils/format';
+import {
+  formatCompetenciaLong,
+  formatMoney,
+  generateId,
+  getCurrentCompetencia,
+} from './utils/format';
 import {
   clearCachedAccessToken,
   getCachedAccessToken,
@@ -240,6 +246,9 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [importLockedConflicts, setImportLockedConflicts] = useState<LockedCycleImportConflict[]>(
+    []
+  );
   const [isSyncing, setIsSyncing] = useState(false);
   const [isRefreshingToken, setIsRefreshingToken] = useState(false);
   const [isCheckingLink, setIsCheckingLink] = useState(false);
@@ -906,7 +915,7 @@ export default function App() {
       });
       setSyncModalOpen(false);
       notify(
-        `Leitura concluída: ${importedCounts.lancamentos} lançamento(s) e ${importedCounts.fechamentos} fechamento(s) conferidos.`
+        `Leitura concluída: ${importedCounts.lancamentos} lançamento(s), ${importedCounts.fechamentos} fechamento(s) e ${importedCounts.historicoFechamento} ciclo(s) em Historico_Fechamento.`
       );
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
@@ -1040,11 +1049,11 @@ export default function App() {
       }
       const info = await ensureDriveSpreadsheet(token, dbRef.current.sheetsMeta.spreadsheetId);
       const nowIso = new Date().toISOString();
-      const { mergedDb, importedCounts } = await pullFromGoogleSheets(
+      const { mergedDb, importedCounts, preservedLockedConflicts } = await pullFromGoogleSheets(
         token,
         info.spreadsheetId,
         dbRef.current,
-        { overwriteLocal: true }
+        { overwriteLocal: true, preserveLockedLocalCycles: true }
       );
       setDb(
         appendAuditLog(
@@ -1065,14 +1074,26 @@ export default function App() {
           },
           session?.email || 'usuario',
           'Importou tudo da Planilha (sobrescrever)',
-          `${importedCounts.lancamentos} lançamentos`
+          `${importedCounts.lancamentos} lançamentos · ${importedCounts.historicoFechamento} ciclos históricos${
+            preservedLockedConflicts.length > 0
+              ? ` · ${preservedLockedConflicts.length} ciclo(s) travado(s) preservado(s)`
+              : ''
+          }`
         )
       );
       setJustResetCache(false);
       setSettingsOpen(false);
-      notify(
-        `App atualizado com a planilha: ${importedCounts.lancamentos} lançamento(s) e ${importedCounts.fechamentos} fechamento(s) importados.`
-      );
+      if (preservedLockedConflicts.length > 0) {
+        setImportLockedConflicts(preservedLockedConflicts);
+        notify(
+          `Importação concluída (${importedCounts.historicoFechamento} ciclos em Historico_Fechamento), mas ${preservedLockedConflicts.length} ciclo(s) travado(s) local(is) foi(ram) preservado(s). Confira o comparativo.`,
+          'warning'
+        );
+      } else {
+        notify(
+          `App atualizado com a planilha: ${importedCounts.lancamentos} lançamento(s), ${importedCounts.fechamentos} fechamento(s) e ${importedCounts.historicoFechamento} ciclo(s) em Historico_Fechamento.`
+        );
+      }
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
         clearCachedAccessToken();
@@ -3402,6 +3423,147 @@ export default function App() {
           onLogout={handleLogout}
           onNotify={notify}
         />
+      )}
+
+      {/* Conflict / Comparison Modal when locked local cycles (e.g. Dezembro 2026) are protected during overwrite import */}
+      {importLockedConflicts.length > 0 && effectiveRole === 'master' && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="locked-import-conflict-title"
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#141B29] border border-[#F59E0B]/50 rounded-2xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#F59E0B] flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2
+                  id="locked-import-conflict-title"
+                  className="text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  Conflito na Importação — Ciclo(s) Travado(s) Preservado(s)
+                </h2>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-1 leading-relaxed">
+                  Os ciclos abaixo já estavam <strong>travados localmente com lançamentos no App</strong>.
+                  Para evitar perda de dados ou sobrescrita com R$ 0,00, os lançamentos locais foram{' '}
+                  <strong>mantidos intactos</strong>. Revise o comparativo com a planilha:
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {importLockedConflicts.map((item) => (
+                <div
+                  key={item.competencia}
+                  className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
+                        {formatCompetenciaLong(item.competencia)} ({item.competencia})
+                      </p>
+                      <p className="text-[11px] text-[#B45309] dark:text-[#F59E0B] font-semibold mt-0.5">
+                        {item.reason}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedCompetencia(item.competencia);
+                        setActiveTab('fechamento');
+                        setImportLockedConflicts([]);
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#0057B8] hover:bg-[#004694] text-white text-[11px] font-bold transition-colors"
+                    >
+                      Abrir Fechamento
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                    <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#047857]/30 p-3 space-y-1">
+                      <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981]">
+                        App Local (Preservado)
+                      </p>
+                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        {item.localTransactionsCount} saída(s) · {item.localTransfersCount} entrada(s)
+                      </p>
+                      <div className="grid grid-cols-3 gap-1.5 pt-1 num-value text-[11px]">
+                        <div>
+                          <span className="block text-[10px] text-[#64748B]">Entradas</span>
+                          <strong>{formatMoney(item.localEntradasInter, hideValues)}</strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-[#64748B]">Saídas</span>
+                          <strong>{formatMoney(item.localSaidasTotal, hideValues)}</strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-[#64748B]">Líquido</span>
+                          <strong
+                            className={
+                              item.localLiquido >= 0
+                                ? 'text-[#047857] dark:text-[#10B981]'
+                                : 'text-[#B91C1C] dark:text-[#EF4444]'
+                            }
+                          >
+                            {formatMoney(item.localLiquido, hideValues)}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1">
+                      <p className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                        Planilha Google{' '}
+                        {item.sheetHistoricoStatus ? `(${item.sheetHistoricoStatus})` : ''}
+                      </p>
+                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        {item.sheetTransactionsCount} saída(s) · {item.sheetTransfersCount} entrada(s)
+                      </p>
+                      <div className="grid grid-cols-3 gap-1.5 pt-1 num-value text-[11px]">
+                        <div>
+                          <span className="block text-[10px] text-[#64748B]">Entradas</span>
+                          <strong>{formatMoney(item.sheetEntradasInter, hideValues)}</strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-[#64748B]">Saídas</span>
+                          <strong>{formatMoney(item.sheetSaidasTotal, hideValues)}</strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-[#64748B]">Líquido</span>
+                          <strong>{formatMoney(item.sheetLiquido, hideValues)}</strong>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+              <button
+                type="button"
+                onClick={() => {
+                  const firstComp = importLockedConflicts[0]?.competencia;
+                  if (firstComp) setSelectedCompetencia(firstComp);
+                  setImportLockedConflicts([]);
+                  setSettingsOpen(true);
+                }}
+                className="min-h-[40px] px-3.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                Abrir Comparativo App × Planilha
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportLockedConflicts([])}
+                className="min-h-[40px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] text-white text-xs font-bold transition-colors"
+              >
+                Entendido — Manter dados locais preservados
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -517,6 +517,22 @@ export interface SheetsSyncMetadata {
   lastCheckMessage?: string;
 }
 
+export interface LockedCycleImportConflict {
+  competencia: string;
+  localTransactionsCount: number;
+  localTransfersCount: number;
+  localEntradasInter: number;
+  localSaidasTotal: number;
+  localLiquido: number;
+  sheetTransactionsCount: number;
+  sheetTransfersCount: number;
+  sheetEntradasInter: number;
+  sheetSaidasTotal: number;
+  sheetLiquido: number;
+  sheetHistoricoStatus?: string;
+  reason: string;
+}
+
 export interface LocalFinanceDB {
   version: number;
   masterEmail: string;

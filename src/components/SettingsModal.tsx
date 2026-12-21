@@ -1662,6 +1662,11 @@ export function SettingsModal({
                     )}
                     <span>Importar da Planilha (Sobrescrever App)</span>
                   </button>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] leading-snug px-0.5">
+                    Lê também a aba <strong>Historico_Fechamento</strong> (modo Histórico/Consolidado)
+                    e protege ciclos já travados localmente com dados (como Dezembro 2026), exibindo
+                    aviso de conflito/comparativo sem apagar lançamentos existentes.
+                  </p>
 
                   <button
                     type="button"

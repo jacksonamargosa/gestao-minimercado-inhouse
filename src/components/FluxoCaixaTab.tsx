@@ -57,7 +57,6 @@ import {
   createInterTransferEntry,
   getCheckpointsForCompetencia,
   getCycleHistoricalFallback,
-  getNavigableCycles,
   isCycleCloseWindowOpen,
   isCycleLocked,
 } from '../storage/localDb';
@@ -74,6 +73,7 @@ import {
 import type { ThemeMode } from '../hooks/useTheme';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 import { BusinessAnalysisCard } from './BusinessAnalysisCard';
+import { CycleNavigationBar } from './CycleNavigationBar';
 import { HistoricalAnalyticsSection } from './HistoricalAnalyticsSection';
 
 export type FluxoViewMode = 'balanco' | 'entradas';
@@ -162,11 +162,6 @@ export function FluxoCaixaTab({
 
   const historicalFallback = useMemo(
     () => (isMaster ? getCycleHistoricalFallback(db, selectedCompetencia) : null),
-    [db, selectedCompetencia, isMaster]
-  );
-
-  const navigableCycles = useMemo(
-    () => (isMaster ? getNavigableCycles(db, selectedCompetencia) : []),
     [db, selectedCompetencia, isMaster]
   );
 
@@ -862,40 +857,20 @@ export function FluxoCaixaTab({
 
   return (
     <div className="space-y-4">
-      {/* Top Month Navigation + Context Actions */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
-        <div className="flex items-center justify-between sm:justify-start gap-2">
-          <button
-            type="button"
-            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, -1))}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-            aria-label="Mês anterior"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-          <div className="text-center sm:text-left">
-            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+      {/* Top Month Navigation + Year/Month/Full History + Context Actions */}
+      <div className="flex flex-col gap-3 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                 {mode === 'entradas' ? 'Entradas' : 'Balanço'} ·{' '}
                 {formatCompetenciaLong(selectedCompetencia)}
               </h1>
-              {navigableCycles.length > 0 && (
-                <select
-                  aria-label="Selecionar ciclo histórico"
-                  value={selectedCompetencia}
-                  onChange={(e) => onChangeCompetencia(e.target.value)}
-                  className="min-h-[30px] px-2 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
-                >
-                  {[...navigableCycles].reverse().map((comp) => {
-                    const hasHist = Boolean(db.historicoFechamento?.[comp]);
-                    return (
-                      <option key={comp} value={comp}>
-                        {formatCompetenciaShort(comp)}
-                        {hasHist ? ' · Hist.' : ''}
-                      </option>
-                    );
-                  })}
-                </select>
+              {isHistoricalFallback && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E0E7FF] dark:bg-[#4338CA]/30 text-[#3730A3] dark:text-[#A5B4FC] text-[10px] font-bold">
+                  <Database className="w-3 h-3" />
+                  Histórico/Consolidado
+                </span>
               )}
               <span
                 className={`inline-flex items-center gap-1 text-[11px] font-bold ${
@@ -908,7 +883,7 @@ export function FluxoCaixaTab({
                 {histRec?.status || (cycleLocked ? 'Fechado' : 'Aberto')}
               </span>
             </div>
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+            <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {isHistoricalFallback
                 ? 'Modo Histórico/Consolidado (Historico_Fechamento) · visualização somente leitura'
                 : mode === 'entradas'
@@ -922,17 +897,16 @@ export function FluxoCaixaTab({
                     : 'Visão consolidada do ciclo · caixa Inter separado da competência Shoppbud'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, 1))}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-            aria-label="Próximo mês"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
+
+          <CycleNavigationBar
+            db={db}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={onChangeCompetencia}
+            hideValues={hideValues}
+          />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
           {mode === 'entradas' ? (
             <button
               type="button"
