@@ -19,6 +19,7 @@ interface CycleNavigationBarProps {
   onChangeCashViewMode?: (mode: HistoricalCashViewMode) => void;
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
+  onOpenGlobalSearch?: () => void;
 }
 
 const MONTHS_OPTIONS = [
@@ -46,6 +47,7 @@ export function CycleNavigationBar({
   onChangeCashViewMode,
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
+  onOpenGlobalSearch,
 }: CycleNavigationBarProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
 
@@ -177,6 +179,7 @@ export function CycleNavigationBar({
         onSelectCompetencia={onChangeCompetencia}
         onSaveHistoricalCycle={onSaveHistoricalCycle}
         onDeleteHistoricalCycle={onDeleteHistoricalCycle}
+        onOpenGlobalSearch={onOpenGlobalSearch}
         onClose={() => setHistoryOpen(false)}
       />
     </>

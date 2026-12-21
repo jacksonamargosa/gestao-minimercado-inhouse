@@ -8,6 +8,7 @@ import {
   type BillPaymentMethod,
   type CardCycleSettings,
   type CardName,
+  type CardOrProjectionEditPayload,
   type CashflowCheckpoint,
   type CategoryConfig,
   type CreditCardConfig,
@@ -35,9 +36,11 @@ import {
   type MonthlyPaymentTemplateItem,
   type ParsedInvoiceItem,
   type PendingSyncChange,
+  type PurchaseOriginFilter,
   type RecurringExpenseRule,
   type SheetExpenseType,
   type ShoppbudTracker,
+  type TransactionOriginBadge,
   type UserRole,
 } from '../types/finance';
 import {
@@ -1352,6 +1355,7 @@ export function createCardPurchaseTransactions(params: {
       invoiceDueDate: clampDateInCompetencia(competencia, safeDueDay),
       competencia,
       amount,
+      originalAmount: count > 1 && idx > 0 ? amount : undefined,
       paidAmount: 0,
       totalPurchaseAmount: totalAmount,
       installmentNumber,
@@ -1359,7 +1363,7 @@ export function createCardPurchaseTransactions(params: {
       isRecurring: false,
       checked: false,
       urgentRestock: Boolean(params.urgentRestock),
-      projectedStatus: idx > 0 ? 'Previsto' : 'Realizado',
+      projectedStatus: idx > 0 || competencia > getCurrentCompetencia() ? 'Previsto' : 'Realizado',
       createdBy: params.createdBy,
       source: 'manual',
       importOrigin: 'Manual',
@@ -1760,12 +1764,14 @@ export function getEffectiveTransactionsForCompetencia(
       purchaseDate: txDate,
       competencia,
       amount: rule.amount,
+      originalAmount: rule.amount,
       paidAmount: 0,
       totalPurchaseAmount: rule.amount,
       installmentNumber: 1,
       totalInstallments: 1,
       isRecurring: true,
       recurringRuleId: rule.id,
+      projectedStatus: 'Previsto',
       checked: false,
       source: 'recurring',
     });
@@ -1922,6 +1928,16 @@ export function applyBillOrPixEdit(
       description: cleanDescription,
       note: cleanNote,
       amount: safeAmount,
+      originalAmount:
+        base.originalAmount !== undefined
+          ? base.originalAmount
+          : Math.abs(safeAmount - base.amount) > 0.005 &&
+              (base.isRecurring ||
+                Boolean(base.recurringRuleId) ||
+                base.projectedStatus === 'Previsto' ||
+                (base.totalInstallments || 1) > 1)
+            ? Number(base.amount.toFixed(2))
+            : undefined,
       paidAmount: base.checked ? safeAmount : 0,
       totalPurchaseAmount: nextTotalPurchase,
       isRecurring: opts.isRecurring,
@@ -2735,6 +2751,8 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     const paidVal = tx.checked ? (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val) : 0;
 
     if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
+      // Bucket protection: items reconciled/linked to a closed invoice in this cycle do NOT double-count into cash totals!
+      if (tx.linkedInvoiceId) continue;
       cardsPaidTotal += paidVal;
       if (tx.cardName === 'Cartão Atacadão') {
         atacadaoTotal += val;
@@ -4069,8 +4087,9 @@ export function getPaymentChannelLabel(tx: Pick<FinanceTransaction, 'kind' | 'ca
   return tx.paymentMethod || 'Pix';
 }
 
-function looksLikeConsolidatedInvoiceTx(tx: FinanceTransaction): boolean {
+export function looksLikeConsolidatedInvoiceTx(tx: FinanceTransaction): boolean {
   if (!(tx.kind === 'cartao' || Boolean(tx.cardName))) return false;
+  if (tx.isClosedInvoice) return true;
   if ((tx.totalInstallments || 1) > 1) return false;
   const desc = normalizeDescriptionForKey(tx.description);
   return (
@@ -4145,7 +4164,7 @@ export function findPotentialDuplicates(
         const incomingIsInvoice = looksLikeConsolidatedInvoiceTx(incoming);
         const existingInvoices = sameCardCycleExisting.filter(looksLikeConsolidatedInvoiceTx);
         const existingIndividualItems = sameCardCycleExisting.filter(
-          (ex) => !looksLikeConsolidatedInvoiceTx(ex)
+          (ex) => !looksLikeConsolidatedInvoiceTx(ex) && !ex.linkedInvoiceId
         );
 
         if (incomingIsInvoice && existingIndividualItems.length > 0) {
@@ -4337,12 +4356,14 @@ export function buildClonedFixedExpensesFromPreviousMonth(
       purchaseDate: nextDate,
       competencia: targetCompetencia,
       amount: Number(src.amount.toFixed(2)),
+      originalAmount: Number(src.amount.toFixed(2)),
       paidAmount: 0,
       totalPurchaseAmount: Number(src.amount.toFixed(2)),
       installmentNumber: 1,
       totalInstallments: 1,
       isRecurring: true,
       recurringRuleId: src.recurringRuleId,
+      projectedStatus: 'Previsto',
       checked: false,
       checkedAt: undefined,
       createdBy: createdBy || src.createdBy,
@@ -5656,6 +5677,528 @@ export function computeHistoricalBusinessAnalysis(
     crystianMonthsCount,
   };
 }
+
+/**
+ * Classifies a transaction into its explicit origin badge for UI display & filtering.
+ */
+export function getTransactionOriginBadge(tx: FinanceTransaction): TransactionOriginBadge {
+  if (looksLikeConsolidatedInvoiceTx(tx)) return 'Fatura Fechada';
+  if ((tx.totalInstallments || 1) > 1) return 'Parcela k/N';
+  if (tx.isRecurring || Boolean(tx.recurringRuleId) || tx.source === 'recurring') {
+    return 'Recorrente Herdado';
+  }
+  return 'Manual';
+}
+
+export function matchesPurchaseOriginFilter(
+  tx: FinanceTransaction,
+  filter: PurchaseOriginFilter
+): boolean {
+  if (filter === 'todos') return true;
+  const badge = getTransactionOriginBadge(tx);
+  if (filter === 'faturas_fechadas') return badge === 'Fatura Fechada';
+  if (filter === 'parcelas') return badge === 'Parcela k/N';
+  if (filter === 'recorrentes') return badge === 'Recorrente Herdado';
+  return true;
+}
+
+export interface CardOrProjectionEditResult {
+  nextDb: LocalFinanceDB;
+  updatedCount: number;
+  blockedCycles: string[];
+}
+
+/**
+ * Edits a card purchase, future installment (k/N), or projected transaction on an open/future cycle.
+ * NEVER modifies any locked cycle and NEVER writes a reopen log on historical locked cycles.
+ * Preserves `originalAmount` whenever a projected/inherited amount is manually adjusted.
+ */
+export function applyCardOrProjectionEdit(
+  db: LocalFinanceDB,
+  originalTx: FinanceTransaction,
+  updates: CardOrProjectionEditPayload,
+  scope: 'single' | 'future',
+  actorEmail?: string
+): CardOrProjectionEditResult {
+  const normalizedDate =
+    normalizeToISODate(updates.purchaseDate) ||
+    normalizeToISODate(originalTx.purchaseDate) ||
+    getTodayISO();
+  const targetCompetencia = /^\d{4}-\d{2}$/.test(updates.competencia)
+    ? updates.competencia
+    : normalizedDate.slice(0, 7);
+
+  if (isCycleLocked(db, originalTx.competencia)) {
+    return { nextDb: db, updatedCount: 0, blockedCycles: [originalTx.competencia] };
+  }
+  if (isCycleLocked(db, targetCompetencia)) {
+    return { nextDb: db, updatedCount: 0, blockedCycles: [targetCompetencia] };
+  }
+
+  const cleanDescription = updates.description.trim() || originalTx.description;
+  const safeAmount = Number(Math.max(0.01, updates.amount).toFixed(2));
+  const cleanNote = updates.note?.trim() || undefined;
+  const cleanAttachment = updates.attachmentNote?.trim() || undefined;
+  const nowIso = new Date().toISOString();
+
+  let updatedCount = 0;
+  const nextTransactions = db.transactions.map((item) => {
+    const isTarget =
+      scope === 'single'
+        ? item.id === originalTx.id
+        : item.id === originalTx.id ||
+          (Boolean(originalTx.groupId) &&
+            item.groupId === originalTx.groupId &&
+            item.competencia >= originalTx.competencia &&
+            !isCycleLocked(db, item.competencia));
+
+    if (!isTarget) return item;
+    if (isCycleLocked(db, item.competencia)) return item;
+
+    updatedCount += 1;
+    const isPrimary = item.id === originalTx.id;
+    const nextComp = isPrimary ? targetCompetencia : item.competencia;
+    const nextDate = isPrimary ? normalizedDate : item.purchaseDate;
+    const wasProjectedOrSeries =
+      item.projectedStatus === 'Previsto' ||
+      (item.totalInstallments || 1) > 1 ||
+      item.isRecurring ||
+      Boolean(item.recurringRuleId);
+    const nextOriginalAmount =
+      item.originalAmount !== undefined
+        ? item.originalAmount
+        : Math.abs(safeAmount - item.amount) > 0.005 && wasProjectedOrSeries
+          ? Number(item.amount.toFixed(2))
+          : undefined;
+
+    const promoted = Boolean(updates.promoteToPaid && isPrimary);
+    const nextChecked = promoted ? true : item.checked;
+    const nextProjectedStatus: 'Previsto' | 'Realizado' | undefined = promoted
+      ? 'Realizado'
+      : item.projectedStatus;
+
+    return {
+      ...item,
+      description: cleanDescription,
+      amount: safeAmount,
+      originalAmount: nextOriginalAmount,
+      paidAmount: nextChecked ? safeAmount : item.paidAmount || 0,
+      totalPurchaseAmount:
+        (item.totalInstallments || 1) > 1
+          ? Number((safeAmount * item.totalInstallments).toFixed(2))
+          : safeAmount,
+      purchaseDate: nextDate,
+      competencia: nextComp,
+      category: updates.category,
+      subcategory: updates.subcategory,
+      note: cleanNote,
+      attachmentNote: cleanAttachment,
+      isClosedInvoice: isPrimary ? (updates.isClosedInvoice ?? item.isClosedInvoice) : item.isClosedInvoice,
+      checked: nextChecked,
+      checkedAt: promoted ? nowIso : item.checkedAt,
+      projectedStatus: nextProjectedStatus,
+      createdBy: item.createdBy || actorEmail,
+      fingerprint: buildCanonicalKey({
+        cardName: getPaymentChannelLabel(item),
+        competencia: nextComp,
+        description: cleanDescription,
+        installmentNumber: item.installmentNumber || 1,
+        totalInstallments: item.totalInstallments || 1,
+        amount: safeAmount,
+      }),
+    };
+  });
+
+  return {
+    nextDb: { ...db, transactions: nextTransactions },
+    updatedCount,
+    blockedCycles: [],
+  };
+}
+
+export interface InvoiceReconciliationCandidate {
+  cardName: string;
+  competencia: string;
+  invoiceTx: FinanceTransaction;
+  unlinkedItems: FinanceTransaction[];
+  unlinkedSum: number;
+  difference: number;
+}
+
+/**
+ * Detects closed card invoices in a cycle that have unlinked projected installments or
+ * individual items on the same card + cycle, enabling 1-click "Conciliar Fatura com Parcelas".
+ */
+export function detectInvoiceReconciliationCandidates(
+  db: LocalFinanceDB,
+  competencia: string,
+  cardFilter?: string
+): InvoiceReconciliationCandidate[] {
+  const cycleCardTxs = db.transactions.filter(
+    (tx) =>
+      tx.competencia === competencia &&
+      (tx.kind === 'cartao' || Boolean(tx.cardName)) &&
+      (!cardFilter || cardFilter === 'Todos' || tx.cardName === cardFilter)
+  );
+
+  const byCard = new Map<string, FinanceTransaction[]>();
+  for (const tx of cycleCardTxs) {
+    const key = tx.cardName || 'Cartão';
+    const arr = byCard.get(key) || [];
+    arr.push(tx);
+    byCard.set(key, arr);
+  }
+
+  const candidates: InvoiceReconciliationCandidate[] = [];
+  for (const [cardName, list] of byCard.entries()) {
+    const closedInvoices = list.filter((tx) => looksLikeConsolidatedInvoiceTx(tx));
+    if (closedInvoices.length === 0) continue;
+    const primaryInvoice = closedInvoices[0];
+    const unlinkedItems = list.filter(
+      (tx) =>
+        tx.id !== primaryInvoice.id &&
+        !looksLikeConsolidatedInvoiceTx(tx) &&
+        !tx.linkedInvoiceId
+    );
+    if (unlinkedItems.length === 0) continue;
+
+    const unlinkedSum = Number(unlinkedItems.reduce((acc, t) => acc + t.amount, 0).toFixed(2));
+    candidates.push({
+      cardName,
+      competencia,
+      invoiceTx: primaryInvoice,
+      unlinkedItems,
+      unlinkedSum,
+      difference: Number((primaryInvoice.amount - unlinkedSum).toFixed(2)),
+    });
+  }
+
+  return candidates;
+}
+
+/**
+ * Reconciles unlinked installments/avulsos into a closed invoice in 1 click so they
+ * remain visible for traceability without ever adding on top of the closed invoice total.
+ */
+export function reconcileInvoiceWithInstallments(
+  db: LocalFinanceDB,
+  invoiceId: string,
+  itemIds: string[],
+  actorEmail?: string
+): { nextDb: LocalFinanceDB; linkedCount: number; linkedSum: number; cardName: string } {
+  const invoiceTx = db.transactions.find((t) => t.id === invoiceId);
+  if (!invoiceTx || itemIds.length === 0) {
+    return { nextDb: db, linkedCount: 0, linkedSum: 0, cardName: '' };
+  }
+
+  const idSet = new Set(itemIds);
+  let linkedCount = 0;
+  let linkedSum = 0;
+
+  const nextTransactions = db.transactions.map((tx) => {
+    if (tx.id === invoiceId) {
+      const mergedLinks = Array.from(new Set([...(tx.linkedTransactionIds || []), ...itemIds]));
+      return {
+        ...tx,
+        isClosedInvoice: true,
+        linkedTransactionIds: mergedLinks,
+      };
+    }
+    if (idSet.has(tx.id) && !tx.linkedInvoiceId) {
+      linkedCount += 1;
+      linkedSum += tx.amount;
+      const tag = `Conciliado na fatura (${invoiceTx.description})`;
+      return {
+        ...tx,
+        linkedInvoiceId: invoiceId,
+        checked: true,
+        projectedStatus: 'Realizado' as const,
+        note: tx.note?.includes(tag) ? tx.note : tx.note ? `${tx.note} · ${tag}` : tag,
+      };
+    }
+    return tx;
+  });
+
+  const cleanSum = Number(linkedSum.toFixed(2));
+  const cardName = invoiceTx.cardName || 'Cartão';
+  let nextDb: LocalFinanceDB = { ...db, transactions: nextTransactions };
+  if (linkedCount > 0) {
+    nextDb = appendAuditLog(
+      nextDb,
+      actorEmail || 'master',
+      'Conciliou Fatura com Parcelas',
+      `${cardName} (${invoiceTx.competencia}): ${linkedCount} item(ns) (${formatBRL(cleanSum)}) vinculados à fatura "${invoiceTx.description}"`
+    );
+    nextDb = enqueuePendingSync(
+      nextDb,
+      'tx',
+      `Conciliação fatura ${cardName} (${linkedCount} parcela(s))`
+    );
+  }
+
+  return { nextDb, linkedCount, linkedSum: cleanSum, cardName };
+}
+
+export interface ThreeMonthImpactSlot {
+  competencia: string;
+  label: string;
+  monthName: string;
+  beforeTotal: number;
+  addedAmount: number;
+  afterTotal: number;
+  ceilingBaseline: number;
+  exceedsCeiling: boolean;
+  pctAfter: number;
+}
+
+export interface ThreeMonthInstallmentImpactSummary {
+  slots: ThreeMonthImpactSlot[];
+  hasAnyExceeding: boolean;
+  ceilingBaseline: number;
+  baselineLabel: string;
+}
+
+/**
+ * Computes real-time 3-month card commitment impact when registering a new installment purchase (1/N),
+ * e.g. "Janeiro sobe de R$ 1.920,40 para R$ 2.150,40", flagging months above the ceiling.
+ */
+export function computeThreeMonthInstallmentImpact(
+  db: LocalFinanceDB,
+  currentCompetencia: string,
+  params: {
+    purchaseDate: string;
+    closingDay: number;
+    totalInstallments: number;
+    inputAmount: number;
+    amountMode: 'total' | 'parcela';
+  }
+): ThreeMonthInstallmentImpactSummary {
+  const restock = computeRestockCeilingSummary(db, currentCompetencia);
+  const series = getConsolidatedHistoricalSeries(db);
+  const recentWithEntries = series
+    .filter((p) => p.competencia <= currentCompetencia && p.entradasInter > 0)
+    .slice(-3);
+  const avgEntradas =
+    recentWithEntries.length > 0
+      ? recentWithEntries.reduce((acc, p) => acc + p.entradasInter, 0) / recentWithEntries.length
+      : 0;
+
+  let ceilingBaseline = 0;
+  let baselineLabel = 'teto estimado';
+  if (restock.hasActiveCeiling && restock.tetoAtivo > 0) {
+    ceilingBaseline = restock.tetoAtivo;
+    baselineLabel = 'teto de reposição';
+  } else if (avgEntradas > 0) {
+    ceilingBaseline = Number((avgEntradas * 0.55).toFixed(2));
+    baselineLabel = '55% da média de entradas (3m)';
+  }
+
+  const count = Math.max(1, Math.min(24, Math.round(params.totalInstallments || 1)));
+  const firstComp = computeCardFirstCompetencia(params.purchaseDate, params.closingDay);
+  const perParcela =
+    params.inputAmount > 0
+      ? params.amountMode === 'parcela'
+        ? Number(params.inputAmount.toFixed(2))
+        : Number((params.inputAmount / count).toFixed(2))
+      : 0;
+
+  const addedByComp = new Map<string, number>();
+  if (perParcela > 0) {
+    for (let i = 0; i < count; i += 1) {
+      const comp = addMonthsToCompetencia(firstComp, i);
+      addedByComp.set(comp, Number(((addedByComp.get(comp) || 0) + perParcela).toFixed(2)));
+    }
+  }
+
+  const targetMonths = [1, 2, 3].map((offset) => addMonthsToCompetencia(currentCompetencia, offset));
+  const MONTH_NAMES = [
+    'Janeiro',
+    'Fevereiro',
+    'Março',
+    'Abril',
+    'Maio',
+    'Junho',
+    'Julho',
+    'Agosto',
+    'Setembro',
+    'Outubro',
+    'Novembro',
+    'Dezembro',
+  ];
+
+  const slots: ThreeMonthImpactSlot[] = targetMonths.map((comp) => {
+    const beforeTotal = Number(
+      db.transactions
+        .filter(
+          (tx) =>
+            tx.competencia === comp &&
+            (tx.kind === 'cartao' || Boolean(tx.cardName)) &&
+            !tx.linkedInvoiceId
+        )
+        .reduce((acc, tx) => acc + tx.amount, 0)
+        .toFixed(2)
+    );
+    const addedAmount = addedByComp.get(comp) || 0;
+    const afterTotal = Number((beforeTotal + addedAmount).toFixed(2));
+    const exceedsCeiling = ceilingBaseline > 0 && afterTotal > ceilingBaseline;
+    const pctAfter = ceilingBaseline > 0 ? Math.round((afterTotal / ceilingBaseline) * 100) : 0;
+    const mIdx = Math.max(0, Math.min(11, (Number(comp.slice(5, 7)) || 1) - 1));
+
+    return {
+      competencia: comp,
+      label: formatCompetenciaShort(comp),
+      monthName: MONTH_NAMES[mIdx],
+      beforeTotal,
+      addedAmount,
+      afterTotal,
+      ceilingBaseline,
+      exceedsCeiling,
+      pctAfter,
+    };
+  });
+
+  return {
+    slots,
+    hasAnyExceeding: slots.some((s) => s.exceedsCeiling && s.addedAmount > 0),
+    ceilingBaseline,
+    baselineLabel,
+  };
+}
+
+export interface FutureCycleCashRadarSummary {
+  competencia: string;
+  isFutureOrOpenProjection: boolean;
+  prevCompetencia: string;
+  estimatedInflow: number;
+  inflowBasisLabel: string;
+  projectedFixedTotal: number;
+  projectedFixedCount: number;
+  projectedInstallmentsTotal: number;
+  projectedInstallmentsCount: number;
+  otherProjectedTotal: number;
+  totalProjectedCommitments: number;
+  breathingRoom: number; // Sobra / Fôlego para reposição e novas compras
+  commitmentPct: number;
+  status: 'confortavel' | 'atencao' | 'apertado';
+}
+
+/**
+ * Computes the "Sobra / Fôlego do Ciclo" (Radar de Caixa) for future/open projection cycles
+ * (e.g., 2027-01+), comparing estimated inflow (from previous month's sales/inflows)
+ * against already projected commitments (Recurring Fixed + Card Installments k/N).
+ */
+export function computeFutureCycleCashRadar(
+  db: LocalFinanceDB,
+  competencia: string
+): FutureCycleCashRadarSummary {
+  const prevCompetencia = addMonthsToCompetencia(competencia, -1);
+  const currentComp = getCurrentCompetencia();
+  const effectiveTxs = getEffectiveTransactionsForCompetencia(db, competencia).filter(
+    (tx) => !tx.linkedInvoiceId
+  );
+  const confirmedInflows = computeInterCashSummary(db, competencia).interTotalAvailable;
+  const isFutureOrOpenProjection =
+    !isCycleLocked(db, competencia) &&
+    (competencia > currentComp || (confirmedInflows <= 0.01 && effectiveTxs.length > 0));
+
+  // Estimate inflow from previous month's gross sales / confirmed inflows
+  const prevHist = db.historicoFechamento?.[prevCompetencia];
+  const prevClosing = db.monthlyClosings?.[prevCompetencia];
+  const prevInter = computeInterCashSummary(db, prevCompetencia);
+  const prevShoppbudSales = db.shoppbudByMonth?.[prevCompetencia]?.accumulatedSales || 0;
+  const prevGross =
+    prevClosing?.grossSales || prevHist?.vendaBrutaRefMesAnt || prevShoppbudSales || 0;
+  const prevInflow =
+    prevInter.interTotalAvailable > 0
+      ? prevInter.interTotalAvailable
+      : prevHist?.totalEntradasInter || prevClosing?.netReceived || 0;
+
+  let estimatedInflow = 0;
+  let inflowBasisLabel = `Sem referência em ${formatCompetenciaShort(prevCompetencia)}`;
+
+  if (prevGross > 0 && prevInflow > 0) {
+    // Use realized cash ratio or previous month's inflow when gross sales exist
+    estimatedInflow = Number(prevInflow.toFixed(2));
+    inflowBasisLabel = `Base: Venda Bruta ${formatBRL(prevGross)} / Caixa de ${formatCompetenciaShort(prevCompetencia)}`;
+  } else if (prevGross > 0) {
+    // Standard ~88% net transfer estimate after Shoppbud retention
+    estimatedInflow = Number((prevGross * 0.88).toFixed(2));
+    inflowBasisLabel = `Estimado sobre Venda Bruta de ${formatCompetenciaShort(prevCompetencia)} (${formatBRL(prevGross)})`;
+  } else if (prevInflow > 0) {
+    estimatedInflow = Number(prevInflow.toFixed(2));
+    inflowBasisLabel = `Base: Entradas de ${formatCompetenciaShort(prevCompetencia)}`;
+  } else {
+    // Fallback to average of last 3 cycles with inflows
+    const recent = getConsolidatedHistoricalSeries(db)
+      .filter((p) => p.competencia < competencia && p.entradasInter > 0)
+      .slice(-3);
+    if (recent.length > 0) {
+      estimatedInflow = Number(
+        (recent.reduce((acc, p) => acc + p.entradasInter, 0) / recent.length).toFixed(2)
+      );
+      inflowBasisLabel = `Média dos últimos ${recent.length} ciclos com entradas`;
+    }
+  }
+
+  let projectedFixedTotal = 0;
+  let projectedFixedCount = 0;
+  let projectedInstallmentsTotal = 0;
+  let projectedInstallmentsCount = 0;
+  let otherProjectedTotal = 0;
+
+  for (const tx of effectiveTxs) {
+    const badge = getTransactionOriginBadge(tx);
+    if (badge === 'Recorrente Herdado') {
+      projectedFixedTotal += tx.amount;
+      projectedFixedCount += 1;
+    } else if (badge === 'Parcela k/N') {
+      projectedInstallmentsTotal += tx.amount;
+      projectedInstallmentsCount += 1;
+    } else {
+      otherProjectedTotal += tx.amount;
+    }
+  }
+
+  projectedFixedTotal = Number(projectedFixedTotal.toFixed(2));
+  projectedInstallmentsTotal = Number(projectedInstallmentsTotal.toFixed(2));
+  otherProjectedTotal = Number(otherProjectedTotal.toFixed(2));
+
+  const totalProjectedCommitments = Number(
+    (projectedFixedTotal + projectedInstallmentsTotal + otherProjectedTotal).toFixed(2)
+  );
+  const breathingRoom = Number((estimatedInflow - totalProjectedCommitments).toFixed(2));
+  const commitmentPct =
+    estimatedInflow > 0
+      ? Math.round((totalProjectedCommitments / estimatedInflow) * 100)
+      : totalProjectedCommitments > 0
+        ? 100
+        : 0;
+
+  const status: FutureCycleCashRadarSummary['status'] =
+    breathingRoom < 0 || commitmentPct >= 85
+      ? 'apertado'
+      : commitmentPct >= 65
+        ? 'atencao'
+        : 'confortavel';
+
+  return {
+    competencia,
+    isFutureOrOpenProjection,
+    prevCompetencia,
+    estimatedInflow,
+    inflowBasisLabel,
+    projectedFixedTotal,
+    projectedFixedCount,
+    projectedInstallmentsTotal,
+    projectedInstallmentsCount,
+    otherProjectedTotal,
+    totalProjectedCommitments,
+    breathingRoom,
+    commitmentPct,
+    status,
+  };
+}
+
 
 
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   CreditCard,
@@ -25,6 +26,7 @@ import {
   computeCardFirstCompetencia,
   computeCardInstallmentImpactPreview,
   computeRestockCeilingSummary,
+  computeThreeMonthInstallmentImpact,
   createBillOrPixTransactions,
   createCardPurchaseTransactions,
   getActiveCards,
@@ -147,6 +149,7 @@ export function QuickCaptureModal({
   const [amountInput, setAmountInput] = useState('');
   const [amountMode, setAmountMode] = useState<'total' | 'parcela'>('total');
   const [installments, setInstallments] = useState(2);
+  const [isClosedInvoiceChoice, setIsClosedInvoiceChoice] = useState(false);
   const [purchaseDate, setPurchaseDate] = useState(getTodayISO);
   const [attachmentNote, setAttachmentNote] = useState('');
   const [categoryOverride, setCategoryOverride] = useState('');
@@ -236,6 +239,7 @@ export function QuickCaptureModal({
     setDescription('');
     setAmountInput('');
     setAmountMode('total');
+    setIsClosedInvoiceChoice(false);
     setAttachmentNote('');
     setCategoryOverride('');
     setSubcategoryOverride('');
@@ -310,6 +314,27 @@ export function QuickCaptureModal({
       parsedAmount,
       amountMode,
       selectedCompetencia,
+    ]
+  );
+
+  const threeMonthImpact = useMemo(
+    () =>
+      computeThreeMonthInstallmentImpact(db, selectedCompetencia, {
+        purchaseDate,
+        closingDay: isCardChannel ? cardCycle.closingDay : 31,
+        totalInstallments: effectiveInstallments,
+        inputAmount: parsedAmount,
+        amountMode,
+      }),
+    [
+      db,
+      selectedCompetencia,
+      purchaseDate,
+      isCardChannel,
+      cardCycle.closingDay,
+      effectiveInstallments,
+      parsedAmount,
+      amountMode,
     ]
   );
 
@@ -616,7 +641,7 @@ export function QuickCaptureModal({
     }
 
     // 3. Card purchase (À vista or Parcelado 1/N — propagating ONLY uncreated future months!)
-    const txs = createCardPurchaseTransactions({
+    const baseTxs = createCardPurchaseTransactions({
       cardName,
       description: desc,
       purchaseDate,
@@ -633,6 +658,15 @@ export function QuickCaptureModal({
       existingTransactions: db.transactions,
     });
 
+    const txs =
+      !isOperationalUser && recurrenceMode === 'avista' && isClosedInvoiceChoice
+        ? baseTxs.map((t) => ({
+            ...t,
+            isClosedInvoice: true,
+            projectedStatus: 'Realizado' as const,
+          }))
+        : baseTxs;
+
     const skippedFuture = Math.max(0, effectiveInstallments - txs.length);
     const futureSuffix =
       skippedFuture > 0
@@ -645,7 +679,9 @@ export function QuickCaptureModal({
       undefined,
       effectiveInstallments > 1
         ? `Compra${originLabel} ${effectiveInstallments}x lançada no ${selectedChannel.label}${futureSuffix}.`
-        : `Compra${originLabel} lançada no ${selectedChannel.label} (${formatCompetenciaShort(previewFirstComp)}).`
+        : isClosedInvoiceChoice
+          ? `Fatura fechada lançada no ${selectedChannel.label} (${formatCompetenciaShort(previewFirstComp)}).`
+          : `Compra${originLabel} lançada no ${selectedChannel.label} (${formatCompetenciaShort(previewFirstComp)}).`
     );
   };
 
@@ -1068,6 +1104,20 @@ export function QuickCaptureModal({
               </div>
             </div>
 
+            {!isOperationalUser && isCardChannel && recurrenceMode === 'avista' && (
+              <label className="flex items-center gap-2 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isClosedInvoiceChoice}
+                  onChange={(e) => setIsClosedInvoiceChoice(e.target.checked)}
+                  className="w-4 h-4 rounded accent-[#047857]"
+                />
+                <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Marcar como Fatura Fechada paga no ciclo (concilia parcelas sem duplicar)
+                </span>
+              </label>
+            )}
+
             {recurrenceMode === 'parcelado' && (
               <div className="space-y-2 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
                 <div className="grid grid-cols-2 gap-2">
@@ -1288,6 +1338,42 @@ export function QuickCaptureModal({
                   </p>
                 )}
               </div>
+
+              {/* Real-time 3-month commitment impact preview for new installment purchases */}
+              {isCardChannel && recurrenceMode === 'parcelado' && parsedAmount > 0 && (
+                <div
+                  className={`rounded-lg px-2.5 py-2 border space-y-1 ${
+                    threeMonthImpact.hasAnyExceeding
+                      ? 'bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 border-[#B91C1C]/40 text-[#991B1B] dark:text-[#FCA5A5]'
+                      : 'bg-white dark:bg-[#141B29] border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#CBD5E1]'
+                  }`}
+                >
+                  <p className="font-bold flex items-center gap-1.5 text-[11px]">
+                    {threeMonthImpact.hasAnyExceeding && (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {threeMonthImpact.hasAnyExceeding
+                        ? 'Alerta: esta compra parcelada ultrapassa o teto nos próximos meses'
+                        : 'Impacto nos próximos 3 meses (comprometimento de cartões)'}
+                    </span>
+                  </p>
+                  <div className="space-y-0.5 text-[10px] num-value">
+                    {threeMonthImpact.slots
+                      .filter((s) => s.addedAmount > 0)
+                      .map((s) => (
+                        <p key={s.competencia}>
+                          <strong>{s.monthName}</strong> sobe de{' '}
+                          {formatMoney(s.beforeTotal, false)} para{' '}
+                          <strong>{formatMoney(s.afterTotal, false)}</strong>
+                          {s.exceedsCeiling
+                            ? ` (acima do ${threeMonthImpact.baselineLabel}: ${formatMoney(s.ceilingBaseline, false)})`
+                            : ''}
+                        </p>
+                      ))}
+                  </div>
+                </div>
+              )}
 
               {recurrenceMode === 'parcelado' && installmentPreview.inLaterCyclesCount > 0 && (
                 <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">

@@ -131,6 +131,7 @@ interface FechamentoConfigTabProps {
   onRequestAddInterTransfer?: (entry: InterTransferEntry) => void;
   onPullRecurringFixedExpenses?: (competencia: string) => void;
   onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
+  onOpenGlobalSearch?: () => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -165,6 +166,7 @@ export function FechamentoConfigTab({
   onRequestAddInterTransfer,
   onPullRecurringFixedExpenses,
   onOpenQuickCapture,
+  onOpenGlobalSearch,
   onNotify,
 }: FechamentoConfigTabProps) {
   const totals = useMemo(
@@ -870,6 +872,7 @@ export function FechamentoConfigTab({
               onChangeCashViewMode={setCashViewMode}
               onSaveHistoricalCycle={onSaveHistoricalCycle}
               onDeleteHistoricalCycle={onDeleteHistoricalCycle}
+              onOpenGlobalSearch={onOpenGlobalSearch}
             />
 
             {cycleLocked ? (
@@ -1245,14 +1248,19 @@ export function FechamentoConfigTab({
               <div className="flex items-center justify-between gap-1.5">
                 <label
                   htmlFor="fechamento-venda-bruta"
-                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                  className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-1.5"
                 >
-                  Venda Bruta
+                  <span>
+                    Venda Bruta (Ref. {formatCompetenciaShort(addMonthsToCompetencia(selectedCompetencia, -1))})
+                  </span>
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]">
+                    Fora do 70/30
+                  </span>
                 </label>
                 <button
                   type="button"
                   onClick={() => toggleFieldTooltip('gross')}
-                  title="Faturamento bruto Shoppbud do mês anterior de referência (base para calcular o teto de reposição e a retenção da franquia)."
+                  title="Faturamento bruto Shoppbud do mês anterior de referência — apenas KPI informativo (teto de reposição e retenção), nunca entra no Líquido Total nem no 70/30."
                   aria-label="Ajuda sobre Venda Bruta"
                   className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[#64748B] hover:text-[#0057B8] dark:text-[#94A3B8] dark:hover:text-[#3B82F6]"
                 >
@@ -1261,8 +1269,9 @@ export function FechamentoConfigTab({
               </div>
               {activeTooltipKey === 'gross' && (
                 <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
-                  Faturamento bruto de referência (mês anterior). Separado do caixa do Inter;
-                  calcula a retenção Shoppbud e o teto de reposição.
+                  Apenas referência/KPI do mês anterior (
+                  {formatCompetenciaShort(addMonthsToCompetencia(selectedCompetencia, -1))}). Fica
+                  totalmente fora do Líquido Total e da divisão 70/30 com o Evandro.
                 </p>
               )}
               <div className="relative">
@@ -1991,6 +2000,46 @@ export function FechamentoConfigTab({
                               </div>
                             </div>
                           ) : null}
+                          {compareReport.cycleComparison.hasHistoricoRow &&
+                            ((compareReport.cycleComparison.appVendaBrutaRef || 0) > 0.005 ||
+                              (compareReport.cycleComparison.sheetHistoricoVendaBrutaRef || 0) >
+                                0.005) && (
+                              <div
+                                className={`mt-1.5 pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044] flex flex-wrap items-center justify-between gap-2 text-[10px] ${
+                                  Math.abs(compareReport.cycleComparison.vendaBrutaRefDiff || 0) >
+                                  0.05
+                                    ? 'text-[#B45309] dark:text-[#FBBF24] font-bold'
+                                    : 'text-[#475569] dark:text-[#94A3B8]'
+                                }`}
+                              >
+                                <span>
+                                  Venda Bruta (Ref.{' '}
+                                  {formatCompetenciaShort(
+                                    addMonthsToCompetencia(
+                                      compareReport.cycleComparison.competencia,
+                                      -1
+                                    )
+                                  )}
+                                  {' · fora do 70/30'}):
+                                </span>
+                                <span className="num-value">
+                                  App{' '}
+                                  {formatMoney(
+                                    compareReport.cycleComparison.appVendaBrutaRef || 0,
+                                    hideValues
+                                  )}{' '}
+                                  × Planilha{' '}
+                                  {formatMoney(
+                                    compareReport.cycleComparison.sheetHistoricoVendaBrutaRef || 0,
+                                    hideValues
+                                  )}
+                                  {Math.abs(compareReport.cycleComparison.vendaBrutaRefDiff || 0) >
+                                  0.05
+                                    ? ' (Divergência)'
+                                    : ' · OK'}
+                                </span>
+                              </div>
+                            )}
                           <p
                             className={`text-[11px] font-semibold ${
                               compareReport.cycleComparison.isConsolidatedMode

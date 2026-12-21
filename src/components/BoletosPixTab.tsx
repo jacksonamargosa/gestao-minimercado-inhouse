@@ -24,6 +24,7 @@ import {
   type ExpenseCategory,
   type FinanceTransaction,
   type LocalFinanceDB,
+  type PurchaseOriginFilter,
   type RecurringExpenseRule,
 } from '../types/finance';
 import {
@@ -33,10 +34,12 @@ import {
   getCategories,
   getLockedCyclesForBillEdit,
   getTransactionCategory,
+  getTransactionOriginBadge,
   getTransactionSubcategory,
   inferCategoryAndSubcategory,
   isBillPartOfSeries,
   isCycleLocked,
+  matchesPurchaseOriginFilter,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -68,6 +71,7 @@ interface BoletosPixTabProps {
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
   onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
+  originFilter?: PurchaseOriginFilter;
   embedded?: boolean;
 }
 
@@ -86,6 +90,7 @@ export function BoletosPixTab({
   onBulkMarkPaid,
   onBulkDeleteTransactions,
   onNotify,
+  originFilter = 'todos',
   embedded = false,
 }: BoletosPixTabProps) {
   const categories = useMemo(() => getCategories(db), [db]);
@@ -204,6 +209,10 @@ export function BoletosPixTab({
         return false;
       }
 
+      if (!matchesPurchaseOriginFilter(tx, originFilter)) {
+        return false;
+      }
+
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
         const hay = `${tx.description} ${tx.paymentMethod} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)}`.toLowerCase();
@@ -211,7 +220,7 @@ export function BoletosPixTab({
       }
       return true;
     });
-  }, [allCycleBills, subFilter, searchQuery]);
+  }, [allCycleBills, subFilter, originFilter, searchQuery]);
 
   // Multi-selection scoped strictly to the currently filtered + searched list (WYSIWYG safety)
   const selectedVisibleBills = useMemo(
@@ -1060,15 +1069,33 @@ export function BoletosPixTab({
                         />
                       </label>
                       <div className="min-w-0 space-y-0.5">
-                        <p
-                          className={`text-sm font-bold break-words ${
-                            tx.checked
-                              ? 'line-through text-[#64748B]'
-                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
-                          }`}
-                        >
-                          {tx.description}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p
+                            className={`text-sm font-bold break-words ${
+                              tx.checked
+                                ? 'line-through text-[#64748B]'
+                                : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                            }`}
+                          >
+                            {tx.description}
+                          </p>
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                              getTransactionOriginBadge(tx) === 'Recorrente Herdado'
+                                ? 'bg-[#6D28D9]/12 dark:bg-[#A78BFA]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
+                                : getTransactionOriginBadge(tx) === 'Parcela k/N'
+                                  ? 'bg-[#0057B8]/12 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA]'
+                                  : 'bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]'
+                            }`}
+                          >
+                            {getTransactionOriginBadge(tx)}
+                          </span>
+                          {tx.projectedStatus === 'Previsto' && !tx.checked && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]">
+                              Projetado
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                           {tx.boletoPixType || tx.paymentMethod}
                           {tx.isRecurring ? ' · Recorrente mensal' : ''} · Venc.{' '}
@@ -1079,6 +1106,13 @@ export function BoletosPixTab({
                           {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
                           {tx.note ? ` · ${tx.note}` : ''}
                         </p>
+                        {tx.originalAmount !== undefined &&
+                          Math.abs(tx.originalAmount - tx.amount) > 0.005 && (
+                            <p className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] num-value">
+                              Original: {formatMoney(tx.originalAmount, hideValues)} → Ajustado:{' '}
+                              {formatMoney(tx.amount, hideValues)}
+                            </p>
+                          )}
                       </div>
                     </div>
 

@@ -72,7 +72,8 @@ export function FutureCommitmentThermometer({
       const cardTxs = db.transactions.filter(
         (tx) =>
           tx.competencia === comp &&
-          (tx.kind === 'cartao' || Boolean(tx.cardName))
+          (tx.kind === 'cartao' || Boolean(tx.cardName)) &&
+          !tx.linkedInvoiceId
       );
       const totalCommitted = Number(
         cardTxs.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)

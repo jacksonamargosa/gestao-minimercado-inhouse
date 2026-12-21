@@ -15,6 +15,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  Search,
   Settings,
   Shield,
   Store,
@@ -26,6 +27,7 @@ import type {
   AuthUserSession,
   BillEditScope,
   BillOrPixEditPayload,
+  CardOrProjectionEditPayload,
   CashflowCheckpoint,
   CategoryConfig,
   CreditCardConfig,
@@ -85,6 +87,7 @@ import {
 import {
   appendAuditLog,
   applyBillOrPixEdit,
+  applyCardOrProjectionEdit,
   buildCardCyclesFromCards,
   buildClonedFixedExpensesFromPreviousMonth,
   computePartnership7030Split,
@@ -98,6 +101,7 @@ import {
   loadLocalDB,
   migrateCategoryRecords,
   normalizeReconciliationToleranceBRL,
+  reconcileInvoiceWithInstallments,
   saveLocalDB,
 } from './storage/localDb';
 import { SignedOutScreen } from './components/SignedOutScreen';
@@ -106,6 +110,7 @@ import { ComprasCustosTab } from './components/ComprasCustosTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
 import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
 import { DuplicateConflictModal, TransferDuplicateModal } from './components/DuplicateConflictModal';
+import { GlobalFinanceSearch } from './components/GlobalFinanceSearch';
 import { GuideModal } from './components/GuideModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SyncConfirmModal } from './components/SyncConfirmModal';
@@ -252,6 +257,7 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [importLockedConflicts, setImportLockedConflicts] = useState<LockedCycleImportConflict[]>(
     []
   );
@@ -2414,6 +2420,78 @@ export default function App() {
     );
   };
 
+  const handleEditCardOrProjection = (
+    tx: FinanceTransaction,
+    updates: CardOrProjectionEditPayload,
+    scope: 'single' | 'future'
+  ) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    const result = applyCardOrProjectionEdit(dbRef.current, tx, updates, scope, actor);
+    if (result.blockedCycles.length > 0) {
+      const lockedNames = result.blockedCycles.map((c) => formatCompetenciaLong(c)).join(', ');
+      notify(
+        `Ciclo(s) fechado(s): ${lockedNames}. Edições em ciclos futuros não alteram meses travados.`,
+        'warning'
+      );
+      return;
+    }
+
+    const scopeLabel = scope === 'future' ? 'Deste mês em diante (abertos)' : 'Apenas este ciclo';
+    let nextDb = appendAuditLog(
+      result.nextDb,
+      actor,
+      updates.promoteToPaid
+        ? 'Promoveu Projeção para Pago/Confirmado'
+        : `Editou Cartão/Projeção (${scopeLabel})`,
+      `${updates.competencia} · ${updates.description} — R$ ${updates.amount.toFixed(2)}`
+    );
+    nextDb = enqueuePendingSync(nextDb, 'tx', `${updates.description} (${updates.competencia})`);
+    setDb(nextDb);
+
+    notify(
+      updates.promoteToPaid
+        ? `"${updates.description}" salvo e promovido para Pago / Confirmado em ${formatCompetenciaLong(updates.competencia)}.`
+        : scope === 'future'
+          ? `"${updates.description}" atualizado em ${result.updatedCount} ciclo(s) aberto(s) sem alterar meses travados.`
+          : `"${updates.description}" atualizado em ${formatCompetenciaLong(updates.competencia)}.`
+    );
+  };
+
+  const handleReconcileInvoice = (invoiceId: string, itemIds: string[]) => {
+    if (accessStatus.role !== 'master') return;
+    const invoiceTx = dbRef.current.transactions.find((t) => t.id === invoiceId);
+    if (invoiceTx && isCycleLocked(dbRef.current, invoiceTx.competencia)) {
+      notify(
+        `O ciclo ${formatCompetenciaLong(invoiceTx.competencia)} está fechado. Reabra para conciliar.`,
+        'warning'
+      );
+      return;
+    }
+    const actor = session?.email || 'master';
+    const res = reconcileInvoiceWithInstallments(dbRef.current, invoiceId, itemIds, actor);
+    if (res.linkedCount === 0) {
+      notify('Nenhuma parcela pendente para conciliar nesta fatura.', 'warning');
+      return;
+    }
+    setDb(res.nextDb);
+    notify(
+      `${res.linkedCount} parcela(s) (${formatMoney(res.linkedSum, false)}) vinculada(s) à fatura ${res.cardName} sem somar em duplicidade.`
+    );
+  };
+
+  const handleNavigateFromGlobalSearch = (
+    competencia: string,
+    tab: MainTab,
+    paymentFilter?: OfficialPaymentFilter
+  ) => {
+    setSelectedCompetencia(competencia);
+    setActiveTab(tab);
+    if (paymentFilter) {
+      setSelectedPaymentFilter(paymentFilter);
+    }
+  };
+
   const handleDeleteTransaction = (tx: FinanceTransaction, scope: 'single' | 'future') => {
     if (isCycleLocked(dbRef.current, tx.competencia)) {
       notify(
@@ -3191,6 +3269,18 @@ export default function App() {
               )
             )}
 
+            {effectiveRole === 'master' && (
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0057B8] dark:hover:text-[#3B82F6] transition-colors shrink-0"
+                title="Buscador Global (entradas, faturas, parcelas e recorrentes)"
+                aria-label="Abrir Buscador Global"
+              >
+                <Search className="w-[18px] h-[18px]" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -3399,6 +3489,12 @@ export default function App() {
             onDeleteInterTransfer={handleDeleteInterTransfer}
             onUpdateShoppbud={handleUpdateShoppbud}
             onNavigateTab={setActiveTab}
+            onNavigateToSearchResult={
+              effectiveRole === 'master' ? handleNavigateFromGlobalSearch : undefined
+            }
+            onOpenGlobalSearch={
+              effectiveRole === 'master' ? () => setGlobalSearchOpen(true) : undefined
+            }
             onOpenAuditDrawer={effectiveRole === 'master' ? openAuditDrawer : undefined}
             onSaveHistoricalCycle={effectiveRole === 'master' ? handleSaveHistoricalCycle : undefined}
             onDeleteHistoricalCycle={
@@ -3428,6 +3524,8 @@ export default function App() {
             onDeleteInterTransfer={handleDeleteInterTransfer}
             onUpdateShoppbud={handleUpdateShoppbud}
             onNavigateTab={setActiveTab}
+            onNavigateToSearchResult={handleNavigateFromGlobalSearch}
+            onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
             onOpenAuditDrawer={openAuditDrawer}
             onSaveHistoricalCycle={handleSaveHistoricalCycle}
             onDeleteHistoricalCycle={handleDeleteHistoricalCycle}
@@ -3452,6 +3550,10 @@ export default function App() {
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
             onEditBillTransaction={handleEditBillOrPix}
+            onEditCardTransaction={
+              effectiveRole === 'master' ? handleEditCardOrProjection : undefined
+            }
+            onReconcileInvoice={effectiveRole === 'master' ? handleReconcileInvoice : undefined}
             onDeleteTransaction={handleDeleteTransaction}
             onBulkMarkPaid={handleBulkMarkBillsPaid}
             onBulkDeleteTransactions={handleBulkDeleteBills}
@@ -3498,6 +3600,7 @@ export default function App() {
               setQuickCaptureMode('manual');
               setQuickCaptureOpen(true);
             }}
+            onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
             onNotify={notify}
           />
         )}
@@ -3697,6 +3800,16 @@ export default function App() {
         hideValues={hideValues}
         onClose={() => setPendingTransferConflict(null)}
         onResolve={handleResolveTransferDuplicate}
+      />
+
+      {/* Global Finance Search Modal (header magnifying glass & FullHistoryModal shortcut) */}
+      <GlobalFinanceSearch
+        variant="modal"
+        open={globalSearchOpen && effectiveRole === 'master'}
+        onClose={() => setGlobalSearchOpen(false)}
+        db={db}
+        hideValues={hideValues}
+        onNavigateToResult={handleNavigateFromGlobalSearch}
       />
 
       {/* Quick Guide Modal */}

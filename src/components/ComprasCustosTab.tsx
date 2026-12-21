@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowRight,
   ChevronLeft,
@@ -11,10 +11,12 @@ import {
 import {
   type BillEditScope,
   type BillOrPixEditPayload,
+  type CardOrProjectionEditPayload,
   type FinanceTransaction,
   type LocalFinanceDB,
   type MainTab,
   type OfficialPaymentFilter,
+  type PurchaseOriginFilter,
   type RecurringExpenseRule,
   type UserRole,
 } from '../types/finance';
@@ -22,6 +24,7 @@ import {
   computeCycleBillsBreakdown,
   computeMonthTotals,
   computeRestockCeilingSummary,
+  getTransactionOriginBadge,
   isCycleLocked,
 } from '../storage/localDb';
 import {
@@ -34,6 +37,7 @@ import type { ThemeMode } from '../hooks/useTheme';
 import { FaturasCartoesTab } from './FaturasCartoesTab';
 import { BoletosPixTab } from './BoletosPixTab';
 import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
+import { FutureCashRadarCard } from './FutureCashRadarCard';
 
 interface ComprasCustosTabProps {
   db: LocalFinanceDB;
@@ -58,6 +62,12 @@ interface ComprasCustosTabProps {
     updates: BillOrPixEditPayload,
     scope: BillEditScope
   ) => void;
+  onEditCardTransaction?: (
+    tx: FinanceTransaction,
+    updates: CardOrProjectionEditPayload,
+    scope: 'single' | 'future'
+  ) => void;
+  onReconcileInvoice?: (invoiceId: string, itemIds: string[]) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
   onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
@@ -93,6 +103,8 @@ export function ComprasCustosTab({
   onRequestAddTransactions,
   onToggleChecked,
   onEditBillTransaction,
+  onEditCardTransaction,
+  onReconcileInvoice,
   onDeleteTransaction,
   onBulkMarkPaid,
   onBulkDeleteTransactions,
@@ -101,8 +113,21 @@ export function ComprasCustosTab({
   onNotify,
 }: ComprasCustosTabProps) {
   const isMaster = effectiveRole === 'master';
+  const [originFilter, setOriginFilter] = useState<PurchaseOriginFilter>('todos');
   const effectiveFilter: OfficialPaymentFilter =
     !isMaster && selectedPaymentFilter === 'Boletos e Pix' ? 'Todos' : selectedPaymentFilter;
+
+  const handleSelectOriginFilter = (nextOrigin: PurchaseOriginFilter) => {
+    setOriginFilter(nextOrigin);
+    if (nextOrigin === 'recorrentes' && isMaster && effectiveFilter !== 'Boletos e Pix') {
+      onChangePaymentFilter('Boletos e Pix');
+    } else if (
+      (nextOrigin === 'parcelas' || nextOrigin === 'faturas_fechadas') &&
+      effectiveFilter === 'Boletos e Pix'
+    ) {
+      onChangePaymentFilter('Todos');
+    }
+  };
 
   const cycleLocked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
@@ -246,7 +271,47 @@ export function ComprasCustosTab({
             </div>
           )}
         </div>
+
+        {/* Quick Origin Filter Bar: Todos | Recorrentes | Parcelas k/N | Faturas Fechadas */}
+        <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-bold text-[#64748B] dark:text-[#94A3B8] mr-1">
+            Origem:
+          </span>
+          {(
+            [
+              { id: 'todos', label: 'Todos' },
+              ...(isMaster ? [{ id: 'recorrentes', label: 'Recorrentes' } as const] : []),
+              { id: 'parcelas', label: 'Parcelas k/N' },
+              { id: 'faturas_fechadas', label: 'Faturas Fechadas' },
+            ] as const
+          ).map((opt) => {
+            const active = originFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleSelectOriginFilter(opt.id)}
+                className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                  active
+                    ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] border-transparent'
+                    : 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044] hover:border-[#94A3B8]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      {/* Future Cycle Cash Radar (2027-01+ / open projection cycles) */}
+      {isMaster && (
+        <FutureCashRadarCard
+          db={db}
+          selectedCompetencia={selectedCompetencia}
+          hideValues={hideValues}
+        />
+      )}
 
       {/* Master Combined KPI Strip when viewing "Todos" */}
       {isMaster && effectiveFilter === 'Todos' && monthTotals && billsBreakdown && (
@@ -314,6 +379,7 @@ export function ComprasCustosTab({
           selectedCompetencia={selectedCompetencia}
           onChangeCompetencia={onChangeCompetencia}
           hideValues={hideValues}
+          originFilter={originFilter}
           onRequestAddTransactions={onRequestAddTransactions}
           onToggleChecked={onToggleChecked}
           onEditTransaction={onEditBillTransaction}
@@ -340,10 +406,13 @@ export function ComprasCustosTab({
             onChangeCompetencia={onChangeCompetencia}
             selectedPaymentFilter={effectiveFilter}
             onChangePaymentFilter={onChangePaymentFilter}
+            originFilter={originFilter}
             theme={theme}
             hideValues={hideValues}
             onRequestAddTransactions={onRequestAddTransactions}
             onToggleChecked={onToggleChecked}
+            onEditCardTransaction={onEditCardTransaction}
+            onReconcileInvoice={onReconcileInvoice}
             onDeleteTransaction={onDeleteTransaction}
             onNavigateTab={onNavigateTab}
             onNotify={onNotify}
@@ -379,41 +448,58 @@ export function ComprasCustosTab({
                 </p>
               ) : (
                 <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-                  {billsBreakdown.items.slice(0, 6).map((tx) => (
-                    <div
-                      key={tx.id}
-                      className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                          {tx.description}
-                          {tx.isRecurring && (
-                            <span className="ml-1.5 text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                              · Fixo mensal
+                  {billsBreakdown.items.slice(0, 6).map((tx) => {
+                    const badge = getTransactionOriginBadge(tx);
+                    const hasEditedAmount =
+                      tx.originalAmount !== undefined &&
+                      Math.abs(tx.originalAmount - tx.amount) > 0.005;
+                    return (
+                      <div
+                        key={tx.id}
+                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                              {tx.description}
+                            </p>
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]">
+                              {badge}
                             </span>
+                            {tx.projectedStatus === 'Previsto' && !tx.checked && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]">
+                                Projetado
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                            {tx.boletoPixType || tx.paymentMethod || 'Pix'} · Venc.{' '}
+                            {formatISOToBR(tx.dueDate || tx.purchaseDate)}
+                          </p>
+                          {hasEditedAmount && (
+                            <p className="text-[10px] font-medium text-[#64748B] dark:text-[#94A3B8] num-value">
+                              Original: {formatMoney(tx.originalAmount!, hideValues)} → Ajustado:{' '}
+                              {formatMoney(tx.amount, hideValues)}
+                            </p>
                           )}
-                        </p>
-                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                          {tx.boletoPixType || tx.paymentMethod || 'Pix'} · Venc.{' '}
-                          {formatISOToBR(tx.dueDate || tx.purchaseDate)}
-                        </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                            {formatMoney(tx.amount, hideValues)}
+                          </p>
+                          <p
+                            className={`text-[10px] font-bold ${
+                              tx.checked
+                                ? 'text-[#047857] dark:text-[#10B981]'
+                                : 'text-[#B45309] dark:text-[#F59E0B]'
+                            }`}
+                          >
+                            {tx.checked ? 'Pago' : 'Em aberto'}
+                          </p>
+                        </div>
                       </div>
-                      <div className="text-right shrink-0">
-                        <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                          {formatMoney(tx.amount, hideValues)}
-                        </p>
-                        <p
-                          className={`text-[10px] font-bold ${
-                            tx.checked
-                              ? 'text-[#047857] dark:text-[#10B981]'
-                              : 'text-[#B45309] dark:text-[#F59E0B]'
-                          }`}
-                        >
-                          {tx.checked ? 'Pago' : 'Em aberto'}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                   {billsBreakdown.items.length > 6 && (
                     <div className="pt-2.5 text-center">
                       <button

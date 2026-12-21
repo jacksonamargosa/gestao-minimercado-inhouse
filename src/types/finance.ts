@@ -238,6 +238,9 @@ export interface FinanceTransaction {
   groupId: string;
   grupoParcelamentoId?: string;
   linkedTransactionIds?: string[];
+  linkedInvoiceId?: string; // ID da Fatura Fechada à qual esta parcela/item foi conciliado (evita soma dupla)
+  isClosedInvoice?: boolean; // Marca explícita de Fatura Fechada paga no ciclo
+  originalAmount?: number; // Valor original herdado/projetado antes de ajuste manual ("Original vs. Editado")
   kind: 'cartao' | 'combustivel' | 'fixo';
   sheetType?: SheetExpenseType;
   category?: ExpenseCategory;
@@ -471,11 +474,35 @@ export interface CycleHistoricoComparison {
   sheetHistoricoSaidas: number;
   appLiquido: number;
   sheetHistoricoLiquido: number;
+  appVendaBrutaRef?: number;
+  sheetHistoricoVendaBrutaRef?: number;
+  vendaBrutaRefDiff?: number;
   entradasDiff: number;
   saidasDiff: number;
   liquidoDiff: number;
   matchesWithinTolerance: boolean;
   summaryMessage: string;
+}
+
+export type PurchaseOriginFilter = 'todos' | 'recorrentes' | 'parcelas' | 'faturas_fechadas';
+
+export type TransactionOriginBadge =
+  | 'Fatura Fechada'
+  | 'Recorrente Herdado'
+  | 'Parcela k/N'
+  | 'Manual';
+
+export interface CardOrProjectionEditPayload {
+  description: string;
+  amount: number;
+  purchaseDate: string; // YYYY-MM-DD
+  competencia: string; // YYYY-MM
+  category: ExpenseCategory;
+  subcategory: string;
+  note?: string;
+  attachmentNote?: string;
+  isClosedInvoice?: boolean;
+  promoteToPaid?: boolean;
 }
 
 export interface SheetComparisonReport {

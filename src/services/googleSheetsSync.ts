@@ -1981,9 +1981,66 @@ export async function pullFromGoogleSheets(
     }
   }
 
-  // 7. Protect locally locked cycles with existing local data (especially Dezembro 2026 / 2026-12)
-  // during "Importar da Planilha (Sobrescrever App)" so local locked data is NEVER erased silently.
+  // 7. Protect locally locked cycles AND manually edited Venda_Bruta_Ref_Mes_Ant on open cycles
+  // during "Importar da Planilha (Sobrescrever App)" so manual edits are NEVER erased silently.
   const preservedLockedConflicts: LockedCycleImportConflict[] = [];
+
+  for (const [ciclo, remoteSummary] of Object.entries(mergedHistorico)) {
+    const isLockedAnywhere =
+      isCycleLocked(localDb, ciclo) || Boolean(remoteLockedCycles[ciclo]);
+    if (isLockedAnywhere) continue;
+
+    const localClosing = localDb.monthlyClosings?.[ciclo];
+    const localHist = localDb.historicoFechamento?.[ciclo];
+    const localVendaBruta =
+      localClosing?.grossSales && localClosing.grossSales > 0.005
+        ? Number(localClosing.grossSales.toFixed(2))
+        : localHist?.vendaBrutaRefMesAnt && localHist.vendaBrutaRefMesAnt > 0.005
+          ? Number(localHist.vendaBrutaRefMesAnt.toFixed(2))
+          : 0;
+    const sheetVendaBruta = Number((remoteSummary.vendaBrutaRefMesAnt || 0).toFixed(2));
+
+    if (localVendaBruta > 0.005 && Math.abs(localVendaBruta - sheetVendaBruta) > 0.05) {
+      mergedHistorico[ciclo] = {
+        ...remoteSummary,
+        vendaBrutaRefMesAnt: localVendaBruta,
+      };
+      if (mergedClosings[ciclo]) {
+        mergedClosings[ciclo] = {
+          ...mergedClosings[ciclo],
+          grossSales: localVendaBruta,
+        };
+      }
+      const localInter = computeInterCashSummary(localDb, ciclo);
+      const localTotals = computeMonthTotals(localDb, ciclo);
+      preservedLockedConflicts.push({
+        competencia: ciclo,
+        localTransactionsCount: (localDb.transactions || []).filter((t) => t.competencia === ciclo)
+          .length,
+        localTransfersCount: (localDb.interTransfers || []).filter((t) => t.competencia === ciclo)
+          .length,
+        localEntradasInter: Number(localInter.interTotalAvailable.toFixed(2)),
+        localSaidasTotal: Number(localTotals.totalContasPagar.toFixed(2)),
+        localLiquido: Number(
+          (localInter.interTotalAvailable - localTotals.totalContasPagar).toFixed(2)
+        ),
+        sheetTransactionsCount: Array.from(txById.values()).filter((t) => t.competencia === ciclo)
+          .length,
+        sheetTransfersCount: Array.from(trfById.values()).filter((t) => t.competencia === ciclo)
+          .length,
+        sheetEntradasInter: remoteSummary.totalEntradasInter,
+        sheetSaidasTotal: remoteSummary.totalCompromissos,
+        sheetLiquido: remoteSummary.liquidoTotal,
+        sheetHistoricoStatus: remoteSummary.status,
+        reason: `Ciclo Aberto: Venda Bruta de referência editada manualmente no App (R$ ${localVendaBruta
+          .toFixed(2)
+          .replace('.', ',')}) preservada frente à planilha (R$ ${sheetVendaBruta
+          .toFixed(2)
+          .replace('.', ',')}). Confira a divergência no Comparativo App vs. Planilha.`,
+      });
+    }
+  }
+
   if (overwriteLocal && preserveLockedLocalCycles) {
     const candidateLockedCycles = new Set<string>();
     Object.keys(localDb.lockedCycles || {}).forEach((c) => /^\d{4}-\d{2}$/.test(c) && candidateLockedCycles.add(c));
@@ -2754,9 +2811,29 @@ export async function compareAppWithGoogleSheets(
     const sheetHistoricoSaidas = remoteHistRow?.totalCompromissos ?? 0;
     const sheetHistoricoLiquido = remoteHistRow?.liquidoTotal ?? 0;
 
+    const localClosingForComp = localDb.monthlyClosings?.[selectedCompetencia];
+    const localHistForComp = localDb.historicoFechamento?.[selectedCompetencia];
+    const appVendaBrutaRef = Number(
+      (
+        localClosingForComp?.grossSales ??
+        localHistForComp?.vendaBrutaRefMesAnt ??
+        0
+      ).toFixed(2)
+    );
+    const sheetHistoricoVendaBrutaRef = Number(
+      (remoteHistRow?.vendaBrutaRefMesAnt ?? 0).toFixed(2)
+    );
+    const vendaBrutaRefDiff = Number(
+      (appVendaBrutaRef - sheetHistoricoVendaBrutaRef).toFixed(2)
+    );
+
     const entradasDiff = Number((appEntradas - sheetHistoricoEntradas).toFixed(2));
     const saidasDiff = Number((appSaidas - sheetHistoricoSaidas).toFixed(2));
     const liquidoDiff = Number((appLiquido - sheetHistoricoLiquido).toFixed(2));
+    const hasVendaBrutaDivergence =
+      Boolean(remoteHistRow) &&
+      (appVendaBrutaRef > 0.005 || sheetHistoricoVendaBrutaRef > 0.005) &&
+      Math.abs(vendaBrutaRefDiff) > toleranceBRL + 0.0001;
 
     const matchesWithinTolerance =
       Boolean(remoteHistRow) &&
@@ -2769,8 +2846,14 @@ export async function compareAppWithGoogleSheets(
       summaryMessage = `Ciclo em Modo Histórico/Consolidado (Historico_Fechamento · Status: ${remoteHistRow.status}). Sem lançamentos individuais detalhados — exibindo consolidado da planilha.`;
     } else if (!remoteHistRow) {
       summaryMessage = `Ciclo ${selectedCompetencia} ainda não possui linha consolidada na aba Historico_Fechamento da planilha.`;
-    } else if (matchesWithinTolerance) {
+    } else if (matchesWithinTolerance && !hasVendaBrutaDivergence) {
       summaryMessage = `Lançamentos detalhados do ciclo conferem com Historico_Fechamento dentro da tolerância (±R$ ${toleranceBRL.toFixed(2).replace('.', ',')}).`;
+    } else if (matchesWithinTolerance && hasVendaBrutaDivergence) {
+      summaryMessage = `Caixa (Entradas/Saídas/Líquido) confere, mas há divergência na Venda Bruta de referência (App: R$ ${appVendaBrutaRef
+        .toFixed(2)
+        .replace('.', ',')} × Planilha: R$ ${sheetHistoricoVendaBrutaRef
+        .toFixed(2)
+        .replace('.', ',')}) — apenas KPI informativo, fora do 70/30.`;
     } else {
       summaryMessage = `Divergência entre lançamentos detalhados do App e Historico_Fechamento neste ciclo (Líquido: dif. R$ ${Math.abs(liquidoDiff).toFixed(2).replace('.', ',')}).`;
     }
@@ -2786,6 +2869,9 @@ export async function compareAppWithGoogleSheets(
       sheetHistoricoSaidas,
       appLiquido,
       sheetHistoricoLiquido,
+      appVendaBrutaRef,
+      sheetHistoricoVendaBrutaRef,
+      vendaBrutaRefDiff,
       entradasDiff,
       saidasDiff,
       liquidoDiff,

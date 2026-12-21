@@ -9,8 +9,10 @@ import {
   CreditCard,
   Download,
   FileSpreadsheet,
+  Link2,
   Lock,
   Paperclip,
+  Pencil,
   Plus,
   Search,
   Trash2,
@@ -19,12 +21,15 @@ import {
 } from 'lucide-react';
 import {
   OFFICIAL_PAYMENT_FILTERS,
+  type CardOrProjectionEditPayload,
+  type ExpenseCategory,
   type FinanceTransaction,
   type InvoiceParseResult,
   type LocalFinanceDB,
   type MainTab,
   type OfficialPaymentFilter,
   type ParsedInvoiceItem,
+  type PurchaseOriginFilter,
   type RecurringExpenseRule,
   type UserRole,
 } from '../types/finance';
@@ -34,15 +39,20 @@ import {
   computeCardInstallmentImpactPreview,
   computeNextCycleOperationalSummary,
   computeRestockCeilingSummary,
+  computeThreeMonthInstallmentImpact,
   createCardPurchaseTransactions,
+  detectInvoiceReconciliationCandidates,
   getActiveCards,
   getCardCycle,
   getCategories,
   getEffectiveTransactionsForCompetencia,
   getTransactionCategory,
+  getTransactionOriginBadge,
   getTransactionSubcategory,
   inferCategoryAndSubcategory,
   isCycleLocked,
+  looksLikeConsolidatedInvoiceTx,
+  matchesPurchaseOriginFilter,
 } from '../storage/localDb';
 import type { ThemeMode } from '../hooks/useTheme';
 import { CardsRecurringChart } from './CardsRecurringChart';
@@ -70,6 +80,7 @@ interface FaturasCartoesTabProps {
   onChangeCompetencia: (comp: string) => void;
   selectedPaymentFilter: OfficialPaymentFilter;
   onChangePaymentFilter: (filter: OfficialPaymentFilter) => void;
+  originFilter?: PurchaseOriginFilter;
   theme: ThemeMode;
   hideValues: boolean;
   onRequestAddTransactions: (
@@ -78,6 +89,12 @@ interface FaturasCartoesTabProps {
     successMessage?: string
   ) => void;
   onToggleChecked: (tx: FinanceTransaction) => void;
+  onEditCardTransaction?: (
+    tx: FinanceTransaction,
+    updates: CardOrProjectionEditPayload,
+    scope: 'single' | 'future'
+  ) => void;
+  onReconcileInvoice?: (invoiceId: string, itemIds: string[]) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
@@ -93,10 +110,13 @@ export function FaturasCartoesTab({
   onChangeCompetencia,
   selectedPaymentFilter,
   onChangePaymentFilter,
+  originFilter = 'todos',
   theme,
   hideValues,
   onRequestAddTransactions,
   onToggleChecked,
+  onEditCardTransaction,
+  onReconcileInvoice,
   onDeleteTransaction,
   onNavigateTab,
   onNotify,
@@ -125,12 +145,25 @@ export function FaturasCartoesTab({
   const [amountInput, setAmountInput] = useState('');
   const [amountMode, setAmountMode] = useState<'total' | 'parcela'>('total');
   const [installments, setInstallments] = useState(1);
+  const [isClosedInvoiceForm, setIsClosedInvoiceForm] = useState(false);
   const [purchaseDate, setPurchaseDate] = useState(getTodayISO);
   const [attachmentNote, setAttachmentNote] = useState('');
   const [categoryOverride, setCategoryOverride] = useState<string>('');
   const [subcategoryOverride, setSubcategoryOverride] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
+
+  // Edit Card / Future Projection Modal State
+  const [editingTx, setEditingTx] = useState<FinanceTransaction | null>(null);
+  const [editDesc, setEditDesc] = useState('');
+  const [editAmountInput, setEditAmountInput] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editCompetencia, setEditCompetencia] = useState('');
+  const [editCategory, setEditCategory] = useState<ExpenseCategory>('Compras de Reposição');
+  const [editSubcategory, setEditSubcategory] = useState('Outros');
+  const [editNote, setEditNote] = useState('');
+  const [editIsClosedInvoice, setEditIsClosedInvoice] = useState(false);
+  const [editScope, setEditScope] = useState<'single' | 'future'>('single');
 
   // Invoice Import Drawer (Master-only)
   const [showImport, setShowImport] = useState(false);
@@ -211,6 +244,31 @@ export function FaturasCartoesTab({
     [purchaseDate, cardCycle.closingDay, installments, amountInput, amountMode, selectedCompetencia]
   );
 
+  const parsedFormAmount = parseBRL(amountInput);
+  const threeMonthImpact = useMemo(
+    () =>
+      computeThreeMonthInstallmentImpact(db, selectedCompetencia, {
+        purchaseDate,
+        closingDay: cardCycle.closingDay,
+        totalInstallments: installments,
+        inputAmount: parsedFormAmount,
+        amountMode,
+      }),
+    [db, selectedCompetencia, purchaseDate, cardCycle.closingDay, installments, parsedFormAmount, amountMode]
+  );
+
+  const reconciliationCandidates = useMemo(
+    () =>
+      detectInvoiceReconciliationCandidates(
+        db,
+        selectedCompetencia,
+        selectedPaymentFilter !== 'Todos' && selectedPaymentFilter !== 'Boletos e Pix'
+          ? selectedPaymentFilter
+          : undefined
+      ),
+    [db, selectedCompetencia, selectedPaymentFilter]
+  );
+
   const monthCardTxs = useMemo(() => {
     const all = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
       (tx) => tx.kind === 'cartao' || Boolean(tx.cardName)
@@ -224,20 +282,63 @@ export function FaturasCartoesTab({
         ) {
           return false;
         }
+        if (!matchesPurchaseOriginFilter(tx, originFilter)) {
+          return false;
+        }
         if (searchQuery.trim()) {
           const q = searchQuery.trim().toLowerCase();
-          const haystack = `${tx.description} ${tx.cardName || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
+          const haystack = `${tx.description} ${tx.cardName || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${getTransactionOriginBadge(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
           return haystack.includes(q);
         }
         return true;
       })
       .sort((a, b) => b.purchaseDate.localeCompare(a.purchaseDate));
-  }, [db, selectedCompetencia, selectedPaymentFilter, searchQuery]);
+  }, [db, selectedCompetencia, selectedPaymentFilter, originFilter, searchQuery]);
 
-  // Per-card totals for the month
+  // 3-Bucket Card Summary for selected cycle (zero overlap with closed invoices)
+  const cardBuckets = useMemo(() => {
+    const allMonth = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
+      (tx) =>
+        (tx.kind === 'cartao' || Boolean(tx.cardName)) &&
+        (selectedPaymentFilter === 'Todos' ||
+          selectedPaymentFilter === 'Boletos e Pix' ||
+          tx.cardName === selectedPaymentFilter)
+    );
+    let closedInvoicesTotal = 0;
+    let closedInvoicesCount = 0;
+    let activeInstallmentsTotal = 0;
+    let activeInstallmentsCount = 0;
+    let linkedCount = 0;
+    let linkedTotal = 0;
+
+    for (const tx of allMonth) {
+      if (tx.linkedInvoiceId) {
+        linkedCount += 1;
+        linkedTotal += tx.amount;
+        continue;
+      }
+      if (looksLikeConsolidatedInvoiceTx(tx)) {
+        closedInvoicesTotal += tx.amount;
+        closedInvoicesCount += 1;
+      } else {
+        activeInstallmentsTotal += tx.amount;
+        activeInstallmentsCount += 1;
+      }
+    }
+    return {
+      closedInvoicesTotal: Number(closedInvoicesTotal.toFixed(2)),
+      closedInvoicesCount,
+      activeInstallmentsTotal: Number(activeInstallmentsTotal.toFixed(2)),
+      activeInstallmentsCount,
+      linkedCount,
+      linkedTotal: Number(linkedTotal.toFixed(2)),
+    };
+  }, [db, selectedCompetencia, selectedPaymentFilter]);
+
+  // Per-card totals for the month (excluding items already linked/conciliated into a closed invoice)
   const cardTotals = useMemo(() => {
     const allMonth = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
-      (tx) => tx.kind === 'cartao' || Boolean(tx.cardName)
+      (tx) => (tx.kind === 'cartao' || Boolean(tx.cardName)) && !tx.linkedInvoiceId
     );
     const map = new Map<string, { total: number; paid: number; count: number }>();
     for (const card of activeCards) {
@@ -255,9 +356,54 @@ export function FaturasCartoesTab({
   }, [db, selectedCompetencia, activeCards]);
 
   const filteredTotal = useMemo(
-    () => Number(monthCardTxs.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)),
+    () =>
+      Number(
+        monthCardTxs
+          .filter((tx) => !tx.linkedInvoiceId)
+          .reduce((acc, tx) => acc + tx.amount, 0)
+          .toFixed(2)
+      ),
     [monthCardTxs]
   );
+
+  const openEditCardModal = (tx: FinanceTransaction) => {
+    setEditingTx(tx);
+    setEditDesc(tx.description);
+    setEditAmountInput(tx.amount.toFixed(2).replace('.', ','));
+    setEditDate(tx.purchaseDate);
+    setEditCompetencia(tx.competencia);
+    setEditCategory(getTransactionCategory(tx));
+    setEditSubcategory(getTransactionSubcategory(tx));
+    setEditNote(tx.note || '');
+    setEditIsClosedInvoice(looksLikeConsolidatedInvoiceTx(tx));
+    setEditScope('single');
+  };
+
+  const handleSaveCardEdit = (promoteToPaid = false) => {
+    if (!editingTx || !onEditCardTransaction) return;
+    const parsedVal = parseBRL(editAmountInput);
+    if (!editDesc.trim() || parsedVal <= 0) {
+      onNotify('Informe descrição e valor válido para salvar a edição.', 'warning');
+      return;
+    }
+    onEditCardTransaction(
+      editingTx,
+      {
+        description: editDesc.trim(),
+        amount: parsedVal,
+        purchaseDate: editDate || editingTx.purchaseDate,
+        competencia: editCompetencia || editingTx.competencia,
+        category: editCategory,
+        subcategory: editSubcategory,
+        note: editNote.trim() || undefined,
+        attachmentNote: editingTx.attachmentNote,
+        isClosedInvoice: editIsClosedInvoice,
+        promoteToPaid,
+      },
+      editScope
+    );
+    setEditingTx(null);
+  };
 
   const handleSubmitCardPurchase = (e: FormEvent) => {
     e.preventDefault();
@@ -272,7 +418,7 @@ export function FaturasCartoesTab({
       return;
     }
 
-    const txs = createCardPurchaseTransactions({
+    const baseTxs = createCardPurchaseTransactions({
       cardName,
       description: desc,
       purchaseDate,
@@ -288,6 +434,15 @@ export function FaturasCartoesTab({
       existingTransactions: db.transactions,
     });
 
+    const txs =
+      isMaster && installments === 1 && isClosedInvoiceForm
+        ? baseTxs.map((t) => ({
+            ...t,
+            isClosedInvoice: true,
+            projectedStatus: 'Realizado' as const,
+          }))
+        : baseTxs;
+
     if (txs.length === 0) {
       onNotify('Todas as parcelas desta série já existem para este cartão e data.', 'warning');
       return;
@@ -298,12 +453,15 @@ export function FaturasCartoesTab({
       undefined,
       txs.length > 1
         ? `Compra parcelada (${txs.length} parcela(s) nova(s)) lançada no ${cardName}.`
-        : `Compra lançada no ${cardName} (${formatCompetenciaShort(previewFirstComp)}).`
+        : isClosedInvoiceForm
+          ? `Fatura fechada lançada no ${cardName} (${formatCompetenciaShort(previewFirstComp)}).`
+          : `Compra lançada no ${cardName} (${formatCompetenciaShort(previewFirstComp)}).`
     );
 
     setDescription('');
     setAmountInput('');
     setInstallments(1);
+    setIsClosedInvoiceForm(false);
     setAttachmentNote('');
     setCategoryOverride('');
     setSubcategoryOverride('');
@@ -688,6 +846,86 @@ export function FaturasCartoesTab({
           );
         })}
       </div>
+
+      {/* 3-Bucket Separation Strip (Fatura Fechada vs. Parcelas/Avulsos vs. Projeção Futura) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        <div className="bg-white dark:bg-[#141B29] border border-[#047857]/30 dark:border-[#10B981]/30 rounded-2xl p-3">
+          <p className="text-[11px] font-bold text-[#047857] dark:text-[#34D399]">
+            1. Fatura Fechada no Ciclo
+          </p>
+          <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+            {formatMoney(cardBuckets.closedInvoicesTotal, hideValues)}
+          </p>
+          <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+            {cardBuckets.closedInvoicesCount} fatura(s) fechada(s) · entra no caixa realizado
+          </p>
+        </div>
+        <div className="bg-white dark:bg-[#141B29] border border-[#0057B8]/25 dark:border-[#3B82F6]/30 rounded-2xl p-3">
+          <p className="text-[11px] font-bold text-[#0057B8] dark:text-[#60A5FA]">
+            2. Parcelas (k/N) & Avulsos Ativos
+          </p>
+          <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+            {formatMoney(cardBuckets.activeInstallmentsTotal, hideValues)}
+          </p>
+          <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+            {cardBuckets.activeInstallmentsCount} ativo(s)
+            {cardBuckets.linkedCount > 0
+              ? ` · ${cardBuckets.linkedCount} conciliado(s) na fatura (${formatMoney(cardBuckets.linkedTotal, hideValues)}, fora da soma)`
+              : ' · sem sobreposição'}
+          </p>
+        </div>
+        <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3">
+          <p className="text-[11px] font-bold text-[#475569] dark:text-[#CBD5E1]">
+            3. Projeção Futura ({formatCompetenciaShort(nextCycleOps.nextCompetencia)}+)
+          </p>
+          <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+            {formatMoney(nextCycleOps.futureCardInstallmentsTotal, hideValues)}
+          </p>
+          <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+            {nextCycleOps.futureCardInstallmentsCount} parcela(s) k/N previstas no próximo ciclo
+          </p>
+        </div>
+      </div>
+
+      {/* 1-Click Automatic Reconciliation Banner: "Conciliar Fatura com Parcelas" */}
+      {isMaster && !cycleLocked && reconciliationCandidates.length > 0 && onReconcileInvoice && (
+        <div className="space-y-2">
+          {reconciliationCandidates.map((cand) => (
+            <div
+              key={`${cand.invoiceTx.id}`}
+              className="rounded-2xl bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 dark:border-[#F59E0B]/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="space-y-0.5 text-xs min-w-0">
+                <p className="font-bold text-[#92400E] dark:text-[#FCD34D] flex items-center gap-1.5">
+                  <Link2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    Conciliação Anti-Duplicidade ({cand.cardName})
+                  </span>
+                </p>
+                <p className="text-[#78350F] dark:text-[#FDE68A]">
+                  Detectamos <strong>{cand.unlinkedItems.length} parcela(s)/item(ns) projetado(s)</strong> para este cartão neste ciclo (
+                  <strong className="num-value">{formatMoney(cand.unlinkedSum, hideValues)}</strong>). Deseja vinculá-las à fatura fechada{' '}
+                  <strong>"{cand.invoiceTx.description}"</strong> (
+                  <span className="num-value">{formatMoney(cand.invoiceTx.amount, hideValues)}</span>) para não duplicar?
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onReconcileInvoice(
+                    cand.invoiceTx.id,
+                    cand.unlinkedItems.map((i) => i.id)
+                  )
+                }
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Conciliar Fatura com Parcelas</span>
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Master-Only Comparison Chart: Faturas por Cartão × Recorrentes (Ciclo Atual vs. Próximo) */}
       {isMaster && (
@@ -1126,6 +1364,20 @@ export function FaturasCartoesTab({
                 </label>
               </div>
 
+              {installments === 1 && isMaster && (
+                <label className="flex items-center gap-2 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isClosedInvoiceForm}
+                    onChange={(e) => setIsClosedInvoiceForm(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#047857]"
+                  />
+                  <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Marcar como Fatura Fechada do ciclo (entra no caixa realizado e concilia parcelas)
+                  </span>
+                </label>
+              )}
+
               {installments > 1 && (
                 <div className="flex items-center gap-2 text-xs">
                   <button
@@ -1309,6 +1561,42 @@ export function FaturasCartoesTab({
                     )}
                   </div>
                 )}
+                {/* Real-time 3-month future commitment impact preview for new installment purchases */}
+                {installments > 1 && parsedFormAmount > 0 && (
+                  <div
+                    className={`mt-1.5 rounded-lg p-2.5 border space-y-1 ${
+                      threeMonthImpact.hasAnyExceeding
+                        ? 'bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 border-[#B91C1C]/40 text-[#991B1B] dark:text-[#FCA5A5]'
+                        : 'bg-white dark:bg-[#141B29] border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#CBD5E1]'
+                    }`}
+                  >
+                    <p className="font-bold flex items-center gap-1.5 text-[11px]">
+                      {threeMonthImpact.hasAnyExceeding && (
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {threeMonthImpact.hasAnyExceeding
+                          ? 'Alerta: esta compra parcelada ultrapassa o teto nos próximos meses'
+                          : 'Impacto no comprometimento (próximos 3 meses)'}
+                      </span>
+                    </p>
+                    <div className="space-y-0.5 text-[10px] num-value">
+                      {threeMonthImpact.slots
+                        .filter((s) => s.addedAmount > 0)
+                        .map((s) => (
+                          <p key={s.competencia}>
+                            <strong>{s.monthName}</strong> sobe de{' '}
+                            {formatMoney(s.beforeTotal, hideValues)} para{' '}
+                            <strong>{formatMoney(s.afterTotal, hideValues)}</strong>
+                            {s.exceedsCeiling
+                              ? ` (acima do ${threeMonthImpact.baselineLabel}: ${formatMoney(s.ceilingBaseline, hideValues)})`
+                              : ''}
+                          </p>
+                        ))}
+                    </div>
+                  </div>
+                )}
+
                 <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
                   Parcelas 1/N propagam apenas meses futuros ainda não criados na série, seguindo o
                   fechamento do cartão sem alterar a competência do Checkpoint.
@@ -1363,13 +1651,19 @@ export function FaturasCartoesTab({
               {monthCardTxs.map((tx) => {
                 const cat = getTransactionCategory(tx);
                 const sub = getTransactionSubcategory(tx);
+                const originBadge = getTransactionOriginBadge(tx);
+                const isProjected = tx.projectedStatus === 'Previsto' && !tx.checked;
+                const isLinked = Boolean(tx.linkedInvoiceId);
+                const hasEditedAmount =
+                  tx.originalAmount !== undefined &&
+                  Math.abs(tx.originalAmount - tx.amount) > 0.005;
                 const canDeleteTx =
                   !cycleLocked &&
                   (isMaster ||
                     (typeof tx.createdBy === 'string' &&
                       tx.createdBy.trim().toLowerCase() ===
                         currentUserEmail.trim().toLowerCase()));
-                const originLabel =
+                const captureLabel =
                   tx.captureOrigin === 'foto'
                     ? 'Foto'
                     : tx.captureOrigin === 'audio'
@@ -1379,7 +1673,9 @@ export function FaturasCartoesTab({
                 return (
                   <div
                     key={tx.id}
-                    className="py-3 flex items-start justify-between gap-3"
+                    className={`py-3 flex items-start justify-between gap-3 ${
+                      isLinked ? 'opacity-70' : ''
+                    }`}
                   >
                     <div className="flex items-start gap-2.5 min-w-0">
                       <button
@@ -1401,16 +1697,39 @@ export function FaturasCartoesTab({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p
                             className={`text-sm font-bold break-words ${
-                              tx.checked
+                              tx.checked || isLinked
                                 ? 'line-through text-[#64748B] dark:text-[#64748B]'
                                 : 'text-[#0F172A] dark:text-[#F8FAFC]'
                             }`}
                           >
                             {tx.description}
                           </p>
-                          {originLabel && (
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                              originBadge === 'Fatura Fechada'
+                                ? 'bg-[#047857]/12 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
+                                : originBadge === 'Parcela k/N'
+                                  ? 'bg-[#0057B8]/12 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA]'
+                                  : originBadge === 'Recorrente Herdado'
+                                    ? 'bg-[#6D28D9]/12 dark:bg-[#A78BFA]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
+                                    : 'bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]'
+                            }`}
+                          >
+                            {originBadge}
+                          </span>
+                          {isProjected && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]">
+                              Projetado
+                            </span>
+                          )}
+                          {isLinked && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#DCFCE7] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]">
+                              Conciliado na fatura (não soma)
+                            </span>
+                          )}
+                          {captureLabel && (
                             <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]">
-                              {originLabel}
+                              {captureLabel}
                             </span>
                           )}
                         </div>
@@ -1423,30 +1742,64 @@ export function FaturasCartoesTab({
                         <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                           {cat} / {sub}
                           {tx.attachmentNote ? ` · Ref.: ${tx.attachmentNote}` : ''}
+                          {tx.note && tx.note !== tx.attachmentNote ? ` · ${tx.note}` : ''}
                         </p>
+                        {hasEditedAmount && (
+                          <p className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] num-value">
+                            Original: {formatMoney(tx.originalAmount!, hideValues)} → Ajustado:{' '}
+                            {formatMoney(tx.amount, hideValues)}
+                          </p>
+                        )}
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <div className="text-right">
-                        <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    <div className="flex items-center gap-1 shrink-0">
+                      <div className="text-right mr-0.5">
+                        <p
+                          className={`text-sm font-extrabold num-value ${
+                            isLinked
+                              ? 'text-[#64748B] line-through'
+                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                          }`}
+                        >
                           {formatMoney(tx.amount, hideValues)}
                         </p>
                         <p
                           className={`text-[10px] font-semibold ${
-                            tx.checked
+                            isLinked
                               ? 'text-[#047857] dark:text-[#10B981]'
-                              : 'text-[#475569] dark:text-[#94A3B8]'
+                              : tx.checked
+                                ? 'text-[#047857] dark:text-[#10B981]'
+                                : isProjected
+                                  ? 'text-[#B45309] dark:text-[#F59E0B]'
+                                  : 'text-[#475569] dark:text-[#94A3B8]'
                           }`}
                         >
-                          {tx.checked ? 'Conferido' : 'Em aberto'}
+                          {isLinked
+                            ? 'Vinculado'
+                            : tx.checked
+                              ? 'Pago/Confirmado'
+                              : isProjected
+                                ? 'Projetado'
+                                : 'Em aberto'}
                         </p>
                       </div>
+                      {isMaster && !cycleLocked && onEditCardTransaction && (
+                        <button
+                          type="button"
+                          onClick={() => openEditCardModal(tx)}
+                          className="min-h-[38px] min-w-[36px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+                          title={`Editar ${tx.description}`}
+                          aria-label={`Editar ${tx.description}`}
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                      )}
                       {canDeleteTx && (
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteTx(tx)}
-                          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
+                          className="min-h-[38px] min-w-[36px] flex items-center justify-center rounded-xl text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
                           aria-label={`Excluir ${tx.description}`}
                         >
                           <Trash2 className="w-4 h-4" />
@@ -1460,6 +1813,204 @@ export function FaturasCartoesTab({
           )}
         </section>
       </div>
+
+      {/* Edit Card / Projection Modal (Direct editing on open/future cycles without altering locked cycles) */}
+      {editingTx && (
+        <div
+          className="fixed inset-0 z-[72] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Editar lançamento ou projeção"
+          onClick={() => setEditingTx(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-5 space-y-3.5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Editar Lançamento / Projeção
+                </h3>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                  {editingTx.cardName || 'Cartão'} · {getTransactionOriginBadge(editingTx)}
+                  {editingTx.totalInstallments > 1
+                    ? ` (${editingTx.installmentNumber}/${editingTx.totalInstallments})`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingTx(null)}
+                aria-label="Fechar edição"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Descrição
+                </span>
+                <input
+                  type="text"
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Valor (R$)
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={editAmountInput}
+                    onChange={(e) => setEditAmountInput(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Competência (AAAA-MM)
+                  </span>
+                  <input
+                    type="month"
+                    value={editCompetencia}
+                    onChange={(e) => setEditCompetencia(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Data
+                  </span>
+                  <input
+                    type="date"
+                    value={editDate}
+                    onChange={(e) => setEditDate(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Categoria
+                  </span>
+                  <select
+                    value={editCategory}
+                    onChange={(e) => {
+                      const next = e.target.value as ExpenseCategory;
+                      setEditCategory(next);
+                      const obj = categories.find((c) => c.name === next);
+                      setEditSubcategory(obj?.subcategories[0] || 'Outros');
+                    }}
+                    className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Observação
+                </span>
+                <input
+                  type="text"
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  placeholder="Nota opcional..."
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+                />
+              </label>
+
+              {editingTx.totalInstallments === 1 && (
+                <label className="flex items-center gap-2 text-xs text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editIsClosedInvoice}
+                    onChange={(e) => setEditIsClosedInvoice(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#047857]"
+                  />
+                  <span className="font-semibold">Fatura Fechada do ciclo</span>
+                </label>
+              )}
+
+              {editingTx.totalInstallments > 1 && (
+                <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setEditScope('single')}
+                    className={`min-h-[36px] rounded-lg border font-bold ${
+                      editScope === 'single'
+                        ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
+                        : 'border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    Só esta parcela
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditScope('future')}
+                    className={`min-h-[36px] rounded-lg border font-bold ${
+                      editScope === 'future'
+                        ? 'bg-[#0057B8]/12 border-[#0057B8]/40 text-[#0057B8] dark:text-[#3B82F6]'
+                        : 'border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    Esta e futuras abertas
+                  </button>
+                </div>
+              )}
+
+              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                Ciclos travados (ex.: fechamentos anteriores) nunca são alterados nem recebem log de reabertura.
+              </p>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={() => handleSaveCardEdit(false)}
+                className="w-full min-h-[42px] rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold"
+              >
+                Salvar alterações
+              </button>
+              {!editingTx.checked && (
+                <button
+                  type="button"
+                  onClick={() => handleSaveCardEdit(true)}
+                  className="w-full min-h-[42px] rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Salvar e Promover para Pago / Confirmado</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setEditingTx(null)}
+                className="w-full min-h-[38px] rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Delete Confirmation Modal */}
       {confirmDeleteTx && (

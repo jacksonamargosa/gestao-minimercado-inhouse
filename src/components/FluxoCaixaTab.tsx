@@ -44,6 +44,7 @@ import {
   type InterTransferStatus,
   type LocalFinanceDB,
   type MainTab,
+  type OfficialPaymentFilter,
   type ShoppbudTracker,
   type UserRole,
 } from '../types/finance';
@@ -78,6 +79,8 @@ import type { ThemeMode } from '../hooks/useTheme';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 import { BusinessAnalysisCard } from './BusinessAnalysisCard';
 import { CycleNavigationBar } from './CycleNavigationBar';
+import { FutureCashRadarCard } from './FutureCashRadarCard';
+import { GlobalFinanceSearch } from './GlobalFinanceSearch';
 import { HistoricalAnalyticsSection } from './HistoricalAnalyticsSection';
 
 export type FluxoViewMode = 'balanco' | 'entradas';
@@ -100,6 +103,12 @@ interface FluxoCaixaTabProps {
   onDeleteInterTransfer: (transferId: string) => void;
   onUpdateShoppbud: (tracker: ShoppbudTracker) => void;
   onNavigateTab: (tab: MainTab) => void;
+  onNavigateToSearchResult?: (
+    competencia: string,
+    tab: MainTab,
+    paymentFilter?: OfficialPaymentFilter
+  ) => void;
+  onOpenGlobalSearch?: () => void;
   onOpenAuditDrawer?: (section?: AuditDrawerSection) => void;
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
@@ -134,6 +143,8 @@ export function FluxoCaixaTab({
   onDeleteInterTransfer,
   onUpdateShoppbud,
   onNavigateTab,
+  onNavigateToSearchResult,
+  onOpenGlobalSearch,
   onOpenAuditDrawer,
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
@@ -920,6 +931,7 @@ export function FluxoCaixaTab({
             onChangeCashViewMode={setCashViewMode}
             onSaveHistoricalCycle={onSaveHistoricalCycle}
             onDeleteHistoricalCycle={onDeleteHistoricalCycle}
+            onOpenGlobalSearch={onOpenGlobalSearch}
           />
         </div>
 
@@ -1468,6 +1480,29 @@ export function FluxoCaixaTab({
       {/* ======================================================================== */}
       {mode === 'balanco' && (
         <>
+          {/* Global Search Bar across all cycles (Entradas, Compras/Custos, Faturas, Parcelas k/N, Recorrentes) */}
+          <GlobalFinanceSearch
+            db={db}
+            hideValues={hideValues}
+            variant="inline"
+            onNavigateToResult={(comp, tab, paymentFilter) => {
+              if (onNavigateToSearchResult) {
+                onNavigateToSearchResult(comp, tab, paymentFilter);
+              } else {
+                onChangeCompetencia(comp);
+                onNavigateTab(tab);
+              }
+            }}
+          />
+
+          {/* Future Cycle Cash Radar (Sobra / Fôlego do Ciclo for 2027-01+ / projected cycles) */}
+          <FutureCashRadarCard
+            db={db}
+            selectedCompetencia={selectedCompetencia}
+            hideValues={hideValues}
+            onNavigateTab={onNavigateTab}
+          />
+
           {/* Read-Only Fallback Banner for Historico_Fechamento Consolidated Cycles */}
           {isHistoricalFallback && histRec && (
             <div className="rounded-2xl p-3.5 border border-[#0057B8]/35 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
@@ -1977,15 +2012,14 @@ export function FluxoCaixaTab({
 
                 <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
                   <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                    Venda Bruta ({formatCompetenciaShort(selectedCompetencia)})
+                    Venda Bruta (Ref.{' '}
+                    {formatCompetenciaShort(addMonthsToCompetencia(selectedCompetencia, -1))})
                   </p>
                   <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                     {formatMoney(displayGrossSales, hideValues)}
                   </p>
                   <p className="text-[11px] num-value text-[#047857] dark:text-[#10B981]">
-                    {isHistoricalFallback
-                      ? `Inter: ${formatMoney(displayEntradasInter, hideValues)}`
-                      : `Disp.: ${formatMoney(interSummary.shoppbudReferenceNet, hideValues)}`}
+                    Fora do Líquido e 70/30
                   </p>
                 </div>
 

@@ -36,6 +36,7 @@ interface FullHistoryModalProps {
   onSelectCompetencia: (comp: string) => void;
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
+  onOpenGlobalSearch?: () => void;
   onClose: () => void;
 }
 
@@ -86,6 +87,7 @@ export function FullHistoryModal({
   onSelectCompetencia,
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
+  onOpenGlobalSearch,
   onClose,
 }: FullHistoryModalProps) {
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>('todos');
@@ -349,14 +351,30 @@ export function FullHistoryModal({
               Parceria 70/30: <strong>{PARTNERSHIP_START_COMPETENCIA}</strong>
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar histórico completo"
-            className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenGlobalSearch && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenGlobalSearch();
+                }}
+                className="min-h-[36px] px-3 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/35 bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD] text-xs font-bold inline-flex items-center gap-1.5 hover:bg-[#DBEAFE] dark:hover:bg-[#3B82F6]/25 transition-colors"
+                title="Buscar gastos e entradas em todos os ciclos"
+              >
+                <Search className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Buscar lançamentos</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar histórico completo"
+              className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Filters + Search */}
