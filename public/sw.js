@@ -1,4 +1,4 @@
-const CACHE_NAME = 'inhouse-pwa-v1';
+const CACHE_NAME = 'inhouse-pwa-v2';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -58,7 +58,28 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for same-origin static assets
+  // Network-first for scripts and stylesheets so fresh app updates show immediately
+  if (
+    request.destination === 'script' ||
+    request.destination === 'style' ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css')
+  ) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.ok && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+          }
+          return response;
+        })
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // Stale-while-revalidate for icons/images and other static assets
   event.respondWith(
     caches.match(request).then((cached) => {
       const networkFetch = fetch(request)

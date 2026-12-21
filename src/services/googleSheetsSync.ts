@@ -2855,9 +2855,20 @@ async function resolveHistoricoSheetMeta(
   return { title: exact.properties.title, sheetId: exact.properties.sheetId };
 }
 
+function columnIndexToA1(indexZeroBased: number): string {
+  let n = indexZeroBased + 1;
+  let col = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    col = String.fromCharCode(65 + rem) + col;
+    n = Math.floor((n - 1) / 26);
+  }
+  return col || 'A';
+}
+
 /**
  * Surgically updates (or inserts) a single cycle row in the `Historico_Fechamento` tab
- * of Google Sheets, keeping all other historical rows intact.
+ * of Google Sheets, keeping all other historical rows intact and respecting the sheet's header layout.
  */
 export async function upsertHistoricoFechamentoRowBackground(
   accessToken: string,
@@ -2871,14 +2882,41 @@ export async function upsertHistoricoFechamentoRowBackground(
 
   const existing = await googleFetch<{ values?: string[][] }>(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${escapedTab}!A1:R5000`
+      `${escapedTab}!A1:Z5000`
     )}`,
     accessToken
   );
   const rows = existing.values || [];
+  const headerRow = rows[0] || [];
+
+  const normHeader = (s: string) =>
+    (s || '')
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_');
+
+  const colIndexMap = new Map<string, number>();
+  headerRow.forEach((h, idx) => {
+    const k = normHeader(h);
+    if (k) colIndexMap.set(k, idx);
+  });
+
+  const hasRecognizedHeader =
+    colIndexMap.has('ciclo') ||
+    colIndexMap.has('total_entradas_inter') ||
+    colIndexMap.has('mes') ||
+    colIndexMap.has('competencia');
+
+  const cicloColIdx =
+    colIndexMap.get('ciclo') ??
+    colIndexMap.get('mes') ??
+    colIndexMap.get('competencia') ??
+    0;
 
   const split7030 = computePartnership7030Split(summary.ciclo, summary.liquidoTotal);
-  const rowValues: Array<string | number> = [
+  const canonicalRow: Array<string | number> = [
     summary.ciclo,
     summary.dataFechamento || '',
     summary.status || 'Aberto',
@@ -2899,20 +2937,94 @@ export async function upsertHistoricoFechamentoRowBackground(
     summary.observacoes || '',
   ];
 
-  // Find existing row index (skipping header row 0)
+  // Find existing row index (skipping header row 0 when recognized)
   let matchedRowIndex = -1;
-  for (let i = 1; i < rows.length; i += 1) {
-    if (normalizeCicloKeyForSheet(rows[i]?.[0] || '') === summary.ciclo) {
+  const startIdx = hasRecognizedHeader ? 1 : 0;
+  for (let i = startIdx; i < rows.length; i += 1) {
+    if (normalizeCicloKeyForSheet(rows[i]?.[cicloColIdx] || '') === summary.ciclo) {
       matchedRowIndex = i;
       break;
     }
   }
 
-  if (matchedRowIndex >= 1) {
+  let rowValues: Array<string | number> = canonicalRow;
+  if (hasRecognizedHeader) {
+    const existingRow = matchedRowIndex >= 0 ? rows[matchedRowIndex] || [] : [];
+    const width = Math.max(headerRow.length, existingRow.length, canonicalRow.length);
+    const merged: Array<string | number> = Array.from({ length: width }, (_, idx) =>
+      existingRow[idx] !== undefined ? existingRow[idx] : ''
+    );
+    const assignByKeys = (keys: string[], value: string | number, fallbackIdx: number) => {
+      for (const k of keys) {
+        const idx = colIndexMap.get(k);
+        if (idx !== undefined) {
+          merged[idx] = value;
+          return;
+        }
+      }
+      if (fallbackIdx < width) merged[fallbackIdx] = value;
+    };
+
+    assignByKeys(['ciclo', 'mes', 'competencia'], summary.ciclo, 0);
+    assignByKeys(['data_fechamento'], summary.dataFechamento || '', 1);
+    assignByKeys(['status', 'status_fechamento'], summary.status || 'Aberto', 2);
+    assignByKeys(
+      ['venda_bruta_ref_mes_ant', 'venda_bruta', 'vendas_brutas', 'faturamento_bruto'],
+      Number(summary.vendaBrutaRefMesAnt.toFixed(2)),
+      3
+    );
+    assignByKeys(
+      ['retencao_shoppbud_pct', 'retencao_pct', 'retencao_shoppbud'],
+      Number(summary.retencaoShoppbudPct.toFixed(2)),
+      4
+    );
+    assignByKeys(
+      ['entrada_shoppbud_inter', 'shoppbud_inter'],
+      Number(summary.entradaShoppbudInter.toFixed(2)),
+      5
+    );
+    assignByKeys(
+      ['entrada_pagbank_inter', 'pagbank_inter'],
+      Number(summary.entradaPagBankInter.toFixed(2)),
+      6
+    );
+    assignByKeys(
+      ['entrada_zeu_confirmada', 'zeu_inter'],
+      Number(summary.entradaZeuConfirmada.toFixed(2)),
+      7
+    );
+    assignByKeys(
+      ['total_entradas_inter', 'entradas_inter', 'total_entradas', 'entradas'],
+      Number(summary.totalEntradasInter.toFixed(2)),
+      8
+    );
+    assignByKeys(
+      ['total_compromissos', 'debitos', 'total_saidas', 'compromissos'],
+      Number(summary.totalCompromissos.toFixed(2)),
+      9
+    );
+    assignByKeys(['pago_no_ciclo'], Number(summary.pagoNoCiclo.toFixed(2)), 10);
+    assignByKeys(['pendente_no_ciclo'], Number(summary.pendenteNoCiclo.toFixed(2)), 11);
+    assignByKeys(
+      ['liquido_total', 'saldo_liquido', 'lucro_liquido', 'saldo'],
+      Number(summary.liquidoTotal.toFixed(2)),
+      12
+    );
+    assignByKeys(['retido_loja_70', 'loja_70'], split7030.retidoLoja70, 13);
+    assignByKeys(['repasse_evandro_30', 'evandro_30'], split7030.repasseEvandro30, 14);
+    assignByKeys(['adiantamentos_evandro'], Number(summary.adiantamentosEvandro.toFixed(2)), 15);
+    assignByKeys(['sem_distribuicao_deficit'], split7030.semDistribuicaoDeficit ? 'Sim' : 'Nao', 16);
+    assignByKeys(['observacoes', 'obs'], summary.observacoes || '', 17);
+    rowValues = merged;
+  }
+
+  const endCol = columnIndexToA1(rowValues.length - 1);
+
+  if (matchedRowIndex >= 0) {
     const rowNumber = matchedRowIndex + 1;
     await googleFetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-        `${escapedTab}!A${rowNumber}:R${rowNumber}`
+        `${escapedTab}!A${rowNumber}:${endCol}${rowNumber}`
       )}?valueInputOption=RAW`,
       accessToken,
       {
@@ -2926,7 +3038,7 @@ export async function upsertHistoricoFechamentoRowBackground(
   const nextRowNumber = Math.max(2, rows.length + 1);
   await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${escapedTab}!A${nextRowNumber}:R${nextRowNumber}`
+      `${escapedTab}!A${nextRowNumber}:${endCol}${nextRowNumber}`
     )}?valueInputOption=RAW`,
     accessToken,
     {
@@ -2952,16 +3064,35 @@ export async function deleteHistoricoFechamentoRowBackground(
   const escapedTab = `'${sheetMeta.title.replace(/'/g, "''")}'`;
   const existing = await googleFetch<{ values?: string[][] }>(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${escapedTab}!A1:B5000`
+      `${escapedTab}!A1:Z5000`
     )}`,
     accessToken
   );
   const rows = existing.values || [];
+  const headerRow = rows[0] || [];
+  const normHeader = (s: string) =>
+    (s || '')
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_');
 
-  // Collect all matching 0-based indices (excluding row 0 header) in descending order
+  let cicloColIdx = 0;
+  let hasRecognizedHeader = false;
+  headerRow.forEach((h, idx) => {
+    const k = normHeader(h);
+    if (k === 'ciclo' || k === 'mes' || k === 'competencia') {
+      cicloColIdx = idx;
+      hasRecognizedHeader = true;
+    }
+  });
+
+  // Collect all matching 0-based indices (excluding header row 0 when recognized) in descending order
   const matchingIndices: number[] = [];
-  for (let i = 1; i < rows.length; i += 1) {
-    if (normalizeCicloKeyForSheet(rows[i]?.[0] || '') === ciclo) {
+  const startIdx = hasRecognizedHeader ? 1 : 0;
+  for (let i = startIdx; i < rows.length; i += 1) {
+    if (normalizeCicloKeyForSheet(rows[i]?.[cicloColIdx] || '') === ciclo) {
       matchingIndices.push(i);
     }
   }

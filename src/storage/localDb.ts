@@ -5029,17 +5029,30 @@ export function getConsolidatedHistoricalSeries(db: LocalFinanceDB): HistoricalC
     let retencaoPct = 0;
     let status = 'Aberto';
 
-    if (fallback.isHistoricalConsolidatedFallback && fallback.record) {
-      const r = fallback.record;
+    const manualEditedRecord =
+      db.historicoFechamento?.[comp]?.source === 'manual_history_edit'
+        ? db.historicoFechamento[comp]
+        : null;
+
+    if (
+      manualEditedRecord ||
+      (fallback.isHistoricalConsolidatedFallback && fallback.record)
+    ) {
+      const r = (manualEditedRecord || fallback.record)!;
       vendaBruta = r.vendaBrutaRefMesAnt;
       entradasInter = r.totalEntradasInter;
       debitos = r.totalCompromissos;
       saldoLiquido = r.liquidoTotal;
       const rule7030 = computePartnership7030Split(comp, saldoLiquido);
       if (rule7030.isPartnership && saldoLiquido > 0) {
-        const hasStoredSplit = r.retidoLoja70 > 0 || r.repasseEvandro30 > 0;
-        retidoLoja70 = hasStoredSplit ? r.retidoLoja70 : rule7030.retidoLoja70;
-        repasseEvandro30 = hasStoredSplit ? r.repasseEvandro30 : rule7030.repasseEvandro30;
+        if (manualEditedRecord) {
+          retidoLoja70 = rule7030.retidoLoja70;
+          repasseEvandro30 = rule7030.repasseEvandro30;
+        } else {
+          const hasStoredSplit = r.retidoLoja70 > 0 || r.repasseEvandro30 > 0;
+          retidoLoja70 = hasStoredSplit ? r.retidoLoja70 : rule7030.retidoLoja70;
+          repasseEvandro30 = hasStoredSplit ? r.repasseEvandro30 : rule7030.repasseEvandro30;
+        }
       } else {
         retidoLoja70 = 0;
         repasseEvandro30 = 0;

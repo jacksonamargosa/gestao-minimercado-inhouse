@@ -250,7 +250,7 @@ export function FullHistoryModal({
         adiantamentosEvandro: existing?.adiantamentosEvandro ?? 0,
         semDistribuicaoDeficit: split.semDistribuicaoDeficit,
         observacoes: editObservacoes.trim() || undefined,
-        source: existing?.source || 'sheets_historico',
+        source: 'manual_history_edit',
       };
 
       await onSaveHistoricalCycle(updated);
@@ -443,15 +443,19 @@ export function FullHistoryModal({
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 z-10 bg-[#F1F5F9] dark:bg-[#0F172A] text-[10px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
                 <tr>
-                  <th className="px-4 py-2.5">Ciclo</th>
-                  <th className="px-3 py-2.5">Fase</th>
-                  <th className="px-3 py-2.5 text-right">Venda Bruta</th>
-                  <th className="px-3 py-2.5 text-right">Entradas Inter</th>
-                  <th className="px-3 py-2.5 text-right">Débitos</th>
-                  <th className="px-3 py-2.5 text-right">Saldo Líquido</th>
-                  <th className="px-3 py-2.5 text-right">Repasse 30%</th>
-                  <th className="px-3 py-2.5 text-right">Status / Modo</th>
-                  {canManageHistory && <th className="px-4 py-2.5 text-right">Ações</th>}
+                  <th className="px-3 py-2.5">Ciclo</th>
+                  <th className="px-2.5 py-2.5">Fase</th>
+                  <th className="px-2.5 py-2.5 text-right">Venda Bruta</th>
+                  <th className="px-2.5 py-2.5 text-right">Entradas Inter</th>
+                  <th className="px-2.5 py-2.5 text-right">Débitos</th>
+                  <th className="px-2.5 py-2.5 text-right">Saldo Líquido</th>
+                  <th className="px-2.5 py-2.5 text-right">Repasse 30%</th>
+                  <th className="px-2.5 py-2.5 text-right">Status / Modo</th>
+                  {canManageHistory && (
+                    <th className="sticky right-0 z-20 px-3 py-2.5 text-right bg-[#F1F5F9] dark:bg-[#0F172A] border-l border-[#E2E8F0] dark:border-[#243044] shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]">
+                      Ações
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
@@ -537,7 +541,11 @@ export function FullHistoryModal({
                       </td>
                       {canManageHistory && (
                         <td
-                          className="px-4 py-2 text-right whitespace-nowrap"
+                          className={`sticky right-0 z-10 px-3 py-2 text-right whitespace-nowrap border-l border-[#E2E8F0] dark:border-[#243044] shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] ${
+                            isActive
+                              ? 'bg-[#EFF6FF] dark:bg-[#192844]'
+                              : 'bg-white dark:bg-[#141B29]'
+                          }`}
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center justify-end gap-1">
@@ -549,7 +557,7 @@ export function FullHistoryModal({
                                 e.stopPropagation();
                                 openEditModal(pt);
                               }}
-                              className="p-1.5 rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#0057B8] dark:hover:text-[#3B82F6] hover:bg-[#EFF6FF] dark:hover:bg-[#3B82F6]/15 transition-colors"
+                              className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#0057B8] dark:hover:text-[#3B82F6] hover:bg-[#EFF6FF] dark:hover:bg-[#3B82F6]/15 transition-colors"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
@@ -561,7 +569,7 @@ export function FullHistoryModal({
                                 e.stopPropagation();
                                 openDeleteModal(pt);
                               }}
-                              className="p-1.5 rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#B91C1C] dark:hover:text-[#EF4444] hover:bg-[#FEE2E2]/70 dark:hover:bg-[#EF4444]/15 transition-colors"
+                              className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#B91C1C] dark:hover:text-[#EF4444] hover:bg-[#FEE2E2]/70 dark:hover:bg-[#EF4444]/15 transition-colors"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -867,6 +875,12 @@ export function FullHistoryModal({
                   <strong>Historico_Fechamento</strong> do Google Sheets (mantendo todos os outros
                   ciclos intactos).
                 </p>
+                {!deletingPoint.isHistoricalFallback && (
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-1">
+                    Obs.: lançamentos detalhados de cartões/entradas desse mês não são apagados —
+                    apenas o consolidado histórico.
+                  </p>
+                )}
               </div>
             </div>
 

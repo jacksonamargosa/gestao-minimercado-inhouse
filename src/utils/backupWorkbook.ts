@@ -145,15 +145,28 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
     const hasDetailedEntradas = (db.interTransfers || []).some((t) => t.competencia === ciclo);
     const rec = db.monthlyClosings?.[ciclo];
 
-    // Preserve historical consolidated record intact when no individual entries exist for that cycle
-    if (histRec && !hasDetailedSaidas && !hasDetailedEntradas) {
+    // Preserve historical consolidated record intact when no individual entries exist or manually edited in Full History
+    if (
+      histRec &&
+      (histRec.source === 'manual_history_edit' || (!hasDetailedSaidas && !hasDetailedEntradas))
+    ) {
       const split7030 = computePartnership7030Split(ciclo, histRec.liquidoTotal);
-      const retido70 = split7030.isPartnership && histRec.liquidoTotal > 0
-        ? (histRec.retidoLoja70 > 0 || histRec.repasseEvandro30 > 0 ? histRec.retidoLoja70 : split7030.retidoLoja70)
-        : 0;
-      const repasse30 = split7030.isPartnership && histRec.liquidoTotal > 0
-        ? (histRec.retidoLoja70 > 0 || histRec.repasseEvandro30 > 0 ? histRec.repasseEvandro30 : split7030.repasseEvandro30)
-        : 0;
+      const retido70 =
+        split7030.isPartnership && histRec.liquidoTotal > 0
+          ? histRec.source === 'manual_history_edit'
+            ? split7030.retidoLoja70
+            : histRec.retidoLoja70 > 0 || histRec.repasseEvandro30 > 0
+              ? histRec.retidoLoja70
+              : split7030.retidoLoja70
+          : 0;
+      const repasse30 =
+        split7030.isPartnership && histRec.liquidoTotal > 0
+          ? histRec.source === 'manual_history_edit'
+            ? split7030.repasseEvandro30
+            : histRec.retidoLoja70 > 0 || histRec.repasseEvandro30 > 0
+              ? histRec.repasseEvandro30
+              : split7030.repasseEvandro30
+          : 0;
       historicoRows.push([
         ciclo,
         histRec.dataFechamento || (rec?.closedAt ? rec.closedAt.slice(0, 10) : ''),
