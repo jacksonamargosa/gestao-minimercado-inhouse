@@ -75,6 +75,8 @@ interface FechamentoConfigTabProps {
   onToggleCycleLock: (competencia: string, lock: boolean, reason?: string) => void;
   onUpdateTolerance: (toleranceBRL: number) => void;
   onTrashDuplicate: (txId: string) => void;
+  onBulkTrashDuplicates: (txIds: string[], competencia: string) => void;
+  onIgnoreDuplicatePairs: (pairIds: string[], competencia: string) => void;
   onSaveCategories: (categories: CategoryConfig[]) => void;
   onMigrateAndSaveCategories: (params: {
     sourceCategory: string;
@@ -120,6 +122,8 @@ export function FechamentoConfigTab({
   onToggleCycleLock,
   onUpdateTolerance,
   onTrashDuplicate,
+  onBulkTrashDuplicates,
+  onIgnoreDuplicatePairs,
   onSaveCategories,
   onMigrateAndSaveCategories,
   onOpenSyncModal,
@@ -155,15 +159,75 @@ export function FechamentoConfigTab({
   );
   const toleranceBRL = useMemo(() => getReconciliationToleranceBRL(db), [db]);
 
-  // Audit suspected duplicates within the cycle before closing (respecting configurable cent tolerance)
+  // Audit suspected duplicates within the cycle before closing (exact key: Cartão + Data exata + Valor exato + Parcela)
   const cycleTxs = useMemo(
     () => getEffectiveTransactionsForCompetencia(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
   const cycleDuplicatePairs = useMemo(
-    () => findCycleDuplicatePairs(cycleTxs, toleranceBRL),
-    [cycleTxs, toleranceBRL]
+    () => findCycleDuplicatePairs(cycleTxs, db.ignoredDuplicatePairs),
+    [cycleTxs, db.ignoredDuplicatePairs]
   );
+  const [selectedDuplicatePairIds, setSelectedDuplicatePairIds] = useState<string[]>([]);
+
+  // Keep selected duplicate IDs synced with currently visible pairs / cycle switches
+  useEffect(() => {
+    const validIds = new Set(cycleDuplicatePairs.map((p) => p.id));
+    setSelectedDuplicatePairIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [cycleDuplicatePairs, selectedCompetencia]);
+
+  const allDuplicatesSelected =
+    cycleDuplicatePairs.length > 0 &&
+    selectedDuplicatePairIds.length === cycleDuplicatePairs.length;
+
+  const toggleSelectAllDuplicates = () => {
+    if (cycleLocked) return;
+    if (allDuplicatesSelected) {
+      setSelectedDuplicatePairIds([]);
+    } else {
+      setSelectedDuplicatePairIds(cycleDuplicatePairs.map((p) => p.id));
+    }
+  };
+
+  const toggleSelectDuplicatePair = (pairId: string) => {
+    if (cycleLocked) return;
+    setSelectedDuplicatePairIds((prev) =>
+      prev.includes(pairId) ? prev.filter((id) => id !== pairId) : [...prev, pairId]
+    );
+  };
+
+  const handleBatchRemoveSelectedDuplicates = () => {
+    if (cycleLocked) {
+      onNotify(
+        `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está fechado. Reabra com motivo antes de remover cópias.`,
+        'warning'
+      );
+      return;
+    }
+    const selectedSet = new Set(selectedDuplicatePairIds);
+    const txIds = cycleDuplicatePairs
+      .filter((p) => selectedSet.has(p.id))
+      .map((p) => p.incomingTx.id);
+    if (txIds.length === 0) return;
+    onBulkTrashDuplicates(txIds, selectedCompetencia);
+    setSelectedDuplicatePairIds([]);
+  };
+
+  const handleBatchIgnoreSelectedDuplicates = () => {
+    if (cycleLocked) {
+      onNotify(
+        `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está fechado. Reabra com motivo antes de ignorar suspeitas.`,
+        'warning'
+      );
+      return;
+    }
+    if (selectedDuplicatePairIds.length === 0) return;
+    onIgnoreDuplicatePairs(selectedDuplicatePairIds, selectedCompetencia);
+    setSelectedDuplicatePairIds([]);
+  };
 
   const [grossInput, setGrossInput] = useState('');
   const [pwaInhouseInput, setPwaInhouseInput] = useState('');
@@ -570,55 +634,136 @@ export function FechamentoConfigTab({
       {/* Anti-Duplicity Audit Before Closing */}
       {cycleDuplicatePairs.length > 0 && (
         <section className="print:hidden rounded-2xl border-2 border-[#B45309]/50 dark:border-[#F59E0B]/50 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 p-4 space-y-3">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-5 h-5 text-[#B45309] dark:text-[#F59E0B] shrink-0 mt-0.5" />
-            <div>
-              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Conferência Anti-Duplicidade — {cycleDuplicatePairs.length} suspeita(s) no ciclo
-              </h2>
-              <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                Revise os pares abaixo (mesma data ±1 dia, valor e meio) antes de fechar e travar o
-                ciclo.
-              </p>
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-[#B45309] dark:text-[#F59E0B] shrink-0 mt-0.5" />
+              <div>
+                <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Conferência Anti-Duplicidade — {cycleDuplicatePairs.length} suspeita(s) no ciclo
+                </h2>
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                  Revise os pares abaixo pela chave exata (Cartão + Data exata + Valor exato +
+                  Parcela) antes de fechar e travar o ciclo.
+                </p>
+              </div>
             </div>
+
+            <label
+              className={`inline-flex items-center gap-2 text-xs font-semibold px-3 py-2 rounded-xl bg-white/85 dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shrink-0 select-none ${
+                cycleLocked
+                  ? 'opacity-50 cursor-not-allowed text-[#64748B]'
+                  : 'cursor-pointer text-[#0F172A] dark:text-[#F8FAFC]'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={allDuplicatesSelected}
+                disabled={cycleLocked}
+                onChange={toggleSelectAllDuplicates}
+                className="w-4 h-4 rounded accent-[#0057B8]"
+              />
+              <span>Selecionar todos</span>
+            </label>
           </div>
 
-          <div className="space-y-2">
-            {cycleDuplicatePairs.map((pair) => (
-              <div
-                key={pair.id}
-                className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
-              >
-                <div className="space-y-0.5 min-w-0">
-                  <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                    {pair.incomingTx.description} — {formatMoney(pair.incomingTx.amount, hideValues)}
-                  </p>
-                  <p className="text-[#475569] dark:text-[#94A3B8]">
-                    {formatISOToBR(pair.incomingTx.purchaseDate)} ·{' '}
-                    {getPaymentChannelLabel(pair.incomingTx)} · Cópia similar: "
-                    {pair.existingTx.description}" ({formatISOToBR(pair.existingTx.purchaseDate)})
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onTrashDuplicate(pair.existingTx.id)}
-                    className="min-h-[38px] px-3 rounded-xl border border-[#047857]/40 dark:border-[#10B981]/40 text-[#047857] dark:text-[#10B981] font-semibold inline-flex items-center gap-1.5 hover:bg-[#047857]/10 transition-colors"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Manter este e remover cópia</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onTrashDuplicate(pair.incomingTx.id)}
-                    className="min-h-[38px] px-3 rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] font-semibold inline-flex items-center gap-1.5 hover:bg-[#B91C1C]/10 transition-colors"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Remover duplicata</span>
-                  </button>
-                </div>
+          {cycleLocked && (
+            <div className="rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#B45309]/35 px-3 py-2 text-xs font-semibold text-[#92400E] dark:text-[#FCD34D] flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Ciclo fechado: reabra o ciclo com motivo antes de remover cópias ou ignorar
+                suspeitas.
+              </span>
+            </div>
+          )}
+
+          {selectedDuplicatePairIds.length > 0 && !cycleLocked && (
+            <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/35 dark:border-[#3B82F6]/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-xs">
+              <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC] num-value">
+                {selectedDuplicatePairIds.length} suspeita(s) selecionada(s)
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleBatchRemoveSelectedDuplicates}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] dark:bg-[#EF4444] text-white font-semibold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Remover cópias selecionadas ({selectedDuplicatePairIds.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBatchIgnoreSelectedDuplicates}
+                  className="min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] font-semibold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Ignorar selecionados ({selectedDuplicatePairIds.length})</span>
+                </button>
               </div>
-            ))}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {cycleDuplicatePairs.map((pair) => {
+              const isSelected = selectedDuplicatePairIds.includes(pair.id);
+              const parcelaLabel = `${Math.max(1, pair.incomingTx.installmentNumber || 1)}/${Math.max(1, pair.incomingTx.totalInstallments || 1)}`;
+              return (
+                <div
+                  key={pair.id}
+                  className={`rounded-xl bg-white dark:bg-[#141B29] border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs transition-colors ${
+                    isSelected
+                      ? 'border-[#0057B8] dark:border-[#3B82F6] ring-1 ring-[#0057B8]/25'
+                      : 'border-[#E2E8F0] dark:border-[#243044]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      disabled={cycleLocked}
+                      onChange={() => toggleSelectDuplicatePair(pair.id)}
+                      aria-label={`Selecionar suspeita ${pair.incomingTx.description}`}
+                      className="mt-0.5 w-4 h-4 rounded accent-[#0057B8] shrink-0 disabled:opacity-50"
+                    />
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                        {pair.existingTx.description} —{' '}
+                        <span className="num-value">
+                          {formatMoney(pair.existingTx.amount, hideValues)}
+                        </span>
+                      </p>
+                      <p className="text-[#475569] dark:text-[#94A3B8]">
+                        {getPaymentChannelLabel(pair.existingTx)} · Data exata{' '}
+                        <span className="num-value">
+                          {formatISOToBR(pair.existingTx.purchaseDate)}
+                        </span>{' '}
+                        · Parcela <span className="num-value">{parcelaLabel}</span> · Cópia: &ldquo;
+                        {pair.incomingTx.description}&rdquo;
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-6 sm:pl-0">
+                    <button
+                      type="button"
+                      disabled={cycleLocked}
+                      onClick={() => onTrashDuplicate(pair.incomingTx.id)}
+                      className="min-h-[38px] px-3 rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] font-semibold inline-flex items-center gap-1.5 hover:bg-[#B91C1C]/10 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remover cópia</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cycleLocked}
+                      onClick={() => onIgnoreDuplicatePairs([pair.id], selectedCompetencia)}
+                      className="min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#94A3B8] font-semibold inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Ignorar</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

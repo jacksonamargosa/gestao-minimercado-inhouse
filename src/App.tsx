@@ -1221,6 +1221,13 @@ export default function App() {
     const actor = session?.email || 'master';
     const target = dbRef.current.transactions.find((t) => t.id === txId);
     if (!target) return;
+    if (isCycleLocked(dbRef.current, target.competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(target.competencia)} está fechado. Reabra o ciclo com motivo antes de remover cópias.`,
+        'warning'
+      );
+      return;
+    }
     setDb((prev) => {
       const trashItem: TrashItem = {
         id: generateId('TRASH'),
@@ -1239,7 +1246,79 @@ export default function App() {
         `Duplicata removida: ${target.description}`
       );
     });
-    notify(`Duplicidade "${target.description}" movida para a Lixeira.`);
+    notify(`Cópia "${target.description}" movida para a Lixeira.`);
+  };
+
+  const handleBulkTrashDuplicates = (txIds: string[], competencia: string) => {
+    if (accessStatus.role !== 'master' || txIds.length === 0) return;
+    if (isCycleLocked(dbRef.current, competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(competencia)} está fechado. Reabra o ciclo com motivo antes de remover cópias.`,
+        'warning'
+      );
+      return;
+    }
+    const actor = session?.email || 'master';
+    const idSet = new Set(txIds);
+    const targets = dbRef.current.transactions.filter(
+      (t) => idSet.has(t.id) && !isCycleLocked(dbRef.current, t.competencia)
+    );
+    if (targets.length === 0) return;
+    const removedSet = new Set(targets.map((t) => t.id));
+    const nowIso = new Date().toISOString();
+    setDb((prev) => {
+      const trashItems: TrashItem[] = targets.map((t) => ({
+        id: generateId('TRASH'),
+        deletedAt: nowIso,
+        deletedBy: actor,
+        original: t,
+      }));
+      const next: LocalFinanceDB = {
+        ...prev,
+        transactions: prev.transactions.filter((t) => !removedSet.has(t.id)),
+        trash: [...trashItems, ...prev.trash].slice(0, 300),
+      };
+      return enqueuePendingSync(
+        appendAuditLog(
+          next,
+          actor,
+          'Duplicidades removidas em lote',
+          `${targets.length} cópia(s) movida(s) para a Lixeira (${competencia})`
+        ),
+        'tx',
+        `Lote anti-duplicidade: ${targets.length} cópia(s) removida(s)`
+      );
+    });
+    notify(`${targets.length} cópia(s) duplicada(s) movida(s) para a Lixeira.`);
+  };
+
+  const handleIgnoreDuplicatePairs = (pairIds: string[], competencia: string) => {
+    if (accessStatus.role !== 'master' || pairIds.length === 0) return;
+    if (isCycleLocked(dbRef.current, competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(competencia)} está fechado. Reabra o ciclo com motivo antes de alterar a conferência anti-duplicidade.`,
+        'warning'
+      );
+      return;
+    }
+    const actor = session?.email || 'master';
+    setDb((prev) => {
+      const merged = Array.from(new Set([...(prev.ignoredDuplicatePairs || []), ...pairIds]));
+      return appendAuditLog(
+        {
+          ...prev,
+          ignoredDuplicatePairs: merged,
+        },
+        actor,
+        'Duplicidade ignorada',
+        `${pairIds.length} suspeita(s) marcada(s) como não duplicada(s) em ${competencia}`
+      );
+    });
+    notify(
+      pairIds.length === 1
+        ? 'Suspeita ignorada (marcada como não duplicada).'
+        : `${pairIds.length} suspeitas ignoradas (marcadas como não duplicadas).`
+    );
   };
 
   const handleSaveClosing = (record: MonthlyClosingRecord) => {
@@ -3058,6 +3137,8 @@ export default function App() {
             onToggleCycleLock={handleToggleCycleLock}
             onUpdateTolerance={handleUpdateReconciliationTolerance}
             onTrashDuplicate={handleTrashDuplicate}
+            onBulkTrashDuplicates={handleBulkTrashDuplicates}
+            onIgnoreDuplicatePairs={handleIgnoreDuplicatePairs}
             onSaveCategories={handleSaveCategories}
             onMigrateAndSaveCategories={handleMigrateAndSaveCategories}
             onOpenSyncModal={handleOpenSyncModal}

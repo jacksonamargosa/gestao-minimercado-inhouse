@@ -501,6 +501,7 @@ export interface LocalFinanceDB {
   cardQuickSuggestions: string[];
   hasSeenGuideByEmail: Record<string, boolean>;
   reconciliationToleranceBRL?: number; // Tolerância configurável em centavos (padrão R$ 0,05)
+  ignoredDuplicatePairs?: string[]; // Pares marcados como "Ignorar" na Conferência Anti-Duplicidade
   sheetsMeta: SheetsSyncMetadata;
 }
 

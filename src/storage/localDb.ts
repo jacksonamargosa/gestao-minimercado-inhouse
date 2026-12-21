@@ -352,6 +352,7 @@ export function createInitialDB(): LocalFinanceDB {
     cardQuickSuggestions: [...DEFAULT_CARD_QUICK_SUGGESTIONS],
     hasSeenGuideByEmail: {},
     reconciliationToleranceBRL: DEFAULT_RECONCILIATION_TOLERANCE_BRL,
+    ignoredDuplicatePairs: [],
     sheetsMeta: {},
   };
 }
@@ -685,6 +686,9 @@ export function loadLocalDB(): LocalFinanceDB {
       reconciliationToleranceBRL: normalizeReconciliationToleranceBRL(
         parsed.reconciliationToleranceBRL
       ),
+      ignoredDuplicatePairs: Array.isArray(parsed.ignoredDuplicatePairs)
+        ? parsed.ignoredDuplicatePairs.filter((x): x is string => typeof x === 'string')
+        : [],
       sheetsMeta:
         parsed.sheetsMeta && typeof parsed.sheetsMeta === 'object' ? parsed.sheetsMeta : {},
     };
@@ -4122,21 +4126,58 @@ export function findPotentialDuplicates(
 }
 
 /**
- * Finds suspected duplicate pairs already inside a cycle (for closing audit).
+ * Finds suspected duplicate pairs already inside a cycle (for closing audit)
+ * using the exact key: Cartão/Meio + Data exata + Valor exato + Parcela.
  */
 export function findCycleDuplicatePairs(
   txs: FinanceTransaction[],
-  toleranceBRL = DEFAULT_RECONCILIATION_TOLERANCE_BRL
+  ignoredPairIds?: string[]
 ): DuplicateConflictPair[] {
-  const seen: FinanceTransaction[] = [];
-  const pairs: DuplicateConflictPair[] = [];
+  const ignoredSet = new Set(ignoredPairIds || []);
+  const groups = new Map<string, FinanceTransaction[]>();
+
   for (const tx of txs) {
-    const found = findPotentialDuplicates(seen, [tx], toleranceBRL);
-    if (found.length > 0) {
-      pairs.push(found[0]);
-    }
-    seen.push(tx);
+    if (tx.id.startsWith('REC_')) continue;
+    const exactKey = buildExactAntiDuplicateKey({
+      cardName: getPaymentChannelLabel(tx),
+      purchaseDate: tx.purchaseDate || tx.dueDate || '',
+      amount: tx.amount,
+      installmentNumber: tx.installmentNumber,
+      totalInstallments: tx.totalInstallments,
+    });
+    const list = groups.get(exactKey) || [];
+    list.push(tx);
+    groups.set(exactKey, list);
   }
+
+  const pairs: DuplicateConflictPair[] = [];
+  for (const [, group] of groups.entries()) {
+    if (group.length < 2) continue;
+    // Prefer keeping the checked (paid) entry as primary; otherwise first entry by ID
+    const sorted = [...group].sort((a, b) => {
+      if (a.checked !== b.checked) return a.checked ? -1 : 1;
+      return a.id.localeCompare(b.id);
+    });
+    const primary = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      const copy = sorted[i];
+      const canonicalPairId = [primary.id, copy.id].sort().join('__');
+      if (ignoredSet.has(canonicalPairId)) continue;
+      const instLabel = `${Math.max(1, copy.installmentNumber || 1)}/${Math.max(1, copy.totalInstallments || 1)}`;
+      pairs.push({
+        id: canonicalPairId,
+        existingTx: primary,
+        incomingTx: copy,
+        reasons: [
+          `Cartão/Meio: ${getPaymentChannelLabel(copy)}`,
+          `Data exata: ${copy.purchaseDate || copy.dueDate || ''}`,
+          'Valor exato',
+          `Parcela ${instLabel}`,
+        ],
+      });
+    }
+  }
+
   return pairs;
 }
 
