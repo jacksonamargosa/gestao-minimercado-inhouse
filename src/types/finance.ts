@@ -173,7 +173,7 @@ export interface DuplicateConflictPair {
   reasons: string[];
 }
 
-export type MainTab = 'fluxo' | 'cartoes' | 'boletos_pix' | 'fechamento';
+export type MainTab = 'balanco' | 'entradas' | 'compras_custos' | 'fechamento';
 export type DisplayMode = 'auto' | 'compact' | 'wide';
 
 export type ConferenceFilter = string;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import {
   AlertTriangle,
+  ArrowDownLeft,
   Calculator,
   Clock,
   CloudDownload,
@@ -8,11 +9,11 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileSearch,
   HelpCircle,
   Loader2,
   Menu,
   Moon,
-  Receipt,
   RefreshCw,
   Settings,
   Shield,
@@ -88,10 +89,10 @@ import {
   saveLocalDB,
 } from './storage/localDb';
 import { SignedOutScreen } from './components/SignedOutScreen';
-import { FluxoCaixaTab, type FluxoSubView } from './components/FluxoCaixaTab';
-import { FaturasCartoesTab } from './components/FaturasCartoesTab';
-import { BoletosPixTab } from './components/BoletosPixTab';
+import { FluxoCaixaTab } from './components/FluxoCaixaTab';
+import { ComprasCustosTab } from './components/ComprasCustosTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
+import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
 import { DuplicateConflictModal, TransferDuplicateModal } from './components/DuplicateConflictModal';
 import { GuideModal } from './components/GuideModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -123,32 +124,32 @@ const BASE_TABS: Array<{
   masterOnly?: boolean;
 }> = [
   {
-    id: 'fluxo',
-    label: 'Fluxo de Caixa',
+    id: 'balanco',
+    label: 'Balanço',
     userLabel: 'Teto de Compras',
-    shortLabel: 'Fluxo',
+    shortLabel: 'Balanço',
     icon: Wallet,
   },
   {
-    id: 'cartoes',
-    label: 'Faturas dos Cartões',
-    userLabel: 'Cartões',
-    shortLabel: 'Cartões',
-    icon: CreditCard,
+    id: 'entradas',
+    label: 'Entradas',
+    userLabel: 'Entradas',
+    shortLabel: 'Entradas',
+    icon: ArrowDownLeft,
+    masterOnly: true,
   },
   {
-    id: 'boletos_pix',
-    label: 'Boletos e Pix',
-    userLabel: 'Boletos e Pix',
-    shortLabel: 'Boletos',
-    icon: Receipt,
-    masterOnly: true,
+    id: 'compras_custos',
+    label: 'Compras / Custos',
+    userLabel: 'Cartões',
+    shortLabel: 'Compras',
+    icon: CreditCard,
   },
   {
     id: 'fechamento',
     label: 'Fechamento',
     userLabel: 'Fechamento',
-    shortLabel: 'Fechamento',
+    shortLabel: 'Fechar',
     icon: Calculator,
     masterOnly: true,
   },
@@ -264,11 +265,12 @@ export default function App() {
     };
   }, []);
 
-  // Navigation & UI state (4 streamlined tabs: Fluxo de Caixa, Faturas dos Cartões, Boletos e Pix, Fechamento)
-  const [activeTab, setActiveTab] = useState<MainTab>('fluxo');
-  const [fluxoSubView, setFluxoSubView] = useState<FluxoSubView>('resumo');
+  // Navigation & UI state (4 intuitive tabs: Balanço, Entradas, Compras / Custos, Fechamento)
+  const [activeTab, setActiveTab] = useState<MainTab>('balanco');
   const [selectedCompetencia, setSelectedCompetencia] = useState<string>(getCurrentCompetencia);
   const [selectedPaymentFilter, setSelectedPaymentFilter] = useState<OfficialPaymentFilter>('Todos');
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+  const [auditDrawerSection, setAuditDrawerSection] = useState<AuditDrawerSection>('checkpoint');
   const [pendingDuplicateBatch, setPendingDuplicateBatch] = useState<PendingDuplicateBatch | null>(
     null
   );
@@ -284,6 +286,11 @@ export default function App() {
   const [justResetCache, setJustResetCache] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [toastTone, setToastTone] = useState<'success' | 'warning'>('success');
+
+  const openAuditDrawer = useCallback((section: AuditDrawerSection = 'checkpoint') => {
+    setAuditDrawerSection(section);
+    setAuditDrawerOpen(true);
+  }, []);
 
   const notify = useCallback((msg: string, tone: 'success' | 'warning' = 'success') => {
     setToastTone(tone);
@@ -387,17 +394,20 @@ export default function App() {
     [effectiveRole]
   );
 
-  // Immediately bounce away from Master-only tabs (Boletos e Pix, Fechamento) in Usuário mode
+  // Immediately bounce away from Master-only tabs (Entradas, Fechamento) and close Audit Drawer in Usuário mode
   useEffect(() => {
     if (effectiveRole !== 'master') {
-      if (activeTab === 'fechamento' || activeTab === 'boletos_pix') {
-        setActiveTab('fluxo');
+      if (activeTab === 'fechamento' || activeTab === 'entradas') {
+        setActiveTab('balanco');
       }
       if (selectedPaymentFilter === 'Boletos e Pix') {
         setSelectedPaymentFilter('Todos');
       }
+      if (auditDrawerOpen) {
+        setAuditDrawerOpen(false);
+      }
     }
-  }, [effectiveRole, activeTab, selectedPaymentFilter]);
+  }, [effectiveRole, activeTab, selectedPaymentFilter, auditDrawerOpen]);
 
   // Non-destructive auto-provision + initial read from Google Sheets when token is ready
   useEffect(() => {
@@ -576,8 +586,8 @@ export default function App() {
     setSyncModalOpen(false);
     setPendingDuplicateBatch(null);
     setPendingTransferConflict(null);
-    setActiveTab('fluxo');
-    setFluxoSubView('resumo');
+    setActiveTab('balanco');
+    setAuditDrawerOpen(false);
     silentRefreshAttemptedRef.current = false;
   };
 
@@ -2094,7 +2104,8 @@ export default function App() {
       );
       return;
     }
-    setActiveTab('cartoes');
+    setSelectedPaymentFilter((prev) => (prev === 'Boletos e Pix' ? 'Todos' : prev));
+    setActiveTab('compras_custos');
     setInvoiceImportSignal((n) => n + 1);
   }, [effectiveRole, selectedCompetencia, notify]);
 
@@ -2736,19 +2747,21 @@ export default function App() {
             {effectiveRole === 'master' ? (
               <button
                 type="button"
-                onClick={handleOpenSyncModal}
-                className="relative min-h-[40px] min-w-[40px] px-2 flex items-center justify-center gap-1 rounded-xl text-[#047857] dark:text-[#10B981] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors shrink-0"
-                title={syncStatusTitle}
-                aria-label="Sincronizar com Google Sheets"
+                onClick={() => openAuditDrawer(!accessToken || pendingSyncCount > 0 ? 'oauth' : 'checkpoint')}
+                className="relative min-h-[38px] px-2.5 py-1.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                title={`Detalhes / Auditoria (Checkpoint, OAuth e Logs) · ${syncStatusTitle}`}
+                aria-label="Abrir Detalhes e Auditoria"
               >
-                <RefreshCw className={`w-[18px] h-[18px] ${isSyncing ? 'animate-spin' : ''}`} />
+                <FileSearch className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+                <span className="hidden lg:inline">Auditoria</span>
                 {pendingSyncCount > 0 ? (
                   <span className="text-[10px] font-bold num-value px-1.5 py-0.5 rounded-md bg-[#B45309]/15 dark:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#F59E0B]">
                     {pendingSyncCount}
                   </span>
                 ) : (
                   <span
-                    className={`absolute top-2 right-2 w-2 h-2 rounded-full ring-2 ring-white dark:ring-[#141B29] ${syncDotClass}`}
+                    className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`}
+                    aria-hidden="true"
                   />
                 )}
               </button>
@@ -2867,16 +2880,15 @@ export default function App() {
                   className="min-h-[34px] px-2.5 rounded-lg border border-[#047857]/40 dark:border-[#10B981]/40 bg-white/80 dark:bg-[#141B29] text-[#047857] dark:text-[#10B981] text-xs font-bold inline-flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Backup em 1 clique</span>
+                  <span>Backup 1 clique</span>
                 </button>
                 <button
                   type="button"
-                  disabled={!isOnline || isSyncing}
-                  onClick={handleOpenSyncModal}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                  onClick={() => openAuditDrawer('oauth')}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>{!accessToken ? 'Reautorizar e sincronizar' : 'Sincronizar agora'}</span>
+                  <span>{!accessToken ? 'OAuth / Reautorizar' : 'Sincronizar'}</span>
                 </button>
               </div>
             </div>
@@ -2950,16 +2962,15 @@ export default function App() {
           </div>
         )}
 
-        {/* Aba 1 — Fluxo de Caixa (Entradas e Teto) */}
-        {activeTab === 'fluxo' && (
+        {/* Aba 1 — Balanço (Master) / Teto de Compras (Evandro) */}
+        {activeTab === 'balanco' && (
           <FluxoCaixaTab
+            mode="balanco"
             db={db}
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={setSelectedCompetencia}
-            activeSubView={fluxoSubView}
-            onChangeSubView={setFluxoSubView}
             theme={theme}
             hideValues={hideValues}
             onAddCheckpoint={handleAddCheckpoint}
@@ -2971,13 +2982,39 @@ export default function App() {
             onDeleteInterTransfer={handleDeleteInterTransfer}
             onUpdateShoppbud={handleUpdateShoppbud}
             onNavigateTab={setActiveTab}
+            onOpenAuditDrawer={effectiveRole === 'master' ? openAuditDrawer : undefined}
             onNotify={notify}
           />
         )}
 
-        {/* Aba 2 — Faturas dos Cartões */}
-        {activeTab === 'cartoes' && (
-          <FaturasCartoesTab
+        {/* Aba 2 — Entradas (Exclusivo Master: PWA InHouse dia 01, Shoppbud, PagBank, Zeu 50/20/30) */}
+        {activeTab === 'entradas' && effectiveRole === 'master' && (
+          <FluxoCaixaTab
+            mode="entradas"
+            db={db}
+            effectiveRole={effectiveRole}
+            currentUserEmail={session.email}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={setSelectedCompetencia}
+            theme={theme}
+            hideValues={hideValues}
+            onAddCheckpoint={handleAddCheckpoint}
+            onDeleteCheckpoint={handleDeleteCheckpoint}
+            onRequestAddInterTransfer={handleRequestAddInterTransfer}
+            onUpdateInterTransfer={handleUpdateInterTransfer}
+            onConfirmInterTransfer={handleConfirmInterTransfer}
+            onRevertInterTransferToPending={handleRevertInterTransferToPending}
+            onDeleteInterTransfer={handleDeleteInterTransfer}
+            onUpdateShoppbud={handleUpdateShoppbud}
+            onNavigateTab={setActiveTab}
+            onOpenAuditDrawer={openAuditDrawer}
+            onNotify={notify}
+          />
+        )}
+
+        {/* Aba 3 — Compras / Custos (Cartões 1/N + Fixos/Pix com filtros e importador PDF/XLSX/CSV) */}
+        {activeTab === 'compras_custos' && (
+          <ComprasCustosTab
             db={db}
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
@@ -2988,33 +3025,19 @@ export default function App() {
             theme={theme}
             hideValues={hideValues}
             openImportSignal={invoiceImportSignal}
+            onTriggerImportInvoice={handleQuickImportInvoice}
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
+            onEditBillTransaction={handleEditBillOrPix}
             onDeleteTransaction={handleDeleteTransaction}
+            onBulkMarkPaid={handleBulkMarkBillsPaid}
+            onBulkDeleteTransactions={handleBulkDeleteBills}
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
         )}
 
-        {/* Aba 3 — Boletos e Pix (Exclusivo Master) */}
-        {activeTab === 'boletos_pix' && effectiveRole === 'master' && (
-          <BoletosPixTab
-            db={db}
-            currentUserEmail={session.email}
-            selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
-            hideValues={hideValues}
-            onRequestAddTransactions={handleRequestAddTransactions}
-            onToggleChecked={handleToggleChecked}
-            onBulkMarkPaid={handleBulkMarkBillsPaid}
-            onEditTransaction={handleEditBillOrPix}
-            onDeleteTransaction={handleDeleteTransaction}
-            onBulkDeleteTransactions={handleBulkDeleteBills}
-            onNotify={notify}
-          />
-        )}
-
-        {/* Aba 4 — Fechamento & Configurações (Exclusivo Master) */}
+        {/* Aba 4 — Fechamento (Exclusivo Master: Conferência App vs Planilha, Trava, Backup e WhatsApp Evandro) */}
         {activeTab === 'fechamento' && effectiveRole === 'master' && (
           <FechamentoConfigTab
             db={db}
@@ -3028,10 +3051,8 @@ export default function App() {
             isGoogleTokenValid={Boolean(accessToken)}
             isOnline={isOnline}
             onNavigateTab={setActiveTab}
-            onOpenInterExtract={() => {
-              setFluxoSubView('entradas');
-              setActiveTab('fluxo');
-            }}
+            onOpenInterExtract={() => setActiveTab('entradas')}
+            onOpenAuditDrawer={openAuditDrawer}
             onSaveClosing={handleSaveClosing}
             onSaveReportSnapshot={handleSaveReportSnapshot}
             onToggleCycleLock={handleToggleCycleLock}
@@ -3055,7 +3076,7 @@ export default function App() {
 
       {/* Floating "+" Quick Action FAB — Master: Manual/Foto/Áudio/Importar fatura; Evandro: Cartão e Comprovante */}
       <QuickActionFab
-        visible={activeTab === 'fluxo' || activeTab === 'cartoes'}
+        visible={activeTab === 'balanco' || activeTab === 'compras_custos'}
         disabled={isCycleLocked(db, selectedCompetencia)}
         effectiveRole={effectiveRole}
         onImportInvoice={effectiveRole === 'master' ? handleQuickImportInvoice : undefined}
@@ -3092,50 +3113,50 @@ export default function App() {
         >
           <button
             type="button"
-            onClick={() => setActiveTab('fluxo')}
+            onClick={() => setActiveTab('balanco')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'fluxo'
+              activeTab === 'balanco'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
             <Wallet className="w-5 h-5" />
             <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              {effectiveRole === 'master' ? 'Fluxo' : 'Teto'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('cartoes')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'cartoes'
-                ? 'text-[#0057B8] dark:text-[#3B82F6]'
-                : 'text-[#475569] dark:text-[#94A3B8]'
-            }`}
-          >
-            <CreditCard className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              Cartões
+              {effectiveRole === 'master' ? 'Balanço' : 'Teto'}
             </span>
           </button>
 
           {effectiveRole === 'master' && (
             <button
               type="button"
-              onClick={() => setActiveTab('boletos_pix')}
+              onClick={() => setActiveTab('entradas')}
               className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                activeTab === 'boletos_pix'
+                activeTab === 'entradas'
                   ? 'text-[#0057B8] dark:text-[#3B82F6]'
                   : 'text-[#475569] dark:text-[#94A3B8]'
               }`}
             >
-              <Receipt className="w-5 h-5" />
+              <ArrowDownLeft className="w-5 h-5" />
               <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-                Boletos
+                Entradas
               </span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('compras_custos')}
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              activeTab === 'compras_custos'
+                ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                : 'text-[#475569] dark:text-[#94A3B8]'
+            }`}
+          >
+            <CreditCard className="w-5 h-5" />
+            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+              {effectiveRole === 'master' ? 'Compras' : 'Cartões'}
+            </span>
+          </button>
 
           {effectiveRole === 'master' && (
             <button
@@ -3187,6 +3208,7 @@ export default function App() {
         onToggleHideValues={() => setHideValues((v) => !v)}
         onToggleTheme={toggleTheme}
         onOpenSync={handleOpenSyncModal}
+        onOpenAuditDrawer={effectiveRole === 'master' ? () => openAuditDrawer('checkpoint') : undefined}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenGuide={() => {
           setIsFirstGuideVisit(false);
@@ -3195,6 +3217,30 @@ export default function App() {
         onNavigateTab={setActiveTab}
         onLogout={handleLogout}
       />
+
+      {/* Detalhes / Auditoria Slide-Over Drawer (Master-only: Checkpoint, OAuth/Sheets, Logs) */}
+      {effectiveRole === 'master' && (
+        <AuditDetailsDrawer
+          open={auditDrawerOpen}
+          initialSection={auditDrawerSection}
+          db={db}
+          session={session}
+          selectedCompetencia={selectedCompetencia}
+          hideValues={hideValues}
+          isOnline={isOnline}
+          isGoogleTokenValid={Boolean(accessToken)}
+          isSyncing={isSyncing}
+          pendingSyncCount={pendingSyncCount}
+          onClose={() => setAuditDrawerOpen(false)}
+          onAddCheckpoint={handleAddCheckpoint}
+          onDeleteCheckpoint={handleDeleteCheckpoint}
+          onReauthorizeGoogle={() => void handleReauthorizeOneClick()}
+          onOpenSyncModal={handleOpenSyncModal}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOneClickBackup={handleOneClickBackup}
+          onNotify={notify}
+        />
+      )}
 
       {/* Global Anti-Duplicity Comparison Modals (Transactions + Inter Transfers) */}
       <DuplicateConflictModal

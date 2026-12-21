@@ -1,0 +1,413 @@
+import { useMemo } from 'react';
+import {
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  FileSpreadsheet,
+  Lock,
+  Receipt,
+} from 'lucide-react';
+import {
+  type BillEditScope,
+  type BillOrPixEditPayload,
+  type FinanceTransaction,
+  type LocalFinanceDB,
+  type MainTab,
+  type OfficialPaymentFilter,
+  type RecurringExpenseRule,
+  type UserRole,
+} from '../types/finance';
+import {
+  computeCycleBillsBreakdown,
+  computeMonthTotals,
+  computeRestockCeilingSummary,
+  isCycleLocked,
+} from '../storage/localDb';
+import {
+  addMonthsToCompetencia,
+  formatCompetenciaLong,
+  formatISOToBR,
+  formatMoney,
+} from '../utils/format';
+import type { ThemeMode } from '../hooks/useTheme';
+import { FaturasCartoesTab } from './FaturasCartoesTab';
+import { BoletosPixTab } from './BoletosPixTab';
+
+interface ComprasCustosTabProps {
+  db: LocalFinanceDB;
+  effectiveRole: UserRole;
+  currentUserEmail: string;
+  selectedCompetencia: string;
+  onChangeCompetencia: (comp: string) => void;
+  selectedPaymentFilter: OfficialPaymentFilter;
+  onChangePaymentFilter: (filter: OfficialPaymentFilter) => void;
+  theme: ThemeMode;
+  hideValues: boolean;
+  openImportSignal: number;
+  onTriggerImportInvoice: () => void;
+  onRequestAddTransactions: (
+    txs: FinanceTransaction[],
+    recurringRule?: RecurringExpenseRule,
+    successMessage?: string
+  ) => void;
+  onToggleChecked: (tx: FinanceTransaction) => void;
+  onEditBillTransaction: (
+    tx: FinanceTransaction,
+    updates: BillOrPixEditPayload,
+    scope: BillEditScope
+  ) => void;
+  onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
+  onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
+  onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
+  onNavigateTab: (tab: MainTab) => void;
+  onNotify: (msg: string, tone?: 'success' | 'warning') => void;
+}
+
+const FILTER_OPTIONS: {
+  id: OfficialPaymentFilter;
+  label: string;
+  masterOnly?: boolean;
+}[] = [
+  { id: 'Todos', label: 'Todos' },
+  { id: 'Cartão Atacadão', label: 'Atacadão' },
+  { id: 'Banco Inter', label: 'Inter' },
+  { id: 'Cartão Evandro', label: 'Evandro' },
+  { id: 'Boletos e Pix', label: 'Fixos/Pix', masterOnly: true },
+];
+
+export function ComprasCustosTab({
+  db,
+  effectiveRole,
+  currentUserEmail,
+  selectedCompetencia,
+  onChangeCompetencia,
+  selectedPaymentFilter,
+  onChangePaymentFilter,
+  theme,
+  hideValues,
+  openImportSignal,
+  onTriggerImportInvoice,
+  onRequestAddTransactions,
+  onToggleChecked,
+  onEditBillTransaction,
+  onDeleteTransaction,
+  onBulkMarkPaid,
+  onBulkDeleteTransactions,
+  onNavigateTab,
+  onNotify,
+}: ComprasCustosTabProps) {
+  const isMaster = effectiveRole === 'master';
+  const effectiveFilter: OfficialPaymentFilter =
+    !isMaster && selectedPaymentFilter === 'Boletos e Pix' ? 'Todos' : selectedPaymentFilter;
+
+  const cycleLocked = useMemo(
+    () => isCycleLocked(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
+  const restockSummary = useMemo(
+    () => computeRestockCeilingSummary(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
+  const monthTotals = useMemo(
+    () => (isMaster ? computeMonthTotals(db, selectedCompetencia) : null),
+    [db, selectedCompetencia, isMaster]
+  );
+
+  const billsBreakdown = useMemo(
+    () => (isMaster ? computeCycleBillsBreakdown(db, selectedCompetencia) : null),
+    [db, selectedCompetencia, isMaster]
+  );
+
+  const visibleFilters = useMemo(
+    () => FILTER_OPTIONS.filter((opt) => isMaster || !opt.masterOnly),
+    [isMaster]
+  );
+
+  const handleImportClick = () => {
+    if (effectiveFilter === 'Boletos e Pix') {
+      onChangePaymentFilter('Todos');
+    }
+    onTriggerImportInvoice();
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Unified Header + Filter Bar (Todos, Atacadão, Inter, Evandro, Fixos/Pix) + Importar Fatura */}
+      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, -1))}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            aria-label="Mês anterior"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+
+          <div className="text-center min-w-0">
+            <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
+              <span className="truncate">
+                {isMaster ? 'Compras / Custos' : 'Compras / Cartões'} ·{' '}
+                {formatCompetenciaLong(selectedCompetencia)}
+              </span>
+              {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981] shrink-0" />}
+            </h1>
+            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+              {restockSummary.hasActiveCeiling ? (
+                <>
+                  Teto de Reposição livre:{' '}
+                  <strong
+                    className={`num-value ${
+                      restockSummary.disponivelReposicao < 0
+                        ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                        : 'text-[#047857] dark:text-[#10B981]'
+                    }`}
+                  >
+                    {formatMoney(restockSummary.disponivelReposicao, hideValues)}
+                  </strong>{' '}
+                  ({restockSummary.percentUsed}% usado)
+                </>
+              ) : (
+                <>
+                  Teto de Reposição:{' '}
+                  <strong className="text-[#475569] dark:text-[#94A3B8]">
+                    {isMaster ? 'Aguardando checkpoint / teto' : 'Aguardando definição do Master'}
+                  </strong>
+                </>
+              )}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, 1))}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            aria-label="Próximo mês"
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Unified Filter Bar + Master Quick Importar Fatura */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div
+            className="flex items-center gap-1.5 overflow-x-auto scroll-strip pb-0.5 min-w-0"
+            role="tablist"
+            aria-label="Filtros de Compras e Custos"
+          >
+            {visibleFilters.map((opt) => {
+              const active = effectiveFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => onChangePaymentFilter(opt.id)}
+                  className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                    active
+                      ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                      : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {isMaster && (
+            <button
+              type="button"
+              disabled={cycleLocked}
+              onClick={handleImportClick}
+              className="min-h-[40px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors bg-[#7C3AED]/10 dark:bg-[#8B5CF6]/15 border-[#7C3AED]/35 dark:border-[#8B5CF6]/40 text-[#6D28D9] dark:text-[#C4B5FD] hover:bg-[#7C3AED]/18 disabled:opacity-45"
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Importar fatura</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Master Combined KPI Strip when viewing "Todos" */}
+      {isMaster && effectiveFilter === 'Todos' && monthTotals && billsBreakdown && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
+            <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Total Compras / Custos
+            </p>
+            <p className="text-lg sm:text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+              {formatMoney(monthTotals.totalContasPagar, hideValues)}
+            </p>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+              Cartões + Fixos/Pix
+            </p>
+          </div>
+
+          <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
+            <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Faturas dos Cartões (1/N)
+            </p>
+            <p className="text-lg sm:text-xl font-extrabold num-value text-[#0057B8] dark:text-[#3B82F6] mt-0.5">
+              {formatMoney(monthTotals.totalCartoes, hideValues)}
+            </p>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+              Atacadão + Inter + Evandro
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onChangePaymentFilter('Boletos e Pix')}
+            className="text-left bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] hover:border-[#0057B8]/40 dark:hover:border-[#3B82F6]/40 rounded-2xl p-3.5 transition-colors"
+          >
+            <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Fixos / Boletos / Pix
+            </p>
+            <p className="text-lg sm:text-xl font-extrabold num-value text-[#B45309] dark:text-[#F59E0B] mt-0.5">
+              {formatMoney(billsBreakdown.total, hideValues)}
+            </p>
+            <p className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] mt-0.5">
+              {billsBreakdown.items.length} item(ns) · abrir filtro →
+            </p>
+          </button>
+
+          <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
+            <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Em aberto no ciclo
+            </p>
+            <p className="text-lg sm:text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+              {formatMoney(monthTotals.faltaPagar, hideValues)}
+            </p>
+            <p className="text-[11px] text-[#047857] dark:text-[#10B981] font-semibold num-value mt-0.5">
+              Pago: {formatMoney(monthTotals.totalPago, hideValues)}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Area: Fixos/Pix vs Cartões */}
+      {isMaster && effectiveFilter === 'Boletos e Pix' ? (
+        <BoletosPixTab
+          embedded
+          db={db}
+          currentUserEmail={currentUserEmail}
+          selectedCompetencia={selectedCompetencia}
+          onChangeCompetencia={onChangeCompetencia}
+          hideValues={hideValues}
+          onRequestAddTransactions={onRequestAddTransactions}
+          onToggleChecked={onToggleChecked}
+          onEditTransaction={onEditBillTransaction}
+          onDeleteTransaction={onDeleteTransaction}
+          onBulkMarkPaid={onBulkMarkPaid}
+          onBulkDeleteTransactions={onBulkDeleteTransactions}
+          onNotify={onNotify}
+        />
+      ) : (
+        <>
+          <FaturasCartoesTab
+            embedded
+            db={db}
+            effectiveRole={effectiveRole}
+            currentUserEmail={currentUserEmail}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={onChangeCompetencia}
+            selectedPaymentFilter={effectiveFilter}
+            onChangePaymentFilter={onChangePaymentFilter}
+            theme={theme}
+            hideValues={hideValues}
+            onRequestAddTransactions={onRequestAddTransactions}
+            onToggleChecked={onToggleChecked}
+            onDeleteTransaction={onDeleteTransaction}
+            onNavigateTab={onNavigateTab}
+            onNotify={onNotify}
+            openImportSignal={openImportSignal}
+          />
+
+          {/* Compact Fixos/Boletos/Pix Preview inside "Todos" (Master-only) */}
+          {isMaster && effectiveFilter === 'Todos' && billsBreakdown && (
+            <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                    <Receipt className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B]" />
+                    <span>Fixos, Boletos e Pix do ciclo ({billsBreakdown.items.length})</span>
+                  </h2>
+                  <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                    {billsBreakdown.originSummaryText}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChangePaymentFilter('Boletos e Pix')}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#3B82F6] hover:bg-[#0057B8]/15 text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <span>Gerenciar Fixos/Pix</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {billsBreakdown.items.length === 0 ? (
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-3 text-center">
+                  Nenhum boleto, Pix ou custo fixo registrado neste ciclo.
+                </p>
+              ) : (
+                <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
+                  {billsBreakdown.items.slice(0, 6).map((tx) => (
+                    <div
+                      key={tx.id}
+                      className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                          {tx.description}
+                          {tx.isRecurring && (
+                            <span className="ml-1.5 text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                              · Fixo mensal
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          {tx.boletoPixType || tx.paymentMethod || 'Pix'} · Venc.{' '}
+                          {formatISOToBR(tx.dueDate || tx.purchaseDate)}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatMoney(tx.amount, hideValues)}
+                        </p>
+                        <p
+                          className={`text-[10px] font-bold ${
+                            tx.checked
+                              ? 'text-[#047857] dark:text-[#10B981]'
+                              : 'text-[#B45309] dark:text-[#F59E0B]'
+                          }`}
+                        >
+                          {tx.checked ? 'Pago' : 'Em aberto'}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                  {billsBreakdown.items.length > 6 && (
+                    <div className="pt-2.5 text-center">
+                      <button
+                        type="button"
+                        onClick={() => onChangePaymentFilter('Boletos e Pix')}
+                        className="text-xs font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                      >
+                        Ver todos os {billsBreakdown.items.length} itens de Fixos/Pix
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

@@ -68,6 +68,7 @@ interface BoletosPixTabProps {
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
   onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
+  embedded?: boolean;
 }
 
 type StatusSubFilter = 'todos' | 'alertas' | 'Boleto' | 'Pix' | 'recorrentes' | 'pendentes' | 'pagos';
@@ -85,6 +86,7 @@ export function BoletosPixTab({
   onBulkMarkPaid,
   onBulkDeleteTransactions,
   onNotify,
+  embedded = false,
 }: BoletosPixTabProps) {
   const categories = useMemo(() => getCategories(db), [db]);
   const cycleLocked = useMemo(
@@ -464,41 +466,68 @@ export function BoletosPixTab({
 
   return (
     <div className="space-y-4">
-      {/* Top Month Nav (clean, without card filter buttons) */}
-      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, -1))}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-            aria-label="Mês anterior"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-          <div className="text-center space-y-0.5">
-            <h1 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
-              <span>Boletos e Pix — {formatCompetenciaLong(selectedCompetencia)}</span>
-              {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />}
-            </h1>
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Total <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">{formatMoney(totals.total, hideValues)}</strong> · Pago{' '}
-              <strong className="num-value text-[#047857] dark:text-[#10B981]">{formatMoney(totals.paid, hideValues)}</strong> · Em aberto{' '}
-              <strong className="num-value text-[#B45309] dark:text-[#F59E0B]">{formatMoney(totals.pending, hideValues)}</strong>
+      {/* Top Month Nav (standalone) or compact summary bar (when embedded in Compras / Custos) */}
+      {!embedded ? (
+        <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, -1))}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              aria-label="Mês anterior"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <div className="text-center space-y-0.5">
+              <h1 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
+                <span>Boletos e Pix — {formatCompetenciaLong(selectedCompetencia)}</span>
+                {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />}
+              </h1>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                Total <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">{formatMoney(totals.total, hideValues)}</strong> · Pago{' '}
+                <strong className="num-value text-[#047857] dark:text-[#10B981]">{formatMoney(totals.paid, hideValues)}</strong> · Em aberto{' '}
+                <strong className="num-value text-[#B45309] dark:text-[#F59E0B]">{formatMoney(totals.pending, hideValues)}</strong>
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Origem do total: {billsBreakdown.originSummaryText}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, 1))}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              aria-label="Próximo mês"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div>
+            <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+              Fixos, Boletos e Pix — {formatCompetenciaLong(selectedCompetencia)}
             </p>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              Origem do total: {billsBreakdown.originSummaryText}
+              {billsBreakdown.originSummaryText}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, 1))}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-            aria-label="Próximo mês"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
+          <div className="flex flex-wrap items-center gap-3 num-value">
+            <span className="text-[#475569] dark:text-[#94A3B8]">
+              Total:{' '}
+              <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(totals.total, hideValues)}
+              </strong>
+            </span>
+            <span className="text-[#047857] dark:text-[#10B981]">
+              Pago: <strong>{formatMoney(totals.paid, hideValues)}</strong>
+            </span>
+            <span className="text-[#B45309] dark:text-[#F59E0B]">
+              Em aberto: <strong>{formatMoney(totals.pending, hideValues)}</strong>
+            </span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Visual Due-Date Alert Panel: Vencidos | Vencendo hoje | Próximos 3 dias */}
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Download,
   FileSpreadsheet,
+  History,
   Info,
   Lock,
   RefreshCw,
@@ -53,6 +54,7 @@ import type { ThemeMode } from '../hooks/useTheme';
 import { CardsRecurringChart } from './CardsRecurringChart';
 import { CategoryManagerSection } from './CategoryManagerSection';
 import { EvandroAccountabilityReport } from './EvandroAccountabilityReport';
+import type { AuditDrawerSection } from './AuditDetailsDrawer';
 
 interface FechamentoConfigTabProps {
   db: LocalFinanceDB;
@@ -67,6 +69,7 @@ interface FechamentoConfigTabProps {
   isOnline: boolean;
   onNavigateTab: (tab: MainTab) => void;
   onOpenInterExtract?: () => void;
+  onOpenAuditDrawer?: (section?: AuditDrawerSection) => void;
   onSaveClosing: (record: MonthlyClosingRecord) => void;
   onSaveReportSnapshot: (snapshot: EvandroReportSnapshot) => void;
   onToggleCycleLock: (competencia: string, lock: boolean, reason?: string) => void;
@@ -111,6 +114,7 @@ export function FechamentoConfigTab({
   isOnline,
   onNavigateTab,
   onOpenInterExtract,
+  onOpenAuditDrawer,
   onSaveClosing,
   onSaveReportSnapshot,
   onToggleCycleLock,
@@ -542,6 +546,16 @@ export function FechamentoConfigTab({
             <Download className="w-3.5 h-3.5 shrink-0" />
             <span>JSON</span>
           </button>
+          {onOpenAuditDrawer && (
+            <button
+              type="button"
+              onClick={() => onOpenAuditDrawer('logs')}
+              className="min-h-[44px] px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+            >
+              <History className="w-4 h-4 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
+              <span>Auditoria / Logs</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenSettings}
@@ -845,7 +859,7 @@ export function FechamentoConfigTab({
               </span>
               <button
                 type="button"
-                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('fluxo'))}
+                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('entradas'))}
                 className="font-bold underline shrink-0"
               >
                 Conferir
@@ -902,7 +916,7 @@ export function FechamentoConfigTab({
               </p>
               <button
                 type="button"
-                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('fluxo'))}
+                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('entradas'))}
                 className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
               >
                 Abrir extrato Zeu → Inter ({formatMoney(interSummary.zeuGrossToInter, hideValues)})

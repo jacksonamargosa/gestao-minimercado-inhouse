@@ -2,13 +2,14 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
-  ArrowUpRight,
+  ArrowRight,
   CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   CreditCard,
+  FileSearch,
   Info,
   Landmark,
   LineChart as LineChartIcon,
@@ -49,6 +50,7 @@ import {
 } from '../types/finance';
 import {
   buildSelectableCycles,
+  computeEvandroAdvancesForCompetencia,
   computeInterCashSummary,
   computeMasterEvolutionSeries,
   computeMonthTotals,
@@ -58,10 +60,6 @@ import {
   createCashflowCheckpoint,
   createInterTransferEntry,
   getCheckpointsForCompetencia,
-  getEffectiveTransactionsForCompetencia,
-  getPaymentChannelLabel,
-  getTransactionCategory,
-  getTransactionSubcategory,
   isCycleCloseWindowOpen,
   isCycleLocked,
 } from '../storage/localDb';
@@ -76,17 +74,17 @@ import {
   parseBRL,
 } from '../utils/format';
 import type { ThemeMode } from '../hooks/useTheme';
+import type { AuditDrawerSection } from './AuditDetailsDrawer';
 
-export type FluxoSubView = 'resumo' | 'entradas' | 'saidas';
+export type FluxoViewMode = 'balanco' | 'entradas';
 
 interface FluxoCaixaTabProps {
   db: LocalFinanceDB;
+  mode?: FluxoViewMode;
   effectiveRole: UserRole;
   currentUserEmail: string;
   selectedCompetencia: string;
   onChangeCompetencia: (comp: string) => void;
-  activeSubView?: FluxoSubView;
-  onChangeSubView?: (view: FluxoSubView) => void;
   theme: ThemeMode;
   hideValues: boolean;
   onAddCheckpoint: (checkpoint: CashflowCheckpoint) => void;
@@ -98,6 +96,7 @@ interface FluxoCaixaTabProps {
   onDeleteInterTransfer: (transferId: string) => void;
   onUpdateShoppbud: (tracker: ShoppbudTracker) => void;
   onNavigateTab: (tab: MainTab) => void;
+  onOpenAuditDrawer?: (section?: AuditDrawerSection) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -114,16 +113,14 @@ function formatDateTimeBR(iso: string): string {
 
 export function FluxoCaixaTab({
   db,
+  mode = 'balanco',
   effectiveRole,
   currentUserEmail,
   selectedCompetencia,
   onChangeCompetencia,
-  activeSubView: controlledSubView,
-  onChangeSubView,
   theme,
   hideValues,
   onAddCheckpoint,
-  onDeleteCheckpoint,
   onRequestAddInterTransfer,
   onUpdateInterTransfer,
   onConfirmInterTransfer,
@@ -131,23 +128,15 @@ export function FluxoCaixaTab({
   onDeleteInterTransfer,
   onUpdateShoppbud,
   onNavigateTab,
+  onOpenAuditDrawer,
   onNotify,
 }: FluxoCaixaTabProps) {
   const isMaster = effectiveRole === 'master';
   const colors = theme === 'dark' ? PALETTE.dark : PALETTE.light;
-  const [internalSubView, setInternalSubView] = useState<FluxoSubView>('resumo');
-  const currentSubView: FluxoSubView = controlledSubView ?? internalSubView;
-  const setCurrentSubView = (view: FluxoSubView) => {
-    setInternalSubView(view);
-    onChangeSubView?.(view);
-  };
-  const [outflowStatusFilter, setOutflowStatusFilter] = useState<'todos' | 'pagos' | 'abertos'>(
-    'todos'
-  );
-  const [outflowTypeFilter, setOutflowTypeFilter] = useState<'todos' | 'cartoes' | 'boletos'>(
-    'todos'
-  );
   const [inflowOriginFilter, setInflowOriginFilter] = useState<'todos' | InterTransferOrigin>(
+    'todos'
+  );
+  const [inflowStatusFilter, setInflowStatusFilter] = useState<'todos' | 'confirmado' | 'pendente'>(
     'todos'
   );
 
@@ -196,67 +185,10 @@ export function FluxoCaixaTab({
     [db, selectedCompetencia]
   );
 
-  // Deduplicated cycle outflows (Cartões 1/N + Boletos/Pix/Recorrentes — same engine as Boletos & Fechamento)
-  const cycleOutflows = useMemo(() => {
-    if (!isMaster) return [];
-    return getEffectiveTransactionsForCompetencia(db, selectedCompetencia).sort((a, b) => {
-      const dateA = a.dueDate || a.purchaseDate || '';
-      const dateB = b.dueDate || b.purchaseDate || '';
-      return dateA.localeCompare(dateB);
-    });
-  }, [db, selectedCompetencia, isMaster]);
-
-  const outflowsSummary = useMemo(() => {
-    let total = 0;
-    let paid = 0;
-    let open = 0;
-    let cardsTotal = 0;
-    let billsTotal = 0;
-    const categoryTotals = new Map<string, { total: number; paid: number; open: number }>();
-
-    for (const tx of cycleOutflows) {
-      total += tx.amount;
-      if (tx.checked) paid += tx.amount;
-      else open += tx.amount;
-      if (tx.kind === 'cartao') cardsTotal += tx.amount;
-      else billsTotal += tx.amount;
-
-      const cat = getTransactionCategory(tx);
-      const curr = categoryTotals.get(cat) || { total: 0, paid: 0, open: 0 };
-      curr.total += tx.amount;
-      if (tx.checked) curr.paid += tx.amount;
-      else curr.open += tx.amount;
-      categoryTotals.set(cat, curr);
-    }
-
-    const byCategory = Array.from(categoryTotals.entries())
-      .map(([name, vals]) => ({
-        name,
-        total: Number(vals.total.toFixed(2)),
-        paid: Number(vals.paid.toFixed(2)),
-        open: Number(vals.open.toFixed(2)),
-      }))
-      .sort((a, b) => b.total - a.total);
-
-    return {
-      total: Number(total.toFixed(2)),
-      paid: Number(paid.toFixed(2)),
-      open: Number(open.toFixed(2)),
-      cardsTotal: Number(cardsTotal.toFixed(2)),
-      billsTotal: Number(billsTotal.toFixed(2)),
-      byCategory,
-    };
-  }, [cycleOutflows]);
-
-  const filteredOutflows = useMemo(() => {
-    return cycleOutflows.filter((tx) => {
-      if (outflowStatusFilter === 'pagos' && !tx.checked) return false;
-      if (outflowStatusFilter === 'abertos' && tx.checked) return false;
-      if (outflowTypeFilter === 'cartoes' && tx.kind !== 'cartao') return false;
-      if (outflowTypeFilter === 'boletos' && tx.kind === 'cartao') return false;
-      return true;
-    });
-  }, [cycleOutflows, outflowStatusFilter, outflowTypeFilter]);
+  const evandroAdvances = useMemo(
+    () => (isMaster ? computeEvandroAdvancesForCompetencia(db, selectedCompetencia) : 0),
+    [db, selectedCompetencia, isMaster]
+  );
 
   const evolutionChartData = useMemo(
     () =>
@@ -811,7 +743,7 @@ export function FluxoCaixaTab({
         {/* Primary Action CTA for Evandro */}
         <button
           type="button"
-          onClick={() => onNavigateTab('cartoes')}
+          onClick={() => onNavigateTab('compras_custos')}
           className="w-full min-h-[52px] px-5 rounded-2xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"
         >
           <CreditCard className="w-5 h-5" />
@@ -822,11 +754,26 @@ export function FluxoCaixaTab({
   }
 
   // ============================================================================
-  // MASTER VIEW — ENTRADAS NO INTER, RETENÇÃO SHOPPBUD PURA, TETO E EVOLUÇÃO
+  // MASTER VIEW — BALANÇO (mode === 'balanco') | ENTRADAS (mode === 'entradas')
   // ============================================================================
-  const interVsCommitmentsGap = Number(
-    (interSummary.totalCycleCashAvailable - monthTotals.totalContasPagar).toFixed(2)
+  const savedClosing = db.monthlyClosings[selectedCompetencia];
+  const liveNetResult = Number(
+    (interSummary.interTotalAvailable - monthTotals.totalContasPagar).toFixed(2)
   );
+  const effectiveNetResult =
+    savedClosing && cycleLocked ? savedClosing.netProfit : liveNetResult;
+  const effectiveMaster70 =
+    savedClosing && cycleLocked
+      ? (savedClosing.masterShare70 ?? Number((Math.max(0, effectiveNetResult) * 0.7).toFixed(2)))
+      : Number((Math.max(0, effectiveNetResult) * 0.7).toFixed(2));
+  const effectiveEvandro30 =
+    savedClosing && cycleLocked
+      ? effectiveNetResult > 0
+        ? savedClosing.evandroProLabore30
+        : 0
+      : Number((Math.max(0, effectiveNetResult) * 0.3).toFixed(2));
+  const evandroBalanceAfterAdvances = Number((effectiveEvandro30 - evandroAdvances).toFixed(2));
+  const hasProfitDistribution = effectiveNetResult > 0;
 
   const chart1Data = [
     {
@@ -877,9 +824,17 @@ export function FluxoCaixaTab({
     (summary.caixaDisponivelReceber - summary.faltaPagarNoCiclo).toFixed(2)
   );
 
+  const handleOpenCheckpoint = () => {
+    if (onOpenAuditDrawer) {
+      onOpenAuditDrawer('checkpoint');
+    } else {
+      openCheckpointModal();
+    }
+  };
+
   return (
     <div className="space-y-4">
-      {/* Top Month Navigation + Primary Actions */}
+      {/* Top Month Navigation + Context Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
         <div className="flex items-center justify-between sm:justify-start gap-2">
           <button
@@ -893,6 +848,7 @@ export function FluxoCaixaTab({
           <div className="text-center sm:text-left">
             <div className="flex items-center justify-center sm:justify-start gap-2">
               <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                {mode === 'entradas' ? 'Entradas' : 'Balanço'} ·{' '}
                 {formatCompetenciaLong(selectedCompetencia)}
               </h1>
               <span
@@ -903,13 +859,19 @@ export function FluxoCaixaTab({
                 }`}
               >
                 {cycleLocked && <Lock className="w-3.5 h-3.5" />}
-                {cycleLocked ? 'Ciclo fechado' : 'Ciclo aberto'}
+                {cycleLocked ? 'Fechado' : 'Aberto'}
               </span>
             </div>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              {summary.latestCheckpoint
-                ? `Último checkpoint Shoppbud: ${formatDateTimeBR(summary.latestCheckpoint.recordedAt)}`
-                : 'Registre transferências para o Inter e checkpoints do Shoppbud'}
+              {mode === 'entradas'
+                ? `${interSummary.confirmedTransfers.length} confirmada(s)${
+                    interSummary.pendingCount > 0
+                      ? ` · ${interSummary.pendingCount} pendente(s) de conferência`
+                      : ' · regime de caixa Banco Inter'
+                  }`
+                : summary.latestCheckpoint
+                  ? `Checkpoint ref. ${formatDateTimeBR(summary.latestCheckpoint.recordedAt)} · caixa separado no Inter`
+                  : 'Visão consolidada do ciclo · caixa Inter separado da competência Shoppbud'}
             </p>
           </div>
           <button
@@ -923,37 +885,43 @@ export function FluxoCaixaTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => openNewTransferModal('PagBank -> Inter')}
-            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
-          >
-            <ArrowDownLeft className="w-4 h-4 shrink-0" />
-            <span>Entrada no Inter</span>
-          </button>
-          <button
-            type="button"
-            onClick={openCheckpointModal}
-            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl border border-[#0057B8]/40 dark:border-[#3B82F6]/40 text-[#0057B8] dark:text-[#3B82F6] text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-[#0057B8]/8 transition-colors"
-          >
-            <Plus className="w-4 h-4 shrink-0" />
-            <span>Checkpoint Shoppbud</span>
-          </button>
-          {closeWindowOpen && !cycleLocked && (
+          {mode === 'entradas' ? (
             <button
               type="button"
-              onClick={() => onNavigateTab('fechamento')}
-              className="min-h-[44px] px-3 rounded-xl border border-[#047857]/40 dark:border-[#10B981]/40 text-[#047857] dark:text-[#10B981] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#047857]/8 transition-colors shrink-0"
-              title="Fechar ciclo e emitir Prestação de Contas"
+              disabled={cycleLocked}
+              onClick={() => openNewTransferModal('PagBank -> Inter')}
+              className="flex-1 sm:flex-initial min-h-[44px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 whitespace-nowrap"
             >
-              <CalendarClock className="w-4 h-4 shrink-0" />
-              <span className="hidden lg:inline">Fechar ciclo</span>
+              <Plus className="w-4 h-4 shrink-0" />
+              <span>Nova Entrada</span>
             </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleOpenCheckpoint}
+                className="flex-1 sm:flex-initial min-h-[44px] px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <FileSearch className="w-4 h-4 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
+                <span>Detalhes / Auditoria</span>
+              </button>
+              {closeWindowOpen && !cycleLocked && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('fechamento')}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] dark:hover:bg-[#059669] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap"
+                  title="Fechar ciclo e emitir Prestação de Contas"
+                >
+                  <CalendarClock className="w-4 h-4 shrink-0" />
+                  <span>Fechar ciclo</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
 
-      {/* Closed-cycle lock notice (blocks direct edits/deletes; requires explicit Reabrir para ajuste) */}
+      {/* Closed-cycle lock notice */}
       {cycleLocked && (
         <div className="rounded-2xl p-3.5 border border-[#B45309]/40 dark:border-[#F59E0B]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
           <div className="flex items-start gap-2.5">
@@ -963,105 +931,47 @@ export function FluxoCaixaTab({
                 Ciclo {formatCompetenciaLong(selectedCompetencia)} fechado (somente leitura)
               </p>
               <p className="opacity-90">
-                Edições e exclusões diretas neste ciclo estão bloqueadas. Para ajustar, acesse o
-                Fechamento e utilize <strong>"Reabrir para ajuste"</strong> com registro de motivo.
+                Para editar lançamentos, acesse Fechamento e utilize{' '}
+                <strong>"Reabrir para ajuste"</strong> registrando o motivo.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => onNavigateTab('fechamento')}
-            className="min-h-[38px] px-3.5 rounded-xl bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold shrink-0"
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] text-xs font-bold shrink-0 whitespace-nowrap"
           >
             Ir para Fechamento
           </button>
         </div>
       )}
 
-      {/* Quick Sub-Tabs for Active Cycle (Mesma base de dados): Resumo | Entradas do Mês | Saídas do Mês */}
-      <div
-        role="tablist"
-        aria-label="Visões do ciclo ativo"
-        className="grid grid-cols-3 gap-1.5 p-1.5 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044]"
-      >
-        {(
-          [
-            {
-              id: 'resumo' as const,
-              label: 'Resumo do Ciclo',
-              badge: '',
-            },
-            {
-              id: 'entradas' as const,
-              label: 'Entradas do Mês',
-              badge: formatMoney(interSummary.interTotalAvailable, hideValues),
-            },
-            {
-              id: 'saidas' as const,
-              label: 'Saídas do Mês',
-              badge: formatMoney(outflowsSummary.total, hideValues),
-            },
-          ] as const
-        ).map((tab) => {
-          const active = currentSubView === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setCurrentSubView(tab.id)}
-              className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold transition-colors flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 ${
-                active
-                  ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white shadow-xs'
-                  : 'text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]'
-              }`}
-            >
-              <span className="truncate">{tab.label}</span>
-              {tab.badge && (
-                <span
-                  className={`text-[10px] font-semibold num-value ${
-                    active ? 'text-white/90' : 'text-[#64748B] dark:text-[#94A3B8]'
-                  }`}
-                >
-                  {tab.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-
       {/* ======================================================================== */}
-      {/* SUB-ABA: ENTRADAS DO MÊS (PagBank, Shoppbud e múltiplos repasses Zeu)   */}
+      {/* ABA 2: ENTRADAS (PWA InHouse dia 01, Shoppbud, PagBank, Zeu 50/20/30)    */}
       {/* ======================================================================== */}
-      {currentSubView === 'entradas' && (() => {
+      {mode === 'entradas' && (() => {
         const inflowChartData = [
-          ...(interSummary.pwaInhouseToInter > 0
-            ? [
-                {
-                  name: 'PWA InHouse → Inter',
-                  valor: interSummary.pwaInhouseToInter,
-                  fill: '#7C3AED',
-                },
-              ]
-            : []),
           {
-            name: 'PagBank → Inter',
-            valor: interSummary.pagbankToInter,
-            fill: colors.accent,
+            name: 'PWA InHouse',
+            valor: interSummary.pwaInhouseToInter,
+            fill: '#7C3AED',
           },
           {
-            name: 'Shoppbud → Inter',
+            name: 'Shoppbud',
             valor: interSummary.shoppbudToInter,
             fill: colors.positive,
           },
           {
-            name: 'Zeu → Inter (Bruto)',
+            name: 'PagBank',
+            valor: interSummary.pagbankToInter,
+            fill: colors.accent,
+          },
+          {
+            name: 'Zeu (Bruto)',
             valor: interSummary.zeuGrossToInter,
             fill: colors.evandro,
           },
-        ];
+        ].filter((row) => row.valor > 0 || row.name !== 'PWA InHouse');
         const filteredPending =
           inflowOriginFilter === 'todos'
             ? interSummary.pendingTransfers
@@ -1201,1136 +1111,788 @@ export function FluxoCaixaTab({
               </section>
             </div>
 
-            {/* Filter by origin + Full Transfer List */}
+            {/* Filter by Status & Origin + Unified Transfer List */}
             <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Status Filter */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'todos', label: 'Todos status' },
+                        {
+                          id: 'confirmado',
+                          label: `Confirmados (${interSummary.confirmedTransfers.length})`,
+                        },
+                        {
+                          id: 'pendente',
+                          label: `Pendentes (${interSummary.pendingCount})`,
+                        },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setInflowStatusFilter(st.id)}
+                        className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                          inflowStatusFilter === st.id
+                            ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                            : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Quick Origin Launchers */}
+                  {!cycleLocked && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {INTER_TRANSFER_ORIGINS.map((origin) => (
+                        <button
+                          key={origin}
+                          type="button"
+                          onClick={() => openNewTransferModal(origin)}
+                          className="min-h-[34px] px-2.5 rounded-lg border border-[#0057B8]/35 dark:border-[#3B82F6]/35 text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:bg-[#0057B8]/8 whitespace-nowrap"
+                        >
+                          + {origin.replace(' -> Inter', '')}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Origin Filter */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(['todos', ...INTER_TRANSFER_ORIGINS] as const).map((orig) => (
                     <button
                       key={orig}
                       type="button"
                       onClick={() => setInflowOriginFilter(orig)}
-                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+                      className={`min-h-[32px] px-2.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
                         inflowOriginFilter === orig
                           ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] border-transparent'
-                          : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                          : 'bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
                       }`}
                     >
-                      {orig === 'todos' ? 'Todas origens' : orig}
+                      {orig === 'todos' ? 'Todas origens' : orig.replace(' -> Inter', '')}
                     </button>
                   ))}
                 </div>
-                {!cycleLocked && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {INTER_TRANSFER_ORIGINS.map((origin) => (
-                      <button
-                        key={origin}
-                        type="button"
-                        onClick={() => openNewTransferModal(origin)}
-                        className="min-h-[34px] px-2.5 rounded-lg border border-[#0057B8]/35 dark:border-[#3B82F6]/35 text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:bg-[#0057B8]/8"
-                      >
-                        + {origin.replace(' -> Inter', '')}
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
 
-              {filteredPending.length > 0 && (
-                <div className="rounded-xl border border-[#B45309]/30 dark:border-[#F59E0B]/30 bg-[#FEF3C7]/35 dark:bg-[#F59E0B]/8 p-3 space-y-2">
-                  <p className="text-xs font-bold text-[#92400E] dark:text-[#FBBF24]">
-                    Pendentes de conferência ({filteredPending.length})
-                  </p>
-                  <div className="divide-y divide-[#B45309]/15 dark:divide-[#F59E0B]/20">
-                    {filteredPending.map((trf) => (
-                      <div
-                        key={trf.id}
-                        className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                            {trf.origin} · {formatISOToBR(trf.date)}
-                          </p>
-                          {trf.note && (
-                            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                              {trf.note}
-                            </p>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                          <span className="font-extrabold num-value text-[#B45309] dark:text-[#FBBF24]">
-                            {formatMoney(trf.grossAmount, hideValues)}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={cycleLocked}
-                            onClick={() => onConfirmInterTransfer(trf.id)}
-                            className="min-h-[34px] px-2.5 rounded-lg bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Confirmar</span>
-                          </button>
-                          {!cycleLocked && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => openEditTransferModal(trf)}
-                                className="min-h-[34px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[#0F172A] dark:text-[#F8FAFC] text-[11px] font-semibold"
-                              >
-                                Editar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteInterTransfer(trf.id)}
-                                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-[#B91C1C] dark:text-[#EF4444]"
-                                aria-label="Excluir entrada"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+              {interSummary.previousCheckpointComparison.hasPreviousCheckpoint && (
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#475569] dark:text-[#94A3B8]">
+                    Conferência visual vs. Checkpoint{' '}
+                    {formatCompetenciaShort(
+                      interSummary.previousCheckpointComparison.prevCompetencia
+                    )}{' '}
+                    (Disp. + PagBank):{' '}
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(
+                        interSummary.previousCheckpointComparison.prevExpectedDispPlusPagbank,
+                        hideValues
+                      )}
+                    </strong>
+                  </span>
+                  <span
+                    className={`font-bold num-value ${
+                      interSummary.previousCheckpointComparison.matches
+                        ? 'text-[#047857] dark:text-[#10B981]'
+                        : 'text-[#B45309] dark:text-[#FBBF24]'
+                    }`}
+                  >
+                    {interSummary.previousCheckpointComparison.matches
+                      ? 'Bate com o Checkpoint anterior'
+                      : `Diferença de ${formatMoney(
+                          interSummary.previousCheckpointComparison.absDiffBRL,
+                          hideValues
+                        )}`}
+                  </span>
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Transferências confirmadas ({filteredConfirmed.length})
-                </p>
-                {filteredConfirmed.length === 0 ? (
-                  <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-6 text-center">
-                    Nenhuma entrada confirmada encontrada neste filtro.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-                    {filteredConfirmed.map((trf) => {
-                      const split =
-                        trf.origin === 'Zeu -> Inter'
-                          ? computeZeuRecoverySplit(trf.grossAmount)
-                          : null;
-                      return (
-                        <div
-                          key={trf.id}
-                          className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                              {trf.origin}{' '}
-                              <span className="font-normal text-[#475569] dark:text-[#94A3B8]">
-                                · {formatISOToBR(trf.date)} · Ciclo{' '}
-                                {formatCompetenciaShort(trf.competencia)}
+              {(inflowStatusFilter === 'todos' || inflowStatusFilter === 'pendente') &&
+                filteredPending.length > 0 && (
+                  <div className="rounded-xl border border-[#B45309]/30 dark:border-[#F59E0B]/30 bg-[#FEF3C7]/35 dark:bg-[#F59E0B]/8 p-3 space-y-2">
+                    <p className="text-xs font-bold text-[#92400E] dark:text-[#FBBF24]">
+                      Pendentes de conferência ({filteredPending.length})
+                    </p>
+                    <div className="divide-y divide-[#B45309]/15 dark:divide-[#F59E0B]/20">
+                      {filteredPending.map((trf) => {
+                        const split =
+                          trf.origin === 'Zeu -> Inter'
+                            ? computeZeuRecoverySplit(trf.grossAmount)
+                            : null;
+                        return (
+                          <div
+                            key={trf.id}
+                            className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                                {trf.origin}{' '}
+                                <span className="font-normal text-[#475569] dark:text-[#94A3B8]">
+                                  · {formatISOToBR(trf.date)} · Pendente
+                                </span>
+                              </p>
+                              {trf.note && (
+                                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                                  {trf.note}
+                                </p>
+                              )}
+                              {split && (
+                                <p className="text-[11px] text-[#0057B8] dark:text-[#3B82F6] font-medium">
+                                  Rateio 50/20/30: Reposição{' '}
+                                  {formatMoney(split.restock50, hideValues)} · Zeu{' '}
+                                  {formatMoney(split.zeuCommission20, hideValues)} · Saldo{' '}
+                                  {formatMoney(split.surplus30, hideValues)}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                              <span className="font-extrabold num-value text-[#B45309] dark:text-[#FBBF24]">
+                                {formatMoney(trf.grossAmount, hideValues)}
                               </span>
-                            </p>
-                            {trf.note && (
-                              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                                {trf.note}
-                              </p>
-                            )}
-                            {split && (
-                              <p className="text-[11px] text-[#0057B8] dark:text-[#3B82F6] font-medium">
-                                50% Rep.: {formatMoney(split.restock50, hideValues)} · 20% Com. Zeu:{' '}
-                                {formatMoney(split.zeuCommission20, hideValues)} · 30% Saldo:{' '}
-                                {formatMoney(split.surplus30, hideValues)}
-                              </p>
-                            )}
+                              <button
+                                type="button"
+                                disabled={cycleLocked}
+                                onClick={() => onConfirmInterTransfer(trf.id)}
+                                className="min-h-[34px] px-2.5 rounded-lg bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Confirmar</span>
+                              </button>
+                              {!cycleLocked && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditTransferModal(trf)}
+                                    className="min-h-[34px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[#0F172A] dark:text-[#F8FAFC] text-[11px] font-semibold"
+                                  >
+                                    Editar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteInterTransfer(trf.id)}
+                                    className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-[#B91C1C] dark:text-[#EF4444]"
+                                    aria-label="Excluir entrada"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                            <span className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-                              + {formatMoney(trf.grossAmount, hideValues)}
-                            </span>
-                            {!cycleLocked && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => onRevertInterTransferToPending(trf.id)}
-                                  className="min-h-[32px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#B45309]"
-                                  title="Voltar para pendente"
-                                >
-                                  <RotateCcw className="w-3 h-3 inline mr-1" />
-                                  Pendente
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openEditTransferModal(trf)}
-                                  className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-                                  aria-label="Editar entrada"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteInterTransfer(trf.id)}
-                                  className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
-                                  aria-label="Excluir entrada"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
-              </div>
+
+              {(inflowStatusFilter === 'todos' || inflowStatusFilter === 'confirmado') && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Transferências confirmadas ({filteredConfirmed.length})
+                  </p>
+                  {filteredConfirmed.length === 0 ? (
+                    <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-6 text-center">
+                      Nenhuma entrada confirmada encontrada neste filtro.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
+                      {filteredConfirmed.map((trf) => {
+                        const split =
+                          trf.origin === 'Zeu -> Inter'
+                            ? computeZeuRecoverySplit(trf.grossAmount)
+                            : null;
+                        return (
+                          <div
+                            key={trf.id}
+                            className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                                {trf.origin}{' '}
+                                <span className="font-normal text-[#475569] dark:text-[#94A3B8]">
+                                  · {formatISOToBR(trf.date)} · Ciclo{' '}
+                                  {formatCompetenciaShort(trf.competencia)} · Confirmado
+                                </span>
+                              </p>
+                              {trf.note && (
+                                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                                  {trf.note}
+                                </p>
+                              )}
+                              {split && (
+                                <p className="text-[11px] text-[#0057B8] dark:text-[#3B82F6] font-medium">
+                                  50% Rep.: {formatMoney(split.restock50, hideValues)} · 20% Com.
+                                  Zeu: {formatMoney(split.zeuCommission20, hideValues)} · 30% Saldo:{' '}
+                                  {formatMoney(split.surplus30, hideValues)}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                              <span className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
+                                + {formatMoney(trf.grossAmount, hideValues)}
+                              </span>
+                              {!cycleLocked && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onRevertInterTransferToPending(trf.id)}
+                                    className="min-h-[32px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#B45309]"
+                                    title="Voltar para pendente"
+                                  >
+                                    <RotateCcw className="w-3 h-3 inline mr-1" />
+                                    Pendente
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditTransferModal(trf)}
+                                    className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+                                    aria-label="Editar entrada"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteInterTransfer(trf.id)}
+                                    className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
+                                    aria-label="Excluir entrada"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {inflowStatusFilter === 'pendente' && filteredPending.length === 0 && (
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-6 text-center">
+                  Nenhuma entrada pendente de conferência neste ciclo.
+                </p>
+              )}
             </section>
           </div>
         );
       })()}
 
       {/* ======================================================================== */}
-      {/* SUB-ABA: SAÍDAS DO MÊS (Cartões 1/N + Boletos/Pix/Recorrentes sem dup.) */}
+      {/* ABA 1: BALANÇO (Entradas Inter, Compras/Custos, Líquido 70/30, Teto)     */}
       {/* ======================================================================== */}
-      {currentSubView === 'saidas' && (
-        <div className="space-y-4">
-          {/* KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
-              <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Total Saídas do Ciclo
-              </p>
-              <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
-                {formatMoney(outflowsSummary.total, hideValues)}
-              </p>
-              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                {cycleOutflows.length} lançamento(s) consolidado(s)
-              </p>
-            </div>
-            <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
-              <p className="text-[11px] font-semibold text-[#047857] dark:text-[#10B981]">Pago</p>
-              <p className="text-xl font-extrabold num-value text-[#047857] dark:text-[#10B981] mt-0.5">
-                {formatMoney(outflowsSummary.paid, hideValues)}
-              </p>
-              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                {outflowsSummary.total > 0
-                  ? `${Math.round((outflowsSummary.paid / outflowsSummary.total) * 100)}% liquidado`
-                  : '0% liquidado'}
-              </p>
-            </div>
-            <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
-              <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B]">
-                Em aberto
-              </p>
-              <p className="text-xl font-extrabold num-value text-[#B45309] dark:text-[#F59E0B] mt-0.5">
-                {formatMoney(outflowsSummary.open, hideValues)}
-              </p>
-              <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                A pagar no ciclo
-              </p>
-            </div>
-            <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
-              <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Cartões × Boletos/Pix
-              </p>
-              <p className="text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
-                Cartões: {formatMoney(outflowsSummary.cardsTotal, hideValues)}
-              </p>
-              <p className="text-xs font-bold num-value text-[#0057B8] dark:text-[#3B82F6] mt-0.5">
-                Boletos/Pix: {formatMoney(outflowsSummary.billsTotal, hideValues)}
-              </p>
-            </div>
-          </div>
-
-          {/* Chart by Category (Pago vs Em aberto) */}
-          <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-                  <ArrowUpRight className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444]" />
-                  <span>Saídas por Categoria ({formatCompetenciaShort(selectedCompetencia)})</span>
-                </h2>
-                <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                  Consolidação de Cartões (1/N) + Boletos/Pix/Recorrentes sem duplicação de herdados
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('cartoes')}
-                  className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
-                >
-                  Ir p/ Cartões
-                </button>
-                <span className="text-[#CBD5E1] dark:text-[#334155]">·</span>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('boletos_pix')}
-                  className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
-                >
-                  Ir p/ Boletos e Pix
-                </button>
-              </div>
-            </div>
-
-            {outflowsSummary.byCategory.length === 0 ? (
-              <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-8 text-center">
-                Nenhuma saída registrada neste ciclo.
-              </p>
-            ) : (
-              <div className="h-60 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={outflowsSummary.byCategory}
-                    margin={{ top: 10, right: 12, left: 8, bottom: 4 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      tick={{ fill: colors.muted, fontSize: 11 }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      width={64}
-                      tickMargin={6}
-                      tick={{ fill: colors.muted, fontSize: 11 }}
-                      axisLine={false}
-                      tickLine={false}
-                      tickFormatter={(v: number) => (hideValues ? '•••' : formatCompactBRL(v))}
-                    />
-                    <Tooltip
-                      formatter={(v) => formatMoney(Number(v ?? 0), hideValues)}
-                      contentStyle={{
-                        backgroundColor: colors.card,
-                        borderColor: colors.border,
-                        borderRadius: 12,
-                        color: colors.text,
-                        fontSize: 12,
-                      }}
-                    />
-                    <Legend wrapperStyle={{ fontSize: 11 }} />
-                    <Bar
-                      dataKey="paid"
-                      name="Pago"
-                      stackId="status"
-                      fill={colors.positive}
-                      radius={[0, 0, 0, 0]}
-                      maxBarSize={44}
-                    />
-                    <Bar
-                      dataKey="open"
-                      name="Em aberto"
-                      stackId="status"
-                      fill={colors.warning}
-                      radius={[6, 6, 0, 0]}
-                      maxBarSize={44}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </section>
-
-          {/* Consolidated Itemized Outflows List */}
-          <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Lançamentos consolidados ({filteredOutflows.length})
-              </h3>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { id: 'todos', label: 'Todos status' },
-                    { id: 'abertos', label: 'Em aberto' },
-                    { id: 'pagos', label: 'Pagos' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setOutflowStatusFilter(opt.id)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
-                      outflowStatusFilter === opt.id
-                        ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] border-transparent'
-                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-                {(
-                  [
-                    { id: 'todos', label: 'Tudo' },
-                    { id: 'cartoes', label: 'Cartões' },
-                    { id: 'boletos', label: 'Boletos/Pix' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setOutflowTypeFilter(opt.id)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
-                      outflowTypeFilter === opt.id
-                        ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
-                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {filteredOutflows.length === 0 ? (
-              <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-6 text-center">
-                Nenhuma saída encontrada neste filtro.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-                {filteredOutflows.map((tx) => (
-                  <div
-                    key={tx.id}
-                    className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                          {tx.description}
-                        </span>
-                        {tx.totalInstallments > 1 && (
-                          <span className="px-1.5 py-0.5 rounded bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#3B82F6] text-[10px] font-bold num-value">
-                            {tx.installmentNumber}/{tx.totalInstallments}
-                          </span>
-                        )}
-                        {tx.isRecurring && (
-                          <span className="px-1.5 py-0.5 rounded bg-[#64748B]/12 text-[#475569] dark:text-[#94A3B8] text-[10px] font-semibold">
-                            Recorrente
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        {getPaymentChannelLabel(tx)} ·{' '}
-                        {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
-                        {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
-                      </p>
-                    </div>
-                    <div className="text-right shrink-0 space-y-0.5">
-                      <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatMoney(tx.amount, hideValues)}
-                      </p>
-                      <span
-                        className={`inline-block text-[10px] font-bold ${
-                          tx.checked
-                            ? 'text-[#047857] dark:text-[#10B981]'
-                            : 'text-[#B45309] dark:text-[#F59E0B]'
-                        }`}
-                      >
-                        {tx.checked ? 'Pago' : 'Em aberto'}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-
-      {currentSubView === 'resumo' && (
+      {mode === 'balanco' && (
         <>
-      {/* Regime de Caixa (Inter) × Regime de Competência (Checkpoint) — Separação Explícita */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-            Separação Caixa (Inter) × Competência (Checkpoint) —{' '}
-            {formatCompetenciaShort(selectedCompetencia)}
-          </p>
-          <button
-            type="button"
-            onClick={() => setShowLagTooltip((v) => !v)}
-            title="O Checkpoint registra a fotografia de venda/retenção do ciclo de referência (competência). As Entradas no Banco Inter registram o regime de caixa do mês em que o repasse efetivamente cai para pagar contas."
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
-          >
-            <Info className="w-3.5 h-3.5 shrink-0" />
-            <span>Entender defasagem venda × repasse</span>
-          </button>
-        </div>
-
-        {showLagTooltip && (
-          <div className="rounded-xl bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 px-3 py-2.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
-            <strong>Defasagem entre venda e repasse:</strong> o{' '}
-            <strong>Checkpoint Shoppbud</strong> registra a fotografia de vendas e retenção do
-            ciclo de referência (ex.: vendas de Outubro) — <em>não substitui o extrato de caixa</em>
-            . Já as <strong>Entradas no Banco Inter</strong> seguem o{' '}
-            <strong>regime de caixa do mês</strong> em que o repasse efetivamente cai na conta para
-            pagar as faturas e boletos (ex.: resgate de Outubro caindo no caixa de Novembro).
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Entradas de caixa no ciclo (Inter)
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Regime de caixa · {interSummary.transfers.length} transferência(s) no extrato Inter
-              </p>
-            </div>
-            <strong className="text-sm sm:text-base font-extrabold num-value text-[#047857] dark:text-[#10B981] shrink-0">
-              {formatMoney(interSummary.interTotalAvailable, hideValues)}
-            </strong>
-          </div>
-
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Checkpoint de referência do ciclo
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Referência de venda/retenção — não substitui o extrato de caixa
-              </p>
-            </div>
-            <div className="text-right shrink-0">
-              {summary.latestCheckpoint ? (
-                <>
-                  <p className="text-sm sm:text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                    {formatMoney(summary.latestCheckpoint.grossSalesShoppbud, hideValues)}
+          {/* Shoppbud Drop Alert (when Disponível para saque drops without day-01 withdrawal) */}
+          {interSummary.shoppbudDropAlert && (
+            <div className="rounded-2xl p-4 border border-[#B91C1C]/40 dark:border-[#EF4444]/40 bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                <div className="text-xs sm:text-sm space-y-0.5">
+                  <p className="font-bold">
+                    Alerta Shoppbud: queda de{' '}
+                    {formatMoney(interSummary.shoppbudDropAlert.dropAmount, hideValues)} no saldo
+                    disponível sem resgate do dia 01 registrado
                   </p>
-                  <p className="text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8] num-value">
-                    Disp. {formatMoney(summary.latestCheckpoint.availableShoppbud, hideValues)} (
-                    {hideValues
-                      ? '••%'
-                      : `Ret. ${summary.latestCheckpoint.retentionPct.toFixed(1).replace('.', ',')}%`}
-                    )
+                  <p className="text-xs opacity-90">
+                    Disponível caiu de{' '}
+                    <strong>
+                      {formatMoney(interSummary.shoppbudDropAlert.droppedFrom, hideValues)}
+                    </strong>{' '}
+                    para{' '}
+                    <strong>
+                      {formatMoney(interSummary.shoppbudDropAlert.droppedTo, hideValues)}
+                    </strong>
+                    . Verifique estorno/retenção ou registre a transferência{' '}
+                    <strong>Shoppbud → Inter</strong>.
                   </p>
-                </>
-              ) : (
-                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                  Sem checkpoint
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Shoppbud Drop Alert (when Disponível para saque drops without a day-01 Shoppbud -> Inter withdrawal) */}
-      {interSummary.shoppbudDropAlert && (
-        <div className="rounded-2xl p-4 border border-[#B91C1C]/40 dark:border-[#EF4444]/40 bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-            <div className="text-xs sm:text-sm space-y-0.5">
-              <p className="font-bold">
-                Alerta Shoppbud: queda de{' '}
-                {formatMoney(interSummary.shoppbudDropAlert.dropAmount, hideValues)} no saldo
-                disponível sem resgate do dia 01 registrado
-              </p>
-              <p className="text-xs opacity-90">
-                Disponível caiu de{' '}
-                <strong>{formatMoney(interSummary.shoppbudDropAlert.droppedFrom, hideValues)}</strong>{' '}
-                para{' '}
-                <strong>{formatMoney(interSummary.shoppbudDropAlert.droppedTo, hideValues)}</strong>.
-                Verifique estorno/retenção ou registre a transferência{' '}
-                <strong>Shoppbud → Inter</strong>.
-              </p>
-            </div>
-          </div>
-          {!cycleLocked && (
-            <button
-              type="button"
-              onClick={() => openNewTransferModal('Shoppbud -> Inter')}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#B91C1C] dark:bg-[#EF4444] text-white text-xs font-bold shrink-0"
-            >
-              Registrar resgate Shoppbud
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* KPI Row: Saldo no Inter vs Compromissos | Retenção Shoppbud (Pura) | Teto de Reposição */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
-        {/* Card 1: Saldo Disponível no Inter vs. Compromissos a Pagar */}
-        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
-          <div>
-            <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-              Saldo Disponível no Inter (Conta Central)
-            </p>
-            <p className="text-2xl sm:text-3xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
-              {formatMoney(interSummary.interTotalAvailable, hideValues)}
-            </p>
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-              {interSummary.shoppbudPendingWithdrawal > 0 || interSummary.pagbankPendingTransfer > 0
-                ? `+ ${formatMoney(interSummary.shoppbudPendingWithdrawal + interSummary.pagbankPendingTransfer, hideValues)} a sacar/transferir = ${formatMoney(interSummary.totalCycleCashAvailable, hideValues)}`
-                : `Total líquido disponível no ciclo`}
-            </p>
-          </div>
-          <div className="pt-2.5 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-[#475569] dark:text-[#94A3B8]">Compromissos a pagar no ciclo</span>
-              <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(monthTotals.totalContasPagar, hideValues)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#475569] dark:text-[#94A3B8]">
-                {interVsCommitmentsGap >= 0 ? 'Saldo projetado após pagar' : 'Diferença a cobrir'}
-              </span>
-              <span
-                className={`font-bold num-value ${
-                  interVsCommitmentsGap >= 0
-                    ? 'text-[#047857] dark:text-[#10B981]'
-                    : 'text-[#B91C1C] dark:text-[#EF4444]'
-                }`}
-              >
-                {interVsCommitmentsGap >= 0 ? '+' : '−'}{' '}
-                {formatMoney(Math.abs(interVsCommitmentsGap), hideValues)}
-              </span>
-            </div>
-          </div>
-        </section>
-
-        {/* Card 2: Retenção Shoppbud (PURA — sem PagBank nem Zeu) */}
-        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
-          <div>
-            <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-              Retenção Shoppbud (sem PagBank nem Zeu)
-            </p>
-            {interSummary.grossSalesShoppbud > 0 ? (
-              <div className="flex items-baseline gap-2.5 mt-1">
-                <p className="text-2xl sm:text-3xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                  {hideValues
-                    ? '•••%'
-                    : `${interSummary.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
-                </p>
-                <span className="text-sm font-semibold num-value text-[#475569] dark:text-[#94A3B8]">
-                  {formatMoney(interSummary.shoppbudRetentionBRL, hideValues)}
-                </span>
+                </div>
               </div>
-            ) : (
-              <p className="text-lg font-bold text-[#475569] dark:text-[#94A3B8] mt-1.5">
-                Aguardando checkpoint
-              </p>
-            )}
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-              1 − ({interSummary.shoppbudToInter > 0 ? 'Resgate' : 'Disponível'} Shoppbud ÷ Venda Bruta)
-            </p>
-          </div>
-          <div className="grid grid-cols-2 gap-2 pt-2.5 border-t border-[#E2E8F0] dark:border-[#243044] text-xs">
-            <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">Venda Bruta</p>
-              <p className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(interSummary.grossSalesShoppbud, hideValues)}
-              </p>
-            </div>
-            <div>
-              <p className="text-[#475569] dark:text-[#94A3B8]">
-                {interSummary.shoppbudToInter > 0 ? 'Resgate Inter' : 'Disp. saque'}
-              </p>
-              <p className="font-bold num-value text-[#047857] dark:text-[#10B981]">
-                {formatMoney(interSummary.shoppbudReferenceNet, hideValues)}
-              </p>
-            </div>
-          </div>
-        </section>
-
-        {/* Card 3: Teto de Compras de Reposição */}
-        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-2.5">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Teto de Compras de Reposição
-              </p>
-              {summary.hasActiveCeiling ? (
-                <>
-                  <p
-                    className={`text-2xl sm:text-3xl font-extrabold num-value mt-0.5 ${
-                      summary.disponivelReposicao < 0
-                        ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                        : 'text-[#047857] dark:text-[#10B981]'
-                    }`}
-                  >
-                    {formatMoney(summary.disponivelReposicao, hideValues)}
-                  </p>
-                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                    disponível de {formatMoney(summary.tetoAtivo, hideValues)} (
-                    {summary.isManualTeto ? 'manual' : 'automático'})
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="text-lg font-bold text-[#475569] dark:text-[#94A3B8] mt-1">
-                    Aguardando checkpoint / teto
-                  </p>
-                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                    Registre um checkpoint ou defina um teto manual
-                  </p>
-                </>
+              {!cycleLocked && (
+                <button
+                  type="button"
+                  onClick={() => openNewTransferModal('Shoppbud -> Inter')}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-[#B91C1C] dark:bg-[#EF4444] text-white text-xs font-bold shrink-0"
+                >
+                  Registrar resgate Shoppbud
+                </button>
               )}
             </div>
-            {!cycleLocked && (
-              <button
-                type="button"
-                onClick={openCeilingEditor}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-                title="Ajustar teto de compras"
-                aria-label="Ajustar teto de compras"
-              >
-                <SlidersHorizontal className="w-4 h-4" />
-              </button>
-            )}
-          </div>
+          )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-semibold">
-              <span className="text-[#475569] dark:text-[#94A3B8]">
-                Usado: {formatMoney(summary.consumidoReposicao, hideValues)}
-              </span>
-              <span
-                className={`num-value ${
-                  !summary.hasActiveCeiling
-                    ? 'text-[#475569] dark:text-[#94A3B8]'
-                    : summary.isExceeded
-                      ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                      : summary.isWarning80
-                        ? 'text-[#B45309] dark:text-[#F59E0B]'
-                        : 'text-[#047857] dark:text-[#10B981]'
-                }`}
-              >
-                {summary.hasActiveCeiling ? `${summary.percentUsed}%` : 'Sem teto'}
-              </span>
-            </div>
-            <div className="w-full h-2.5 rounded-full bg-[#E2E8F0] dark:bg-[#243044] overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${progressBarClass}`}
-                style={{ width: `${progressWidthPct}%` }}
-              />
-            </div>
-          </div>
-        </section>
-      </div>
+          {/* Top 4 Financial KPIs */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            {/* KPI 1: Entradas (Inter) */}
+            <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
+              <div>
+                <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Entradas (Inter)
+                </p>
+                <p className="text-2xl font-extrabold num-value text-[#047857] dark:text-[#10B981] mt-1">
+                  {formatMoney(interSummary.interTotalAvailable, hideValues)}
+                </p>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  {interSummary.confirmedTransfers.length} confirmada(s)
+                  {interSummary.pendingCount > 0
+                    ? ` · ${interSummary.pendingCount} pendente(s)`
+                    : ' no caixa do ciclo'}
+                </p>
+              </div>
+              <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
+                <span className="text-[#475569] dark:text-[#94A3B8]">Regime de caixa</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('entradas')}
+                  className="inline-flex items-center gap-1 font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                >
+                  <span>Ver entradas</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </section>
 
-      {/* Visual Alert Banner when Restock Ceiling exceeds 80% */}
-      {summary.hasActiveCeiling && summary.isWarning80 && (
-        <div
-          className={`rounded-2xl p-3.5 border flex items-start gap-3 text-xs sm:text-sm font-semibold ${
-            summary.isExceeded
-              ? 'bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 border-[#B91C1C]/35 dark:border-[#EF4444]/35 text-[#B91C1C] dark:text-[#FCA5A5]'
-              : 'bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 border-[#B45309]/35 dark:border-[#F59E0B]/35 text-[#B45309] dark:text-[#FCD34D]'
-          }`}
-        >
-          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-          <div>
-            <p>
-              {summary.isExceeded
-                ? `Teto de Reposição ultrapassado (${summary.percentUsed}% consumido)`
-                : `Alerta de Teto de Reposição: ${summary.percentUsed}% já consumido`}
-            </p>
-            <p className="text-xs font-normal opacity-90 mt-0.5">
-              Consumido em Compras de Reposição: {formatMoney(summary.consumidoReposicao, hideValues)}{' '}
-              de {formatMoney(summary.tetoAtivo, hideValues)}.
-            </p>
-          </div>
-        </div>
-      )}
+            {/* KPI 2: Compras / Custos */}
+            <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
+              <div>
+                <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Compras / Custos
+                </p>
+                <p className="text-2xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+                  {formatMoney(monthTotals.totalContasPagar, hideValues)}
+                </p>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5 num-value">
+                  Pago {formatMoney(monthTotals.totalPago, hideValues)} · Em aberto{' '}
+                  {formatMoney(monthTotals.faltaPagar, hideValues)}
+                </p>
+              </div>
+              <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
+                <span className="text-[#475569] dark:text-[#94A3B8]">Cartões + Fixos/Pix</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('compras_custos')}
+                  className="inline-flex items-center gap-1 font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                >
+                  <span>Ver saídas</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </section>
 
-      {/* Inline Manual Ceiling Adjustment Drawer */}
-      {editingCeiling && (
-        <form
-          onSubmit={handleSaveCeiling}
-          className="bg-white dark:bg-[#141B29] border border-[#0057B8]/40 dark:border-[#3B82F6]/40 rounded-2xl p-4 space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Configurar Teto de Compras de Reposição
-            </h2>
-            <button
-              type="button"
-              onClick={() => setEditingCeiling(false)}
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8]"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Teto manual (R$) — deixe vazio p/ automático (
-                {formatMoney(summary.tetoSugerido, hideValues)})
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                value={manualCeilingInput}
-                onChange={(e) => setManualCeilingInput(e.target.value)}
-                placeholder="Ex.: 4500,00"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Margem de segurança p/ teto automático (%)
-              </span>
-              <input
-                type="number"
-                min={0}
-                max={50}
-                step={1}
-                value={safetyMarginInput}
-                onChange={(e) => setSafetyMarginInput(e.target.value)}
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
-              />
-            </label>
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setEditingCeiling(false)}
-              className="min-h-[42px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
-            >
-              Cancelar
-            </button>
-            <button
-              type="submit"
-              className="min-h-[42px] px-4 rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white text-xs font-semibold"
-            >
-              Salvar teto
-            </button>
-          </div>
-        </form>
-      )}
-
-      {/* Extrato Editável de Transferências para o Banco Inter (Conta Central) */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-                <Landmark className="w-4 h-4 text-[#EA580C] dark:text-[#FB923C]" />
-                <span>
-                  Entradas no Banco Inter ({interSummary.confirmedTransfers.length} confirmada
-                  {interSummary.confirmedTransfers.length === 1 ? '' : 's'}
-                  {interSummary.pendingCount > 0 ? ` · ${interSummary.pendingCount} pendente(s)` : ''}
-                  )
-                </span>
-              </h2>
-
-              {/* Indicador visual discreto de divergência vs Checkpoint do mês anterior (Disp. + PagBank) */}
-              {interSummary.previousCheckpointComparison.hasPreviousCheckpoint && (
-                <span
-                  title={`Comparação visual (não altera o caixa): Entradas confirmadas no Inter (${formatMoney(interSummary.previousCheckpointComparison.confirmedInterTotal, hideValues)}) vs. Disp. + PagBank do Checkpoint de ${formatCompetenciaLong(interSummary.previousCheckpointComparison.prevCompetencia)} (${formatMoney(interSummary.previousCheckpointComparison.prevExpectedDispPlusPagbank, hideValues)}).`}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold border ${
-                    interSummary.previousCheckpointComparison.matches
-                      ? 'bg-[#047857]/10 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] border-[#047857]/25 dark:border-[#10B981]/30'
-                      : 'bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24] border-[#B45309]/30 dark:border-[#F59E0B]/35'
+            {/* KPI 3: Resultado Líquido */}
+            <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
+              <div>
+                <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Resultado Líquido
+                </p>
+                <p
+                  className={`text-2xl font-extrabold num-value mt-1 ${
+                    effectiveNetResult >= 0
+                      ? 'text-[#047857] dark:text-[#10B981]'
+                      : 'text-[#B91C1C] dark:text-[#EF4444]'
                   }`}
                 >
-                  {interSummary.previousCheckpointComparison.matches ? (
+                  {effectiveNetResult < 0 ? '− ' : ''}
+                  {formatMoney(Math.abs(effectiveNetResult), hideValues)}
+                </p>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  {savedClosing && cycleLocked
+                    ? 'Consolidado no fechamento'
+                    : 'Entradas (Inter) − Compras/Custos'}
+                </p>
+              </div>
+              <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  {hasProfitDistribution ? 'Regra 70% / 30% ativa' : 'Sem distribuição'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('fechamento')}
+                  className="inline-flex items-center gap-1 font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                >
+                  <span>Fechamento</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </section>
+
+            {/* KPI 4: Teto de Reposição */}
+            <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Teto de Reposição
+                  </p>
+                  {summary.hasActiveCeiling ? (
                     <>
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>
-                        Bate com o Checkpoint anterior (
-                        {formatCompetenciaShort(
-                          interSummary.previousCheckpointComparison.prevCompetencia
-                        )}
-                        )
-                      </span>
+                      <p
+                        className={`text-2xl font-extrabold num-value mt-1 ${
+                          summary.disponivelReposicao < 0
+                            ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                            : 'text-[#047857] dark:text-[#10B981]'
+                        }`}
+                      >
+                        {formatMoney(summary.disponivelReposicao, hideValues)}
+                      </p>
+                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate">
+                        livre de {formatMoney(summary.tetoAtivo, hideValues)} (
+                        {summary.isManualTeto ? 'manual' : 'auto'})
+                      </p>
                     </>
                   ) : (
                     <>
-                      <AlertTriangle className="w-3 h-3 shrink-0" />
-                      <span>
-                        Diferença de{' '}
-                        {formatMoney(
-                          interSummary.previousCheckpointComparison.absDiffBRL,
-                          hideValues
-                        )}{' '}
-                        vs. Checkpoint{' '}
-                        {formatCompetenciaShort(
-                          interSummary.previousCheckpointComparison.prevCompetencia
-                        )}
-                      </span>
+                      <p className="text-base font-bold text-[#475569] dark:text-[#94A3B8] mt-1.5">
+                        Aguardando teto
+                      </p>
+                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        Defina manual ou via checkpoint
+                      </p>
                     </>
                   )}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Conta central do ciclo {formatCompetenciaLong(selectedCompetencia)} · apenas entradas
-              confirmadas somam ao saldo do mês
-              {interSummary.previousCheckpointComparison.hasPreviousCheckpoint && (
-                <>
-                  {' '}
-                  · Ref. Checkpoint{' '}
-                  {formatCompetenciaShort(
-                    interSummary.previousCheckpointComparison.prevCompetencia
-                  )}{' '}
-                  (Disp. + PagBank):{' '}
-                  <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                    {formatMoney(
-                      interSummary.previousCheckpointComparison.prevExpectedDispPlusPagbank,
-                      hideValues
-                    )}
-                  </strong>
-                </>
-              )}
-            </p>
+                </div>
+                {!cycleLocked && (
+                  <button
+                    type="button"
+                    onClick={openCeilingEditor}
+                    className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] shrink-0"
+                    title="Ajustar teto de compras"
+                    aria-label="Ajustar teto de compras"
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold">
+                  <span className="text-[#475569] dark:text-[#94A3B8] num-value">
+                    Usado: {formatMoney(summary.consumidoReposicao, hideValues)}
+                  </span>
+                  <span
+                    className={`num-value ${
+                      !summary.hasActiveCeiling
+                        ? 'text-[#475569] dark:text-[#94A3B8]'
+                        : summary.isExceeded
+                          ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                          : summary.isWarning80
+                            ? 'text-[#B45309] dark:text-[#F59E0B]'
+                            : 'text-[#047857] dark:text-[#10B981]'
+                    }`}
+                  >
+                    {summary.hasActiveCeiling ? `${summary.percentUsed}%` : '—'}
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-[#E2E8F0] dark:bg-[#243044] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${progressBarClass}`}
+                    style={{ width: `${progressWidthPct}%` }}
+                  />
+                </div>
+              </div>
+            </section>
           </div>
-          {!cycleLocked && (
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              {INTER_TRANSFER_ORIGINS.map((origin) => (
+
+          {/* Visual Alert Banner when Restock Ceiling exceeds 80% */}
+          {summary.hasActiveCeiling && summary.isWarning80 && (
+            <div
+              className={`rounded-2xl p-3.5 border flex items-start gap-3 text-xs sm:text-sm font-semibold ${
+                summary.isExceeded
+                  ? 'bg-[#FEE2E2]/80 dark:bg-[#EF4444]/15 border-[#B91C1C]/35 dark:border-[#EF4444]/35 text-[#B91C1C] dark:text-[#FCA5A5]'
+                  : 'bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 border-[#B45309]/35 dark:border-[#F59E0B]/35 text-[#B45309] dark:text-[#FCD34D]'
+              }`}
+            >
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <div>
+                <p>
+                  {summary.isExceeded
+                    ? `Teto de Reposição ultrapassado (${summary.percentUsed}% consumido)`
+                    : `Alerta de Teto de Reposição: ${summary.percentUsed}% já consumido`}
+                </p>
+                <p className="text-xs font-normal opacity-90 mt-0.5">
+                  Consumido em Compras de Reposição:{' '}
+                  {formatMoney(summary.consumidoReposicao, hideValues)} de{' '}
+                  {formatMoney(summary.tetoAtivo, hideValues)}.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Inline Manual Ceiling Adjustment Drawer */}
+          {editingCeiling && (
+            <form
+              onSubmit={handleSaveCeiling}
+              className="bg-white dark:bg-[#141B29] border border-[#0057B8]/40 dark:border-[#3B82F6]/40 rounded-2xl p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Configurar Teto de Compras de Reposição
+                </h2>
                 <button
-                  key={origin}
                   type="button"
-                  onClick={() => openNewTransferModal(origin)}
-                  className="min-h-[36px] px-2.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] hover:border-[#0057B8] dark:hover:border-[#3B82F6] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC] transition-colors"
+                  onClick={() => setEditingCeiling(false)}
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569] dark:text-[#94A3B8]"
                 >
-                  + {origin.replace(' -> Inter', '')}
+                  <X className="w-4 h-4" />
                 </button>
-              ))}
-            </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Teto manual (R$) — deixe vazio p/ automático (
+                    {formatMoney(summary.tetoSugerido, hideValues)})
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={manualCeilingInput}
+                    onChange={(e) => setManualCeilingInput(e.target.value)}
+                    placeholder="Ex.: 4500,00"
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Margem de segurança p/ teto automático (%)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={1}
+                    value={safetyMarginInput}
+                    onChange={(e) => setSafetyMarginInput(e.target.value)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingCeiling(false)}
+                  className="min-h-[42px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="min-h-[42px] px-4 rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white text-xs font-semibold"
+                >
+                  Salvar teto
+                </button>
+              </div>
+            </form>
           )}
-        </div>
 
-        {/* Summary Strip by Origin (Confirmed only) */}
-        <div
-          className={`grid grid-cols-1 ${
-            interSummary.pwaInhouseToInter > 0 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
-          } gap-2.5 text-xs`}
-        >
-          {interSummary.pwaInhouseToInter > 0 && (
-            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-              <p className="text-[#475569] dark:text-[#94A3B8]">
-                PWA InHouse (dia 01) → Inter
-              </p>
-              <p className="text-base font-extrabold num-value text-[#7C3AED] dark:text-[#A78BFA] mt-0.5">
-                {formatMoney(interSummary.pwaInhouseToInter, hideValues)}
-              </p>
-            </div>
-          )}
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-            <p className="text-[#475569] dark:text-[#94A3B8]">PagBank → Inter (confirmado)</p>
-            <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
-              {formatMoney(interSummary.pagbankToInter, hideValues)}
-            </p>
-          </div>
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-            <p className="text-[#475569] dark:text-[#94A3B8]">
-              Shoppbud → Inter (resgate confirmado)
-            </p>
-            <p className="text-base font-extrabold num-value text-[#047857] dark:text-[#10B981] mt-0.5">
-              {formatMoney(interSummary.shoppbudToInter, hideValues)}
-            </p>
-          </div>
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-            <p className="text-[#475569] dark:text-[#94A3B8]">
-              Zeu → Inter (confirmado · 80% Empresa)
-            </p>
-            <p className="text-base font-extrabold num-value text-[#0057B8] dark:text-[#3B82F6] mt-0.5">
-              {formatMoney(interSummary.zeuGrossToInter, hideValues)}
-            </p>
-            {interSummary.zeuGrossToInter > 0 && (
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-1">
-                50% Reposição {formatMoney(interSummary.zeuRestock50, hideValues)} · 20% Com. Zeu{' '}
-                {formatMoney(interSummary.zeuCommission20, hideValues)} · 30% Saldo p/ o mês{' '}
-                {formatMoney(interSummary.zeuSurplus30, hideValues)}
-              </p>
-            )}
-          </div>
-        </div>
+          {/* Row 2: Registro Líquido 70/30 + Retenção Shoppbud (Defasagem separada do caixa) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Líquido Total + 70% Loja + 30% Evandro */}
+            <section className="lg:col-span-6 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Distribuição do Resultado · 70% Loja / 30% Evandro
+                  </h2>
+                  <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                    {savedClosing && cycleLocked
+                      ? `Valores consolidados no fechamento de ${formatCompetenciaLong(selectedCompetencia)}`
+                      : `Prévia em tempo real do ciclo ${formatCompetenciaShort(selectedCompetencia)}`}
+                  </p>
+                </div>
+                <span className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8] shrink-0">
+                  {savedClosing && cycleLocked ? 'Consolidado' : 'Prévia'}
+                </span>
+              </div>
 
-        {/* Visão / Lista de Entradas Pendentes de Conferência do Ciclo */}
-        <div className="rounded-xl border border-[#B45309]/30 dark:border-[#F59E0B]/30 bg-[#FEF3C7]/35 dark:bg-[#F59E0B]/8 p-3.5 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-xs font-bold text-[#92400E] dark:text-[#FBBF24] flex items-center gap-1.5">
-                <Clock className="w-3.5 h-3.5" />
-                <span>Entradas pendentes de conferência ({interSummary.pendingCount})</span>
-              </h3>
-              <p className="text-[11px] text-[#78350F] dark:text-[#FCD34D]/85">
-                Confira no extrato do Inter e confirme diretamente abaixo — sem reenviar o
-                formulário nem duplicar o saldo.
-              </p>
-            </div>
-            {interSummary.pendingTotalGross > 0 && (
-              <span className="text-xs font-extrabold num-value text-[#B45309] dark:text-[#FBBF24]">
-                Pendente: {formatMoney(interSummary.pendingTotalGross, hideValues)}
-              </span>
-            )}
-          </div>
-
-          {interSummary.pendingTransfers.length === 0 ? (
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-1">
-              Nenhuma entrada pendente de conferência em {formatCompetenciaLong(selectedCompetencia)}.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#B45309]/15 dark:divide-[#F59E0B]/20">
-              {interSummary.pendingTransfers.map((trf) => {
-                const isZeu = trf.origin === 'Zeu -> Inter';
-                const split = isZeu ? computeZeuRecoverySplit(trf.grossAmount) : null;
-                return (
-                  <div
-                    key={trf.id}
-                    className="py-2.5 first:pt-1 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Líquido Total
+                  </p>
+                  <p
+                    className={`text-lg font-extrabold num-value mt-0.5 ${
+                      effectiveNetResult >= 0
+                        ? 'text-[#047857] dark:text-[#10B981]'
+                        : 'text-[#B91C1C] dark:text-[#EF4444]'
+                    }`}
                   >
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                          {trf.origin}
-                        </span>
-                        <span className="text-[#475569] dark:text-[#94A3B8]">
-                          · Data {formatISOToBR(trf.date)} · Ciclo{' '}
-                          {formatCompetenciaShort(trf.competencia)}
-                        </span>
-                      </div>
-                      {trf.note && (
-                        <p className="text-[#475569] dark:text-[#94A3B8] break-words">
-                          Obs.: {trf.note}
-                        </p>
-                      )}
-                      {split && (
-                        <p className="text-[11px] text-[#0057B8] dark:text-[#3B82F6] font-medium">
-                          50% Reposição: {formatMoney(split.restock50, hideValues)} · 20% Comissão
-                          Zeu: {formatMoney(split.zeuCommission20, hideValues)} · 30% Saldo p/ o
-                          mês: {formatMoney(split.surplus30, hideValues)}
-                        </p>
-                      )}
-                    </div>
+                    {effectiveNetResult < 0 ? '− ' : ''}
+                    {formatMoney(Math.abs(effectiveNetResult), hideValues)}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    70% Loja (InHouse)
+                  </p>
+                  <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                    {formatMoney(effectiveMaster70, hideValues)}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    30% Evandro
+                  </p>
+                  <p className="text-lg font-extrabold num-value text-[#0057B8] dark:text-[#3B82F6] mt-0.5">
+                    {formatMoney(effectiveEvandro30, hideValues)}
+                  </p>
+                </div>
+              </div>
 
-                    <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
-                      <span className="text-sm font-extrabold num-value text-[#B45309] dark:text-[#FBBF24]">
-                        {formatMoney(trf.grossAmount, hideValues)}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={cycleLocked}
-                        onClick={() => onConfirmInterTransfer(trf.id)}
-                        className="min-h-[36px] px-3 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-[11px] font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+              {!hasProfitDistribution ? (
+                <p className="text-xs text-[#92400E] dark:text-[#FCD34D] bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/10 border border-[#B45309]/25 dark:border-[#F59E0B]/30 rounded-xl px-3 py-2">
+                  Resultado líquido zerado ou negativo no ciclo: divisão 70/30 mantida em R$ 0,00
+                  (sem distribuição em déficit).
+                </p>
+              ) : evandroAdvances > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
+                  <span className="text-[#475569] dark:text-[#94A3B8]">
+                    Adiantamentos Evandro no ciclo:{' '}
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(evandroAdvances, hideValues)}
+                    </strong>
+                  </span>
+                  <span className="font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                    Saldo líquido 30%: {formatMoney(evandroBalanceAfterAdvances, hideValues)}
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between text-xs pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
+                  <span className="text-[#475569] dark:text-[#94A3B8]">
+                    Base: caixa confirmado no Inter menos compromissos do ciclo
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('fechamento')}
+                    className="font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
+                  >
+                    Conferir no Fechamento
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* Retenção Shoppbud (Defasagem do mês anterior separada do caixa) */}
+            <section className="lg:col-span-6 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Retenção Shoppbud · Referência Separada do Caixa
+                  </h2>
+                  <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                    Fotografia de competência (sem PagBank nem Zeu) — não substitui o extrato Inter
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowLagTooltip((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
+                >
+                  <Info className="w-3.5 h-3.5" />
+                  <span>Defasagem</span>
+                </button>
+              </div>
+
+              {showLagTooltip && (
+                <div className="rounded-xl bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 px-3 py-2 text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
+                  O <strong>Checkpoint Shoppbud</strong> registra a venda bruta e retenção do mês
+                  de competência. O resgate cai no <strong>Banco Inter</strong> no ciclo seguinte
+                  (defasagem de repasse), mantido sempre separado do caixa atual.
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Retenção Shoppbud
+                  </p>
+                  {interSummary.grossSalesShoppbud > 0 ? (
+                    <>
+                      <p className="text-lg font-extrabold num-value text-[#B45309] dark:text-[#F59E0B] mt-0.5">
+                        {hideValues
+                          ? '•••%'
+                          : `${interSummary.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`}
+                      </p>
+                      <p className="text-[11px] num-value text-[#475569] dark:text-[#94A3B8]">
+                        {formatMoney(interSummary.shoppbudRetentionBRL, hideValues)}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-bold text-[#475569] dark:text-[#94A3B8] mt-1.5">
+                      Sem checkpoint
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Venda Bruta ({formatCompetenciaShort(selectedCompetencia)})
+                  </p>
+                  <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                    {formatMoney(interSummary.grossSalesShoppbud, hideValues)}
+                  </p>
+                  <p className="text-[11px] num-value text-[#047857] dark:text-[#10B981]">
+                    Disp.: {formatMoney(interSummary.shoppbudReferenceNet, hideValues)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Ref. mês anterior (
+                    {formatCompetenciaShort(
+                      interSummary.previousCheckpointComparison.prevCompetencia
+                    )}
+                    )
+                  </p>
+                  {interSummary.previousCheckpointComparison.hasPreviousCheckpoint ? (
+                    <>
+                      <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                        {formatMoney(
+                          interSummary.previousCheckpointComparison.prevExpectedDispPlusPagbank,
+                          hideValues
+                        )}
+                      </p>
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          interSummary.previousCheckpointComparison.matches
+                            ? 'text-[#047857] dark:text-[#10B981]'
+                            : 'text-[#B45309] dark:text-[#FBBF24]'
+                        }`}
                       >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Confirmar transferência</span>
-                      </button>
-                      {!cycleLocked && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => openEditTransferModal(trf)}
-                            className="min-h-[36px] px-2.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] text-[11px] font-semibold inline-flex items-center gap-1"
-                            aria-label="Editar entrada pendente"
-                            title="Editar entrada"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span>Editar</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteInterTransfer(trf.id)}
-                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
-                            aria-label="Excluir entrada pendente"
-                            title="Excluir entrada"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                        {interSummary.previousCheckpointComparison.matches
+                          ? 'Bate com Inter'
+                          : `Dif. ${formatMoney(
+                              interSummary.previousCheckpointComparison.absDiffBRL,
+                              hideValues
+                            )}`}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] mt-1.5">
+                      Sem checkpoint ant.
+                    </p>
+                  )}
+                </div>
+              </div>
 
-        {/* Entradas Confirmadas no Caixa do Inter */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981]" />
-              <span>Entradas confirmadas no caixa ({interSummary.confirmedTransfers.length})</span>
-            </h3>
-            <span className="text-xs font-bold num-value text-[#047857] dark:text-[#10B981]">
-              Total bruto: {formatMoney(interSummary.interGrossDeposited, hideValues)}
-            </span>
+              <div className="flex items-center justify-between text-xs pt-1 border-t border-[#E2E8F0] dark:border-[#243044]">
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  {checkpoints.length} checkpoint(s) registrado(s) neste ciclo
+                </span>
+                <button
+                  type="button"
+                  onClick={handleOpenCheckpoint}
+                  className="font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
+                >
+                  Registrar / Ver Checkpoints
+                </button>
+              </div>
+            </section>
           </div>
-
-          {interSummary.confirmedTransfers.length === 0 ? (
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-4 text-center">
-              Nenhuma transferência confirmada neste ciclo. Registre novas entradas acima ou
-              confirme uma entrada pendente.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-              {interSummary.confirmedTransfers.map((trf) => {
-                const isZeu = trf.origin === 'Zeu -> Inter';
-                const split = isZeu ? computeZeuRecoverySplit(trf.grossAmount) : null;
-                return (
-                  <div
-                    key={trf.id}
-                    className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                          {trf.origin}
-                        </span>
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#047857]/10 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] text-[10px] font-bold">
-                          Confirmada
-                        </span>
-                        <span className="text-[#475569] dark:text-[#94A3B8]">
-                          · {formatISOToBR(trf.date)} · Ciclo{' '}
-                          {formatCompetenciaShort(trf.competencia)}
-                        </span>
-                      </div>
-                      {trf.note && (
-                        <p className="text-[#475569] dark:text-[#94A3B8] break-words">{trf.note}</p>
-                      )}
-                      {split && (
-                        <p className="text-[11px] text-[#0057B8] dark:text-[#3B82F6] font-medium">
-                          50% Reposição: {formatMoney(split.restock50, hideValues)} · 20% Comissão
-                          Zeu: {formatMoney(split.zeuCommission20, hideValues)} (separada do fixo R$
-                          100,00) · 30% Saldo p/ o mês:{' '}
-                          {formatMoney(split.surplus30, hideValues)}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
-                      <span className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-                        + {formatMoney(trf.grossAmount, hideValues)}
-                      </span>
-                      {!cycleLocked && (
-                        <div className="flex items-center gap-1 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => onRevertInterTransferToPending(trf.id)}
-                            className="min-h-[34px] px-2.5 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#B45309] dark:hover:text-[#FBBF24] hover:border-[#B45309]/40 inline-flex items-center gap-1 transition-colors"
-                            title="Desfazer confirmação acidental e voltar para pendente"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Desfazer / Voltar para pendente</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditTransferModal(trf)}
-                            className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-                            aria-label="Editar entrada"
-                            title="Editar entrada"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteInterTransfer(trf.id)}
-                            className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-xl text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
-                            aria-label="Excluir entrada"
-                            title="Excluir entrada"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
 
       {/* 2 Objective Recharts Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -2630,87 +2192,6 @@ export function FluxoCaixaTab({
         </div>
       </section>
 
-      {/* Histórico de Checkpoints Shoppbud */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-              <Clock className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-              <span>Histórico de Checkpoints Shoppbud ({checkpoints.length})</span>
-            </h2>
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-              Referência de venda/retenção — não substitui o extrato de caixa
-            </p>
-          </div>
-          {!cycleLocked && (
-            <button
-              type="button"
-              onClick={openCheckpointModal}
-              className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
-            >
-              + Novo checkpoint
-            </button>
-          )}
-        </div>
-
-        {checkpoints.length === 0 ? (
-          <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-4 text-center">
-            Toque em <strong>Checkpoint Shoppbud</strong> para informar Venda Bruta (Shoppbud),
-            Disponível para saque e eventual saldo PagBank pendente. O app acompanha a Retenção
-            Shoppbud pura e alerta quedas sem resgate do dia 01.
-          </p>
-        ) : (
-          <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-            {checkpoints.map((cp, idx) => (
-              <div
-                key={cp.id}
-                className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-              >
-                <div className="space-y-0.5 min-w-0">
-                  <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                    {formatDateTimeBR(cp.recordedAt)}
-                    {idx === 0 && (
-                      <span className="ml-2 text-[#047857] dark:text-[#10B981] font-semibold">
-                        · Mais recente
-                      </span>
-                    )}
-                  </p>
-                  <p className="text-[#475569] dark:text-[#94A3B8]">
-                    Venda Bruta {formatMoney(cp.grossSalesShoppbud, hideValues)} · Disp. Shoppbud{' '}
-                    {formatMoney(cp.availableShoppbud, hideValues)}
-                    {cp.pagbankBalance > 0
-                      ? ` · PagBank pendente ${formatMoney(cp.pagbankBalance, hideValues)}`
-                      : ''}
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                  <div className="text-left sm:text-right">
-                    <p className="font-bold num-value text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-                      Ret. Shoppbud{' '}
-                      {hideValues ? '••%' : `${cp.retentionPct.toFixed(1).replace('.', ',')}%`}
-                    </p>
-                    <p className="text-[11px] num-value text-[#475569] dark:text-[#94A3B8]">
-                      Retido {formatMoney(cp.retentionAmount, hideValues)}
-                    </p>
-                  </div>
-                  {!cycleLocked && (
-                    <button
-                      type="button"
-                      onClick={() => onDeleteCheckpoint(cp.id)}
-                      className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
-                      aria-label="Excluir checkpoint"
-                      title="Excluir checkpoint"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
         </>
       )}
 

@@ -82,6 +82,7 @@ interface FaturasCartoesTabProps {
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
   openImportSignal?: number;
+  embedded?: boolean;
 }
 
 export function FaturasCartoesTab({
@@ -100,6 +101,7 @@ export function FaturasCartoesTab({
   onNavigateTab,
   onNotify,
   openImportSignal = 0,
+  embedded = false,
 }: FaturasCartoesTabProps) {
   const isMaster = effectiveRole === 'master';
   const activeCards = useMemo(() => getActiveCards(db), [db]);
@@ -469,7 +471,7 @@ export function FaturasCartoesTab({
   const handleFilterClick = (filter: OfficialPaymentFilter) => {
     if (filter === 'Boletos e Pix') {
       onChangePaymentFilter('Boletos e Pix');
-      onNavigateTab('boletos_pix');
+      onNavigateTab('compras_custos');
       return;
     }
     onChangePaymentFilter(filter);
@@ -478,12 +480,22 @@ export function FaturasCartoesTab({
     }
   };
 
+  useEffect(() => {
+    if (
+      selectedPaymentFilter !== 'Todos' &&
+      selectedPaymentFilter !== 'Boletos e Pix'
+    ) {
+      setCardName(selectedPaymentFilter);
+    }
+  }, [selectedPaymentFilter]);
+
   const consumesCeiling = Boolean(activeCatObj?.consumesRestockCeiling);
 
   return (
     <div className="space-y-4">
-      {/* Month selector + Official Payment Filters */}
-      <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
+      {/* Month selector + Official Payment Filters (hidden when embedded in ComprasCustosTab) */}
+      {!embedded && (
+        <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -586,6 +598,7 @@ export function FaturasCartoesTab({
           )}
         </div>
       </div>
+      )}
 
       {/* Discreet Operational Summary — Compromissos do Próximo Ciclo (Usuário / Evandro ONLY) */}
       {!isMaster && (

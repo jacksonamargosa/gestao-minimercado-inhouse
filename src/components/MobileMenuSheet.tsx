@@ -2,6 +2,7 @@ import {
   Calculator,
   Eye,
   EyeOff,
+  FileSearch,
   HelpCircle,
   LogOut,
   Monitor,
@@ -35,6 +36,7 @@ interface MobileMenuSheetProps {
   onToggleHideValues: () => void;
   onToggleTheme: () => void;
   onOpenSync: () => void;
+  onOpenAuditDrawer?: () => void;
   onOpenSettings: () => void;
   onOpenGuide: () => void;
   onNavigateTab: (tab: MainTab) => void;
@@ -57,6 +59,7 @@ export function MobileMenuSheet({
   onToggleHideValues,
   onToggleTheme,
   onOpenSync,
+  onOpenAuditDrawer,
   onOpenSettings,
   onOpenGuide,
   onNavigateTab,
@@ -237,6 +240,22 @@ export function MobileMenuSheet({
                 <span>{theme === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo escuro'}</span>
               </span>
             </button>
+
+            {isMasterView && onOpenAuditDrawer && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAuditDrawer();
+                }}
+                className="w-full min-h-[48px] px-4 flex items-center justify-between gap-3 text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
+              >
+                <span className="inline-flex items-center gap-3">
+                  <FileSearch className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
+                  <span>Detalhes / Auditoria (Checkpoint, OAuth e Logs)</span>
+                </span>
+              </button>
+            )}
 
             {isMasterView && (
               <button
