@@ -166,11 +166,33 @@ export type DueDateAlertStatus =
   | 'futuro'
   | 'sem_vencimento';
 
+export type DuplicateConflictType = 'installment_block' | 'invoice_overlap' | 'similarity';
+
+export type DuplicateResolutionAction = 'ignore' | 'link' | 'save_with_reason';
+
+export interface DuplicateResolutionDecision {
+  incomingId: string;
+  existingId: string;
+  action: DuplicateResolutionAction;
+  reason?: string;
+}
+
+export interface InvoiceOverlapSummary {
+  invoiceTotal: number;
+  linkedItemsSum: number;
+  difference: number;
+  cardName: string;
+  competencia: string;
+}
+
 export interface DuplicateConflictPair {
   id: string;
   incomingTx: FinanceTransaction;
   existingTx: FinanceTransaction;
   reasons: string[];
+  conflictType?: DuplicateConflictType;
+  hardBlock?: boolean;
+  invoiceOverlapSummary?: InvoiceOverlapSummary;
 }
 
 export type MainTab = 'balanco' | 'entradas' | 'compras_custos' | 'fechamento';
@@ -214,6 +236,8 @@ export interface RevenueEntry {
 export interface FinanceTransaction {
   id: string;
   groupId: string;
+  grupoParcelamentoId?: string;
+  linkedTransactionIds?: string[];
   kind: 'cartao' | 'combustivel' | 'fixo';
   sheetType?: SheetExpenseType;
   category?: ExpenseCategory;

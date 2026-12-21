@@ -3,6 +3,7 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
+  CopyCheck,
   FileSpreadsheet,
   Lock,
   Receipt,
@@ -32,6 +33,7 @@ import {
 import type { ThemeMode } from '../hooks/useTheme';
 import { FaturasCartoesTab } from './FaturasCartoesTab';
 import { BoletosPixTab } from './BoletosPixTab';
+import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
 
 interface ComprasCustosTabProps {
   db: LocalFinanceDB;
@@ -59,6 +61,7 @@ interface ComprasCustosTabProps {
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
   onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
+  onPullRecurringFixedExpenses?: (competencia: string) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -93,6 +96,7 @@ export function ComprasCustosTab({
   onDeleteTransaction,
   onBulkMarkPaid,
   onBulkDeleteTransactions,
+  onPullRecurringFixedExpenses,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -219,15 +223,27 @@ export function ComprasCustosTab({
           </div>
 
           {isMaster && (
-            <button
-              type="button"
-              disabled={cycleLocked}
-              onClick={handleImportClick}
-              className="min-h-[40px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors bg-[#7C3AED]/10 dark:bg-[#8B5CF6]/15 border-[#7C3AED]/35 dark:border-[#8B5CF6]/40 text-[#6D28D9] dark:text-[#C4B5FD] hover:bg-[#7C3AED]/18 disabled:opacity-45"
-            >
-              <FileSpreadsheet className="w-4 h-4 shrink-0" />
-              <span>Importar fatura</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onPullRecurringFixedExpenses && !cycleLocked && (
+                <button
+                  type="button"
+                  onClick={() => onPullRecurringFixedExpenses(selectedCompetencia)}
+                  className="min-h-[40px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors bg-[#047857]/10 dark:bg-[#10B981]/15 border-[#047857]/35 dark:border-[#10B981]/40 text-[#047857] dark:text-[#34D399] hover:bg-[#047857]/18"
+                >
+                  <CopyCheck className="w-4 h-4 shrink-0" />
+                  <span>Puxar contas fixas recorrentes</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={cycleLocked}
+                onClick={handleImportClick}
+                className="min-h-[40px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors bg-[#7C3AED]/10 dark:bg-[#8B5CF6]/15 border-[#7C3AED]/35 dark:border-[#8B5CF6]/40 text-[#6D28D9] dark:text-[#C4B5FD] hover:bg-[#7C3AED]/18 disabled:opacity-45"
+              >
+                <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                <span>Importar fatura</span>
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -308,6 +324,13 @@ export function ComprasCustosTab({
         />
       ) : (
         <>
+          <FutureCommitmentThermometer
+            db={db}
+            selectedCompetencia={selectedCompetencia}
+            hideValues={hideValues}
+            onSelectCompetencia={onChangeCompetencia}
+          />
+
           <FaturasCartoesTab
             embedded
             db={db}

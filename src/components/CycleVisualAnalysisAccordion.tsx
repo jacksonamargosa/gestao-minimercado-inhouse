@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   ChevronDown,
   ChevronUp,
@@ -383,6 +384,49 @@ export function CycleVisualAnalysisAccordion({
     )}), deixando o caixa real em ${formatMoney(liquidoReal, hideValues)}.`;
   }, [retiradaCrystian, liquidoReal, liquidoOperacional, hideValues]);
 
+  // Deterministic monthly anomalies (NO AI) — rendered ONLY when a metric deviates significantly from 3-cycle average
+  const monthlyAnomalies = useMemo(() => {
+    const items: string[] = [];
+    if (avg3Metrics && avg3Metrics.count >= 2) {
+      if (
+        avg3Metrics.saidas !== null &&
+        avg3Metrics.saidas > 0.01 &&
+        totalSaidas > avg3Metrics.saidas * 1.2
+      ) {
+        const pct = Math.round(((totalSaidas - avg3Metrics.saidas) / avg3Metrics.saidas) * 100);
+        items.push(
+          `Saídas ${hideValues ? '••%' : `+${pct}%`} acima da média dos últimos ${avg3Metrics.count} meses (${formatMoney(avg3Metrics.saidas, hideValues)})`
+        );
+      }
+      if (
+        avg3Metrics.entradas !== null &&
+        avg3Metrics.entradas > 0.01 &&
+        entradasInter < avg3Metrics.entradas * 0.8
+      ) {
+        const pct = Math.round(((avg3Metrics.entradas - entradasInter) / avg3Metrics.entradas) * 100);
+        items.push(
+          `Entradas ${hideValues ? '••%' : `−${pct}%`} abaixo da média dos últimos ${avg3Metrics.count} meses (${formatMoney(avg3Metrics.entradas, hideValues)})`
+        );
+      }
+      if (
+        avg3Metrics.liquido !== null &&
+        avg3Metrics.liquido > 0.01 &&
+        activeLiquido < avg3Metrics.liquido * 0.65
+      ) {
+        const pct = Math.round(((avg3Metrics.liquido - activeLiquido) / avg3Metrics.liquido) * 100);
+        items.push(
+          `Saldo líquido ${hideValues ? '••%' : `−${pct}%`} abaixo da média recente (${formatMoney(avg3Metrics.liquido, hideValues)})`
+        );
+      }
+    }
+    if (pesoCompromissosPct !== null && pesoCompromissosPct > 95) {
+      items.push(
+        `Peso dos compromissos em ${formatPct(pesoCompromissosPct, hideValues)} das entradas no Inter`
+      );
+    }
+    return items;
+  }, [avg3Metrics, totalSaidas, entradasInter, activeLiquido, pesoCompromissosPct, hideValues]);
+
   return (
     <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl overflow-hidden">
       {/* Accordion Header */}
@@ -395,14 +439,20 @@ export function CycleVisualAnalysisAccordion({
         >
           <BarChart3 className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
           <div className="min-w-0">
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-              <span>Análise Visual do Período</span>
+            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-2">
+              <span>Análise Visual e Estatística (sem IA)</span>
               <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
                 ({formatCompetenciaShort(selectedCompetencia)})
               </span>
+              {monthlyAnomalies.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
+                  <AlertTriangle className="w-3 h-3" />
+                  {monthlyAnomalies.length} anomalia(s)
+                </span>
+              )}
             </h2>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate">
-              3 gráficos operacionais + resumo estatístico determinístico do ciclo
+              3 gráficos operacionais, projeção 1/N e resumo estatístico determinístico do ciclo
             </p>
           </div>
           <span className="ml-auto sm:ml-2 p-1 rounded-lg text-[#475569] dark:text-[#94A3B8]">
@@ -818,6 +868,21 @@ export function CycleVisualAnalysisAccordion({
                 </div>
               </div>
             </div>
+
+            {/* Faixa discreta: Anomalias do Mês (renderiza SOMENTE quando há desvio relevante da média) */}
+            {monthlyAnomalies.length > 0 && (
+              <div className="rounded-xl bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/12 border border-[#B45309]/35 dark:border-[#F59E0B]/35 px-3 py-2.5 space-y-1 text-xs">
+                <p className="font-bold text-[#92400E] dark:text-[#FCD34D] flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Anomalias do Mês (desvio relevante vs. média)</span>
+                </p>
+                <ul className="space-y-0.5 text-[11px] text-[#78350F] dark:text-[#FDE68A] pl-5 list-disc">
+                  {monthlyAnomalies.map((msg, idx) => (
+                    <li key={idx}>{msg}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {/* Nota societária automática */}
             <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3 space-y-1.5 text-xs leading-relaxed">

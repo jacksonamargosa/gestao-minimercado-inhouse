@@ -2,9 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calculator,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  CopyCheck,
   CreditCard,
   Database,
+  Eye,
   HelpCircle,
   History,
   Info,
@@ -15,6 +21,7 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Unlock,
   X,
@@ -50,6 +57,7 @@ import {
   getReconciliationToleranceBRL,
   isCycleCloseWindowOpen,
   isCycleLocked,
+  PARTNERSHIP_START_COMPETENCIA,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -121,6 +129,7 @@ interface FechamentoConfigTabProps {
   onSaveHistoricalCycle?: (summary: HistoricalClosingSummary) => Promise<void> | void;
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
   onRequestAddInterTransfer?: (entry: InterTransferEntry) => void;
+  onPullRecurringFixedExpenses?: (competencia: string) => void;
   onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -154,6 +163,7 @@ export function FechamentoConfigTab({
   onSaveHistoricalCycle,
   onDeleteHistoricalCycle,
   onRequestAddInterTransfer,
+  onPullRecurringFixedExpenses,
   onOpenQuickCapture,
   onNotify,
 }: FechamentoConfigTabProps) {
@@ -276,6 +286,9 @@ export function FechamentoConfigTab({
   const [showLagTooltip, setShowLagTooltip] = useState(false);
   const [activeTooltipKey, setActiveTooltipKey] = useState<string | null>(null);
   const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
+  const [techDrawerOpen, setTechDrawerOpen] = useState(false);
+  const [lockedDupDetailsOpen, setLockedDupDetailsOpen] = useState(false);
+  const [copiedWhatsapp7030, setCopiedWhatsapp7030] = useState(false);
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
   const [quickInterModalOpen, setQuickInterModalOpen] = useState(false);
@@ -285,6 +298,7 @@ export function FechamentoConfigTab({
     getDefaultDateForCompetencia(selectedCompetencia)
   );
   const [quickInterAmount, setQuickInterAmount] = useState('');
+  const [quickGrossSaleAmount, setQuickGrossSaleAmount] = useState('');
   const [quickInterStatus, setQuickInterStatus] = useState<InterTransferStatus>('confirmada');
   const [quickInterDescription, setQuickInterDescription] = useState('');
   const [toleranceInput, setToleranceInput] = useState(() =>
@@ -732,33 +746,48 @@ export function FechamentoConfigTab({
     setQuickInterOrigin('Shoppbud -> Inter');
     setQuickInterDate(getDefaultDateForCompetencia(selectedCompetencia));
     setQuickInterAmount('');
+    setQuickGrossSaleAmount(grossSales > 0 ? formatCurrencyInputValue(grossSales) : '');
     setQuickInterStatus('confirmada');
     setQuickInterDescription('');
     setQuickInterModalOpen(true);
   };
 
   const handleSubmitQuickInter = () => {
-    const parsed = parseBRL(quickInterAmount);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      onNotify('Informe um valor válido maior que R$ 0,00 para a entrada no Inter.', 'warning');
+    const parsedEntry = parseBRL(quickInterAmount);
+    const parsedGross = parseBRL(quickGrossSaleAmount);
+    const hasEntry = Number.isFinite(parsedEntry) && parsedEntry > 0;
+    const hasGross = Number.isFinite(parsedGross) && parsedGross > 0;
+
+    if (!hasEntry && !hasGross) {
+      onNotify('Informe o valor da entrada no Inter ou a Venda Bruta de referência.', 'warning');
       return;
     }
-    const entry = createInterTransferEntry({
-      competencia: selectedCompetencia,
-      origin: quickInterOrigin,
-      date: quickInterDate || getDefaultDateForCompetencia(selectedCompetencia),
-      grossAmount: Number(parsed.toFixed(2)),
-      status: quickInterStatus,
-      note:
-        quickInterDescription.trim() ||
-        `${quickInterOrigin} (${formatCompetenciaShort(selectedCompetencia)})`,
-      createdBy: currentUserEmail,
-    });
-    if (onRequestAddInterTransfer) {
-      onRequestAddInterTransfer(entry);
-    } else {
-      onNotify('Ação de entrada no Inter indisponível nesta visualização.', 'warning');
+
+    if (hasGross) {
+      setGrossInput(formatCurrencyInputValue(parsedGross));
     }
+
+    if (hasEntry) {
+      const entry = createInterTransferEntry({
+        competencia: selectedCompetencia,
+        origin: quickInterOrigin,
+        date: quickInterDate || getDefaultDateForCompetencia(selectedCompetencia),
+        grossAmount: Number(parsedEntry.toFixed(2)),
+        status: quickInterStatus,
+        note:
+          quickInterDescription.trim() ||
+          `${quickInterOrigin} (${formatCompetenciaShort(selectedCompetencia)})`,
+        createdBy: currentUserEmail,
+      });
+      if (onRequestAddInterTransfer) {
+        onRequestAddInterTransfer(entry);
+      } else {
+        onNotify('Ação de entrada no Inter indisponível nesta visualização.', 'warning');
+      }
+    } else if (hasGross) {
+      onNotify(`Venda Bruta atualizada para ${formatMoney(parsedGross, hideValues)}.`);
+    }
+
     setQuickInterModalOpen(false);
   };
 
@@ -766,11 +795,50 @@ export function FechamentoConfigTab({
     setActiveTooltipKey((prev) => (prev === key ? null : key));
   };
 
+  const isPartnershipActive = selectedCompetencia >= PARTNERSHIP_START_COMPETENCIA;
+  const liquidoOperacionalLimpo = Number((netProfit + currentCycleRetiradaCrystian).toFixed(2));
+
+  // 3-Step Closing Checklist (visible when cycle is Aberto)
+  const checklistStep1Done =
+    totalEntradasLiquidas > 0 || interSummary.confirmedTransfers.length > 0;
+  const checklistStep2Done = totalDespesasCiclo > 0 || cycleTxs.length > 0;
+  const checklistStep3Done = cycleDuplicatePairs.length === 0;
+  const checklistCompletedCount =
+    (checklistStep1Done ? 1 : 0) + (checklistStep2Done ? 1 : 0) + (checklistStep3Done ? 1 : 0);
+  const isChecklistComplete = checklistCompletedCount === 3;
+
+  const handleCopy7030WhatsappSummary = async () => {
+    const compLabel = formatCompetenciaLong(selectedCompetencia);
+    const lines = [
+      `*Resumo Mensal — Minimercado InHouse (${compLabel})*`,
+      `• Entradas (Inter): ${formatMoney(totalEntradasLiquidas, false)}`,
+      `• Saídas / Compromissos: ${formatMoney(totalDespesasCiclo, false)}`,
+      `• Líquido Total: ${formatMoney(netProfit, false)}`,
+      '',
+      `*Divisão 70/30 (${hasProfit ? 'Saldo positivo' : 'Sem distribuição por déficit'}):*`,
+      `• 70% Loja (InHouse): ${formatMoney(masterShare70, false)}`,
+      `• 30% Evandro: ${formatMoney(evandroShare30, false)}`,
+    ];
+    if (evandroAdvances > 0) {
+      lines.push(`• Adiantamentos Evandro: ${formatMoney(evandroAdvances, false)}`);
+      lines.push(`• Saldo a repassar Evandro: ${formatMoney(evandroFinalToReceive, false)}`);
+    }
+    const text = lines.join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedWhatsapp7030(true);
+      onNotify('Resumo 70/30 do mês copiado para colar no WhatsApp!');
+      window.setTimeout(() => setCopiedWhatsapp7030(false), 2600);
+    } catch {
+      onNotify('Não foi possível copiar automaticamente. Tente novamente.', 'warning');
+    }
+  };
+
   return (
     <div className="space-y-4">
-      {/* Header + Year/Month/Full History Navigation */}
+      {/* Clean Top Header: Cycle Selector (Ano / Mês / < >), Ver todo o histórico, and 1 Primary Action Button */}
       <div className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
@@ -786,26 +854,24 @@ export function FechamentoConfigTab({
             </div>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {isHistoricalFallback
-                ? 'Modo Histórico/Consolidado (Historico_Fechamento) · visualização protegida contra sobrescrita'
-                : 'Consolidação do ciclo, regra 70/30, Prestação de Contas Evandro e categorias'}
+                ? 'Modo Histórico/Consolidado (Historico_Fechamento) · protegido contra sobrescrita'
+                : 'Consolidação mensal, regra 70/30 e Prestação de Contas Evandro'}
             </p>
           </div>
 
-          <CycleNavigationBar
-            db={db}
-            selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={onChangeCompetencia}
-            hideValues={hideValues}
-            isMaster={true}
-            cashViewMode={cashViewMode}
-            onChangeCashViewMode={setCashViewMode}
-            onSaveHistoricalCycle={onSaveHistoricalCycle}
-            onDeleteHistoricalCycle={onDeleteHistoricalCycle}
-          />
-        </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <CycleNavigationBar
+              db={db}
+              selectedCompetencia={selectedCompetencia}
+              onChangeCompetencia={onChangeCompetencia}
+              hideValues={hideValues}
+              isMaster={true}
+              cashViewMode={cashViewMode}
+              onChangeCashViewMode={setCashViewMode}
+              onSaveHistoricalCycle={onSaveHistoricalCycle}
+              onDeleteHistoricalCycle={onDeleteHistoricalCycle}
+            />
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
-          <div className="flex flex-wrap items-center gap-2">
             {cycleLocked ? (
               <button
                 type="button"
@@ -813,9 +879,9 @@ export function FechamentoConfigTab({
                   setReopenReason('');
                   setReopenModalOpen(true);
                 }}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors"
+                className="min-h-[42px] px-4 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors whitespace-nowrap"
               >
-                <Unlock className="w-3.5 h-3.5 shrink-0" />
+                <Unlock className="w-4 h-4 shrink-0" />
                 <span>Reabrir para editar</span>
               </button>
             ) : (
@@ -823,33 +889,16 @@ export function FechamentoConfigTab({
                 type="button"
                 disabled={lockBlockedBySync || lockBlockedByDivergence}
                 onClick={() => handleSaveAndLock(true)}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className={`min-h-[42px] px-4 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isChecklistComplete
+                    ? 'bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] dark:text-[#0B0F17] ring-2 ring-[#047857]/30 dark:ring-[#10B981]/35'
+                    : 'bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB]'
+                }`}
               >
-                <Lock className="w-3.5 h-3.5 shrink-0" />
-                <span>Salvar e Travar Ciclo</span>
+                <Lock className="w-4 h-4 shrink-0" />
+                <span>Salvar e Fechar Ciclo</span>
               </button>
             )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {onOpenAuditDrawer && (
-              <button
-                type="button"
-                onClick={() => onOpenAuditDrawer('logs')}
-                className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
-              >
-                <History className="w-3.5 h-3.5 shrink-0 text-[#0057B8] dark:text-[#3B82F6]" />
-                <span>Auditoria / Logs</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="min-h-[38px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] transition-colors"
-            >
-              <Settings className="w-3.5 h-3.5 shrink-0" />
-              <span>Planilha & Cartões</span>
-            </button>
           </div>
         </div>
       </div>
@@ -869,107 +918,164 @@ export function FechamentoConfigTab({
               <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
                 {cycleLocked
                   ? 'Sem lançamentos individuais neste ciclo — exibindo totais consolidados protegidos contra sobrescrita acidental com R$ 0,00.'
-                  : 'Ciclo reaberto para edição — altere os valores abaixo ou use os atalhos rápidos para registrar entradas, contas ou faturas.'}
+                  : 'Ciclo reaberto para edição — ajuste os valores abaixo ou use os atalhos rápidos para registrar entradas, contas ou faturas.'}
               </p>
             </div>
           </div>
-          {cycleLocked && (
-            <button
-              type="button"
-              onClick={() => {
-                setReopenReason('');
-                setReopenModalOpen(true);
-              }}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
-            >
-              <Unlock className="w-3.5 h-3.5 shrink-0" />
-              <span>Reabrir para editar</span>
-            </button>
-          )}
         </div>
       )}
 
-      {/* Locked Banner for Non-Historical Closed Cycles */}
-      {cycleLocked && !isHistoricalFallback && (
-        <div className="print:hidden rounded-2xl p-3.5 border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#047857]/8 dark:bg-[#10B981]/12 text-[#0F172A] dark:text-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#047857] dark:text-[#10B981]" />
-            <div>
-              <p className="font-bold text-[#047857] dark:text-[#10B981]">
-                Ciclo fechado e travado
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                Campos e lançamentos de {formatCompetenciaLong(selectedCompetencia)} estão
-                protegidos. Clique em &ldquo;Reabrir para editar&rdquo; caso precise ajustar este
-                mês.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setReopenReason('');
-              setReopenModalOpen(true);
-            }}
-            className="min-h-[40px] px-3.5 rounded-xl bg-[#B45309] hover:bg-[#92400E] dark:bg-[#F59E0B] dark:hover:bg-[#D97706] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
-          >
-            <Unlock className="w-3.5 h-3.5 shrink-0" />
-            <span>Reabrir para editar</span>
-          </button>
-        </div>
-      )}
-
-      {/* Quick-Entry Shortcuts Bar (Visible whenever cycle is Aberto / unlocked) */}
+      {/* 3-Step Closing Checklist + Quick-Entry Shortcuts Bar (Visible when cycle is Aberto) */}
       {!cycleLocked && (
-        <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
+        <div className="print:hidden space-y-3">
+          {/* Mini Checklist de Fechamento (3 passos) */}
+          <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6]" />
-                <span>Atalhos Rápidos do Ciclo ({formatCompetenciaShort(selectedCompetencia)})</span>
+                <CheckCircle2
+                  className={`w-4 h-4 ${
+                    isChecklistComplete
+                      ? 'text-[#047857] dark:text-[#10B981]'
+                      : 'text-[#0057B8] dark:text-[#3B82F6]'
+                  }`}
+                />
+                <span>Checklist de Fechamento ({checklistCompletedCount}/3)</span>
               </h2>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Lance diretamente neste mês aberto — compras parceladas (1/N) são projetadas
-                automaticamente nos ciclos futuros.
-              </p>
+              {isChecklistComplete ? (
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-[#047857]/12 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]">
+                  Pronto para &ldquo;Salvar e Fechar Ciclo&rdquo;
+                </span>
+              ) : (
+                <span className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                  Conclua as 3 etapas antes de fechar o mês
+                </span>
+              )}
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={openQuickInterModal}
-              className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#047857]/8 dark:bg-[#10B981]/12 hover:bg-[#047857]/15 dark:hover:bg-[#10B981]/20 text-[#047857] dark:text-[#34D399] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <Landmark className="w-4 h-4 shrink-0" />
-              <span>+ Nova Entrada (Inter)</span>
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+              {[
+                {
+                  num: '1',
+                  label: 'Entradas conferidas',
+                  done: checklistStep1Done,
+                  hint: checklistStep1Done
+                    ? formatMoney(totalEntradasLiquidas, hideValues)
+                    : 'Lance ou confira Inter',
+                },
+                {
+                  num: '2',
+                  label: 'Contas/Faturas lançadas',
+                  done: checklistStep2Done,
+                  hint: checklistStep2Done
+                    ? formatMoney(totalDespesasCiclo, hideValues)
+                    : 'Puxe fixas ou lance faturas',
+                },
+                {
+                  num: '3',
+                  label: 'Sem duplicidades',
+                  done: checklistStep3Done,
+                  hint: checklistStep3Done
+                    ? 'Nenhuma suspeita'
+                    : `${cycleDuplicatePairs.length} suspeita(s) pendente(s)`,
+                },
+              ].map((step) => (
+                <div
+                  key={step.num}
+                  className={`rounded-xl border px-3 py-2 flex items-center gap-2.5 ${
+                    step.done
+                      ? 'bg-[#047857]/8 dark:bg-[#10B981]/12 border-[#047857]/30 dark:border-[#10B981]/30'
+                      : 'bg-[#F8FAFC] dark:bg-[#0B0F17] border-[#E2E8F0] dark:border-[#243044]'
+                  }`}
+                >
+                  <span
+                    className={`w-6 h-6 rounded-full text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
+                      step.done
+                        ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                        : 'bg-[#E2E8F0] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    {step.done ? <Check className="w-3.5 h-3.5" /> : step.num}
+                  </span>
+                  <div className="min-w-0">
+                    <p
+                      className={`font-bold truncate ${
+                        step.done
+                          ? 'text-[#047857] dark:text-[#34D399]'
+                          : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                      }`}
+                    >
+                      {step.num}. {step.label}
+                    </p>
+                    <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] truncate num-value">
+                      {step.hint}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
 
-            <button
-              type="button"
-              onClick={() => onOpenQuickCapture?.('fixed_debit')}
-              className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/35 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 hover:bg-[#0057B8]/15 dark:hover:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#60A5FA] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <Receipt className="w-4 h-4 shrink-0" />
-              <span>+ Conta Fixa / Débito</span>
-            </button>
+          {/* Barra de Atalhos Rápidos + Puxar Contas Fixas Recorrentes */}
+          <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                  <Plus className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6]" />
+                  <span>Atalhos Rápidos ({formatCompetenciaShort(selectedCompetencia)})</span>
+                </h2>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                  Parcelamentos 1/N projetam automaticamente nos meses seguintes em previsão sem
+                  duplicar faturas fechadas.
+                </p>
+              </div>
+              {onPullRecurringFixedExpenses && (
+                <button
+                  type="button"
+                  onClick={() => onPullRecurringFixedExpenses(selectedCompetencia)}
+                  className="min-h-[38px] px-3 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#047857]/10 dark:bg-[#10B981]/15 hover:bg-[#047857]/18 text-[#047857] dark:text-[#34D399] text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <CopyCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>Puxar contas fixas recorrentes</span>
+                </button>
+              )}
+            </div>
 
-            <button
-              type="button"
-              onClick={() => onOpenQuickCapture?.('card_installment')}
-              className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#B45309]/35 dark:border-[#F59E0B]/35 bg-[#B45309]/8 dark:bg-[#F59E0B]/12 hover:bg-[#B45309]/15 dark:hover:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#FBBF24] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <CreditCard className="w-4 h-4 shrink-0" />
-              <span>+ Fatura / Compra Cartão (1/N)</span>
-            </button>
-          </div>
-        </section>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={openQuickInterModal}
+                className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#047857]/35 dark:border-[#10B981]/35 bg-[#047857]/8 dark:bg-[#10B981]/12 hover:bg-[#047857]/15 dark:hover:bg-[#10B981]/20 text-[#047857] dark:text-[#34D399] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Landmark className="w-4 h-4 shrink-0" />
+                <span>+ Entrada / Venda Bruta</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenQuickCapture?.('fixed_debit')}
+                className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/35 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 hover:bg-[#0057B8]/15 dark:hover:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#60A5FA] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Receipt className="w-4 h-4 shrink-0" />
+                <span>+ Conta Fixa / Débito</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenQuickCapture?.('card_installment')}
+                className="min-h-[46px] px-3.5 py-2.5 rounded-xl border border-[#B45309]/35 dark:border-[#F59E0B]/35 bg-[#B45309]/8 dark:bg-[#F59E0B]/12 hover:bg-[#B45309]/15 dark:hover:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#FBBF24] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <CreditCard className="w-4 h-4 shrink-0" />
+                <span>+ Fatura / Compra no Cartão (1/N)</span>
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
-      {/* Anti-Duplicity Audit Before Closing */}
+      {/* Anti-Duplicity Audit Before Closing — Hides direct Remove/Ignore buttons when cycle is Travado */}
       {cycleDuplicatePairs.length > 0 && (
         <section className="print:hidden rounded-2xl border-2 border-[#B45309]/50 dark:border-[#F59E0B]/50 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 p-4 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 text-[#B45309] dark:text-[#F59E0B] shrink-0 mt-0.5" />
               <div>
@@ -977,41 +1083,36 @@ export function FechamentoConfigTab({
                   Conferência Anti-Duplicidade — {cycleDuplicatePairs.length} suspeita(s) no ciclo
                 </h2>
                 <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                  Revise os pares abaixo pela chave exata (Cartão + Data exata + Valor exato +
-                  Parcela) antes de fechar e travar o ciclo.
+                  {cycleLocked
+                    ? 'Ciclo travado: ações de remoção/ignorar ficam ocultas até reabrir o ciclo.'
+                    : 'Revise os pares abaixo pela chave exata (Cartão + Data exata + Valor exato + Parcela) antes de fechar o ciclo.'}
                 </p>
               </div>
             </div>
 
-            <label
-              className={`inline-flex items-center gap-2 text-xs font-semibold px-3 py-2 rounded-xl bg-white/85 dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shrink-0 select-none ${
-                cycleLocked
-                  ? 'opacity-50 cursor-not-allowed text-[#64748B]'
-                  : 'cursor-pointer text-[#0F172A] dark:text-[#F8FAFC]'
-              }`}
-            >
-              <input
-                type="checkbox"
-                checked={allDuplicatesSelected}
-                disabled={cycleLocked}
-                onChange={toggleSelectAllDuplicates}
-                className="w-4 h-4 rounded accent-[#0057B8]"
-              />
-              <span>Selecionar todos</span>
-            </label>
+            {cycleLocked ? (
+              <button
+                type="button"
+                onClick={() => setLockedDupDetailsOpen((v) => !v)}
+                className="min-h-[38px] px-3.5 rounded-xl bg-white/90 dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] inline-flex items-center gap-1.5 shrink-0"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>{lockedDupDetailsOpen ? 'Ocultar detalhes' : 'Ver detalhes'}</span>
+              </button>
+            ) : (
+              <label className="inline-flex items-center gap-2 text-xs font-semibold px-3 py-2 rounded-xl bg-white/85 dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] shrink-0 select-none cursor-pointer text-[#0F172A] dark:text-[#F8FAFC]">
+                <input
+                  type="checkbox"
+                  checked={allDuplicatesSelected}
+                  onChange={toggleSelectAllDuplicates}
+                  className="w-4 h-4 rounded accent-[#0057B8]"
+                />
+                <span>Selecionar todos</span>
+              </label>
+            )}
           </div>
 
-          {cycleLocked && (
-            <div className="rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#B45309]/35 px-3 py-2 text-xs font-semibold text-[#92400E] dark:text-[#FCD34D] flex items-center gap-2">
-              <Lock className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                Ciclo fechado: reabra o ciclo com motivo antes de remover cópias ou ignorar
-                suspeitas.
-              </span>
-            </div>
-          )}
-
-          {selectedDuplicatePairIds.length > 0 && !cycleLocked && (
+          {!cycleLocked && selectedDuplicatePairIds.length > 0 && (
             <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/35 dark:border-[#3B82F6]/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-xs">
               <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC] num-value">
                 {selectedDuplicatePairIds.length} suspeita(s) selecionada(s)
@@ -1037,78 +1138,81 @@ export function FechamentoConfigTab({
             </div>
           )}
 
-          <div className="space-y-2">
-            {cycleDuplicatePairs.map((pair) => {
-              const isSelected = selectedDuplicatePairIds.includes(pair.id);
-              const parcelaLabel = `${Math.max(1, pair.incomingTx.installmentNumber || 1)}/${Math.max(1, pair.incomingTx.totalInstallments || 1)}`;
-              return (
-                <div
-                  key={pair.id}
-                  className={`rounded-xl bg-white dark:bg-[#141B29] border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs transition-colors ${
-                    isSelected
-                      ? 'border-[#0057B8] dark:border-[#3B82F6] ring-1 ring-[#0057B8]/25'
-                      : 'border-[#E2E8F0] dark:border-[#243044]'
-                  }`}
-                >
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      disabled={cycleLocked}
-                      onChange={() => toggleSelectDuplicatePair(pair.id)}
-                      aria-label={`Selecionar suspeita ${pair.incomingTx.description}`}
-                      className="mt-0.5 w-4 h-4 rounded accent-[#0057B8] shrink-0 disabled:opacity-50"
-                    />
-                    <div className="space-y-0.5 min-w-0">
-                      <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                        {pair.existingTx.description} —{' '}
-                        <span className="num-value">
-                          {formatMoney(pair.existingTx.amount, hideValues)}
-                        </span>
-                      </p>
-                      <p className="text-[#475569] dark:text-[#94A3B8]">
-                        {getPaymentChannelLabel(pair.existingTx)} · Data exata{' '}
-                        <span className="num-value">
-                          {formatISOToBR(pair.existingTx.purchaseDate)}
-                        </span>{' '}
-                        · Parcela <span className="num-value">{parcelaLabel}</span> · Cópia: &ldquo;
-                        {pair.incomingTx.description}&rdquo;
-                      </p>
+          {(!cycleLocked || lockedDupDetailsOpen) && (
+            <div className="space-y-2">
+              {cycleDuplicatePairs.map((pair) => {
+                const isSelected = selectedDuplicatePairIds.includes(pair.id);
+                const parcelaLabel = `${Math.max(1, pair.incomingTx.installmentNumber || 1)}/${Math.max(1, pair.incomingTx.totalInstallments || 1)}`;
+                return (
+                  <div
+                    key={pair.id}
+                    className={`rounded-xl bg-white dark:bg-[#141B29] border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs transition-colors ${
+                      !cycleLocked && isSelected
+                        ? 'border-[#0057B8] dark:border-[#3B82F6] ring-1 ring-[#0057B8]/25'
+                        : 'border-[#E2E8F0] dark:border-[#243044]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {!cycleLocked && (
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectDuplicatePair(pair.id)}
+                          aria-label={`Selecionar suspeita ${pair.incomingTx.description}`}
+                          className="mt-0.5 w-4 h-4 rounded accent-[#0057B8] shrink-0"
+                        />
+                      )}
+                      <div className="space-y-0.5 min-w-0">
+                        <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                          {pair.existingTx.description} —{' '}
+                          <span className="num-value">
+                            {formatMoney(pair.existingTx.amount, hideValues)}
+                          </span>
+                        </p>
+                        <p className="text-[#475569] dark:text-[#94A3B8]">
+                          {getPaymentChannelLabel(pair.existingTx)} · Data exata{' '}
+                          <span className="num-value">
+                            {formatISOToBR(pair.existingTx.purchaseDate)}
+                          </span>{' '}
+                          · Parcela <span className="num-value">{parcelaLabel}</span> · Cópia: &ldquo;
+                          {pair.incomingTx.description}&rdquo;
+                        </p>
+                      </div>
                     </div>
+                    {!cycleLocked && (
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-6 sm:pl-0">
+                        <button
+                          type="button"
+                          onClick={() => onTrashDuplicate(pair.incomingTx.id)}
+                          className="min-h-[38px] px-3 rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] font-semibold inline-flex items-center gap-1.5 hover:bg-[#B91C1C]/10 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remover cópia</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onIgnoreDuplicatePairs([pair.id], selectedCompetencia)}
+                          className="min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#94A3B8] font-semibold inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Ignorar</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-6 sm:pl-0">
-                    <button
-                      type="button"
-                      disabled={cycleLocked}
-                      onClick={() => onTrashDuplicate(pair.incomingTx.id)}
-                      className="min-h-[38px] px-3 rounded-xl border border-[#B91C1C]/40 text-[#B91C1C] dark:text-[#EF4444] font-semibold inline-flex items-center gap-1.5 hover:bg-[#B91C1C]/10 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Remover cópia</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={cycleLocked}
-                      onClick={() => onIgnoreDuplicatePairs([pair.id], selectedCompetencia)}
-                      className="min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#94A3B8] font-semibold inline-flex items-center gap-1.5 hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Ignorar</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
-      {/* Cycle Consolidation in 3 Clear Blocks + 70/30 Division + App vs Sheets Guard */}
+      {/* Cycle Consolidation in 2 Clean Columns (Inputs/Commitments + 70/30 Card) */}
       <div className="print:hidden grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Bloco 1 — Entradas no Inter (PWA InHouse + PagBank/Shoppbud + Zeu)
+              Bloco 1 — Entradas no Inter &amp; Referência
             </h2>
             {cycleLocked ? (
               <span className="inline-flex items-center gap-1 text-xs font-bold text-[#047857] dark:text-[#10B981]">
@@ -1119,106 +1223,20 @@ export function FechamentoConfigTab({
               <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
                 {closeWindowOpen
                   ? 'Janela de fechamento aberta (dia 30 / dia 1º+)'
-                  : 'Ciclo aberto (trava oficial a partir do dia 30/dia 1º)'}
+                  : 'Ciclo aberto para conferência'}
               </span>
             )}
           </div>
 
-          {/* Origem do Saldo no RESUMO / Fechamento + Separação Caixa (Inter) × Competência (Checkpoint) */}
-          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                  Origem do saldo (RESUMO):
-                </span>
-                <span
-                  className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${
-                    consolidationOriginInfo.origin === 'checkpoint_inter'
-                      ? 'bg-[#047857]/10 border-[#047857]/30 text-[#047857] dark:text-[#10B981]'
-                      : consolidationOriginInfo.origin === 'manual_retroactive'
-                        ? 'bg-[#B45309]/10 border-[#B45309]/30 text-[#B45309] dark:text-[#F59E0B]'
-                        : 'bg-[#0057B8]/10 border-[#0057B8]/30 text-[#0057B8] dark:text-[#3B82F6]'
-                  }`}
-                >
-                  {consolidationOriginInfo.label}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowLagTooltip((v) => !v)}
-                title="O Checkpoint registra a fotografia de venda/retenção daquele ciclo de referência. As Entradas de caixa (Inter) registram quando o dinheiro entra efetivamente na conta para pagar contas do mês."
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
-              >
-                <Info className="w-3.5 h-3.5" />
-                <span>Defasagem venda × repasse</span>
-              </button>
-            </div>
-
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              {consolidationOriginInfo.detail}
-            </p>
-
-            {showLagTooltip && (
-              <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#0057B8]/30 dark:border-[#3B82F6]/30 p-2.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
-                <strong>Competência × Caixa:</strong> o <strong>Checkpoint de referência</strong>{' '}
-                mostra a venda bruta e retenção do mês de referência (ex.: Outubro) sem substituir
-                o extrato bancário. Já <strong>Entradas de caixa no ciclo (Inter)</strong> mostra o
-                que efetivamente entrou no Banco Inter naquele mês de pagamento (ex.: resgate de
-                Outubro caindo no caixa de Novembro).
-              </div>
-            )}
-
-            <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[#475569] dark:text-[#94A3B8]">
-                  Entradas de caixa no ciclo (Inter) · {interSummary.confirmedTransfers.length}{' '}
-                  confirmada(s)
-                  {interSummary.pendingCount > 0
-                    ? ` · ${interSummary.pendingCount} pendente(s) (fora do caixa)`
-                    : ''}
-                </span>
-                <strong className="num-value text-[#047857] dark:text-[#10B981]">
-                  {formatMoney(interSummary.interTotalAvailable, hideValues)}
-                </strong>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[#475569] dark:text-[#94A3B8]">
-                  Checkpoint de referência do ciclo ({formatCompetenciaShort(selectedCompetencia)})
-                </span>
-                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                  {latestCheckpoint
-                    ? `Bruto ${formatMoney(latestCheckpoint.grossSalesShoppbud, hideValues)} · Disp. ${formatMoney(latestCheckpoint.availableShoppbud, hideValues)}`
-                    : 'Sem checkpoint no ciclo'}
-                </strong>
-              </div>
-              {interSummary.previousCheckpointComparison.hasPreviousCheckpoint && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                    Conferência visual vs. Checkpoint{' '}
-                    {formatCompetenciaShort(
-                      interSummary.previousCheckpointComparison.prevCompetencia
-                    )}{' '}
-                    (Disp. + PagBank:{' '}
-                    {formatMoney(
-                      interSummary.previousCheckpointComparison.prevExpectedDispPlusPagbank,
-                      hideValues
-                    )}
-                    )
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold border ${
-                      interSummary.previousCheckpointComparison.matches
-                        ? 'bg-[#047857]/10 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] border-[#047857]/25 dark:border-[#10B981]/30'
-                        : 'bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24] border-[#B45309]/30 dark:border-[#F59E0B]/35'
-                    }`}
-                  >
-                    {interSummary.previousCheckpointComparison.matches
-                      ? 'Bate com o Checkpoint anterior'
-                      : `Diferença de ${formatMoney(interSummary.previousCheckpointComparison.absDiffBRL, hideValues)}`}
-                  </span>
-                </div>
-              )}
-            </div>
+          {/* Resumo compacto de Entradas Inter */}
+          <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[#475569] dark:text-[#94A3B8]">
+              Confirmadas no Inter ({interSummary.confirmedTransfers.length})
+              {interSummary.pendingCount > 0 ? ` · ${interSummary.pendingCount} pendente(s)` : ''}
+            </span>
+            <strong className="num-value text-[#047857] dark:text-[#10B981]">
+              {formatMoney(interSummary.interTotalAvailable, hideValues)}
+            </strong>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
@@ -1579,45 +1597,7 @@ export function FechamentoConfigTab({
             </div>
           )}
 
-          {/* Live Bloco Zeu 50 / 20 / 30 Preview linked to Entradas no Inter */}
-          <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                Bloco Zeu Confirmado (50% / 20% / 30%) · {confirmedZeuEntriesCount} repasse(s)
-              </p>
-              <button
-                type="button"
-                onClick={() => (onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('entradas'))}
-                className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
-              >
-                Abrir extrato Zeu → Inter ({formatMoney(interSummary.zeuGrossToInter, hideValues)})
-              </button>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">50% Reposição</p>
-                <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                  {formatMoney(zeuSplit.restock50, hideValues)}
-                </p>
-              </div>
-              <div>
-                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">20% Com. Zeu</p>
-                <p className="font-extrabold num-value text-[#B45309] dark:text-[#F59E0B]">
-                  {formatMoney(zeuSplit.zeuCommission20, hideValues)}
-                </p>
-              </div>
-              <div>
-                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">30% Saldo p/ o mês</p>
-                <p className="font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-                  {formatMoney(zeuSplit.surplus30, hideValues)}
-                </p>
-              </div>
-            </div>
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              Rateio 50/20/30 aplicado somente sobre recuperações recebidas e confirmadas. Comissão
-              Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00).
-            </p>
-          </div>
+          {/* Bloco Zeu detalhado agora fica recolhido na gaveta "Detalhes Técnicos & Conciliação" */}
 
           {/* BLOCO 2: Compromissos / Saídas (Fixas + Atacadão + Inter + Evandro) */}
           <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 text-xs">
@@ -1711,18 +1691,41 @@ export function FechamentoConfigTab({
             </div>
             <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between">
               <span className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Líquido Total do Ciclo
+                {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                  ? 'Líquido Operacional (sem Crystian)'
+                  : 'Líquido Total do Ciclo'}
               </span>
               <span
                 className={`text-xl font-extrabold num-value ${
-                  hasProfit
+                  (cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                    ? liquidoOperacionalLimpo > 0
+                    : hasProfit)
                     ? 'text-[#047857] dark:text-[#10B981]'
                     : 'text-[#B91C1C] dark:text-[#EF4444]'
                 }`}
               >
-                {formatMoney(netProfit, hideValues)}
+                {formatMoney(
+                  cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                    ? liquidoOperacionalLimpo
+                    : netProfit,
+                  hideValues
+                )}
               </span>
             </div>
+
+            {/* Discreet Crystian Withdrawal Notice below Resultado Líquido when > 0 */}
+            {currentCycleRetiradaCrystian > 0 && (
+              <div className="rounded-xl bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/12 border border-[#B45309]/30 dark:border-[#F59E0B]/30 px-3 py-2 text-[11px] text-[#92400E] dark:text-[#FCD34D] space-y-0.5">
+                <p className="font-bold">
+                  Retirada Investimento Crystian: {formatMoney(currentCycleRetiradaCrystian, hideValues)}
+                </p>
+                <p>
+                  Caixa Real: <strong>{formatMoney(netProfit, hideValues)}</strong> · Operacional
+                  Limpa (sem Crystian):{' '}
+                  <strong>{formatMoney(liquidoOperacionalLimpo, hideValues)}</strong>
+                </p>
+              </div>
+            )}
           </div>
 
           {semDistribuicaoDeficit && (
@@ -1738,7 +1741,7 @@ export function FechamentoConfigTab({
             </div>
           )}
 
-          {/* 70 / 30 Split Cards + Separate Evandro Advances */}
+          {/* 70 / 30 Split Cards + WhatsApp Copy Button (>= 2026-03) */}
           <div className="grid grid-cols-2 gap-2.5">
             <div className="rounded-xl bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3">
               <p className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6]">
@@ -1762,6 +1765,26 @@ export function FechamentoConfigTab({
             </div>
           </div>
 
+          {isPartnershipActive && (
+            <button
+              type="button"
+              onClick={() => void handleCopy7030WhatsappSummary()}
+              className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#047857]/10 hover:bg-[#047857]/18 dark:bg-[#10B981]/15 dark:hover:bg-[#10B981]/25 border border-[#047857]/35 dark:border-[#10B981]/35 text-[#047857] dark:text-[#34D399] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              {copiedWhatsapp7030 ? (
+                <>
+                  <Check className="w-4 h-4 shrink-0" />
+                  <span>Resumo copiado para o WhatsApp!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4 shrink-0" />
+                  <span>Copiar resumo do mês (WhatsApp)</span>
+                </>
+              )}
+            </button>
+          )}
+
           {evandroAdvances > 0 && (
             <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 flex items-center justify-between text-xs">
               <span className="text-[#475569] dark:text-[#94A3B8]">
@@ -1770,170 +1793,6 @@ export function FechamentoConfigTab({
               <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
                 {formatMoney(evandroAdvances, hideValues)}
               </strong>
-            </div>
-          )}
-
-          {/* Comparativo Rápido App vs. Planilha (Historico_Fechamento + abas detalhadas) */}
-          {onCompareWithSheets && (
-            <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Comparativo App vs. Planilha (Historico_Fechamento)
-                </span>
-                <button
-                  type="button"
-                  disabled={isComparing}
-                  onClick={() => void handleRunSheetCompare()}
-                  className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline disabled:opacity-50"
-                >
-                  {isComparing ? 'Comparando...' : compareReport ? 'Recomparar' : 'Comparar agora'}
-                </button>
-              </div>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Confronta os lançamentos detalhados do ciclo com a aba{' '}
-                <strong>Historico_Fechamento</strong> e sinaliza quando o ciclo está em modo
-                consolidado.
-              </p>
-              {compareError && (
-                <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B]">
-                  {compareError}
-                </p>
-              )}
-              {compareReport && (
-                <div className="space-y-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044]">
-                  {/* Cycle-specific Historico_Fechamento Comparison */}
-                  {compareReport.cycleComparison && (
-                    <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5 space-y-1.5 text-[11px]">
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                          Ciclo {formatCompetenciaShort(compareReport.cycleComparison.competencia)}{' '}
-                          × Historico_Fechamento
-                        </span>
-                        {compareReport.cycleComparison.isConsolidatedMode && (
-                          <span className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                            Modo Consolidado
-                          </span>
-                        )}
-                      </div>
-
-                      {compareReport.cycleComparison.hasHistoricoRow ? (
-                        <div className="grid grid-cols-3 gap-1.5 pt-1">
-                          <div>
-                            <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
-                              Entradas (App × Hist.)
-                            </span>
-                            <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
-                              {formatMoney(compareReport.cycleComparison.appEntradas, hideValues)}
-                            </strong>
-                            <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                              {formatMoney(
-                                compareReport.cycleComparison.sheetHistoricoEntradas,
-                                hideValues
-                              )}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
-                              Saídas (App × Hist.)
-                            </span>
-                            <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
-                              {formatMoney(compareReport.cycleComparison.appSaidas, hideValues)}
-                            </strong>
-                            <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                              {formatMoney(
-                                compareReport.cycleComparison.sheetHistoricoSaidas,
-                                hideValues
-                              )}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
-                              Líquido (App × Hist.)
-                            </span>
-                            <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
-                              {formatMoney(compareReport.cycleComparison.appLiquido, hideValues)}
-                            </strong>
-                            <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                              {formatMoney(
-                                compareReport.cycleComparison.sheetHistoricoLiquido,
-                                hideValues
-                              )}
-                            </span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      <p
-                        className={`text-[11px] font-semibold ${
-                          compareReport.cycleComparison.isConsolidatedMode
-                            ? 'text-[#0057B8] dark:text-[#3B82F6]'
-                            : compareReport.cycleComparison.matchesWithinTolerance
-                              ? 'text-[#047857] dark:text-[#10B981]'
-                              : 'text-[#B45309] dark:text-[#F59E0B]'
-                        }`}
-                      >
-                        {compareReport.cycleComparison.summaryMessage}
-                      </p>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-2 gap-2 text-[11px]">
-                    <div>
-                      <span className="text-[#475569] dark:text-[#94A3B8]">
-                        Lanç. App ({compareReport.appTxCount}):
-                      </span>{' '}
-                      <strong className="num-value">
-                        {formatMoney(compareReport.appTxTotal, hideValues)}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-[#475569] dark:text-[#94A3B8]">
-                        Lanç. Planilha ({compareReport.sheetTxCount}):
-                      </span>{' '}
-                      <strong className="num-value">
-                        {formatMoney(compareReport.sheetTxTotal, hideValues)}
-                      </strong>
-                    </div>
-                  </div>
-                  {hasSheetDivergence ? (
-                    <div className="rounded-lg bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 p-2.5 space-y-1.5">
-                      <p className="text-[11px] font-bold text-[#92400E] dark:text-[#FCD34D]">
-                        Divergência detectada (dif.{' '}
-                        {formatMoney(
-                          Math.abs(
-                            compareReport.cycleComparison?.hasHistoricoRow
-                              ? compareReport.cycleComparison.liquidoDiff
-                              : (compareReport.totalDiffBRL ??
-                                  compareReport.appTxTotal - compareReport.sheetTxTotal)
-                          ),
-                          hideValues
-                        )}
-                        {compareReport.conflictsCount > 0
-                          ? ` · ${compareReport.conflictsCount} conflito(s)`
-                          : ''}
-                        ). Justificativa obrigatória para travar:
-                      </p>
-                      <input
-                        type="text"
-                        disabled={cycleLocked}
-                        value={divergenceJustification}
-                        onChange={(e) => setDivergenceJustification(e.target.value)}
-                        placeholder="Ex.: Lançamento novo ainda não enviado para a planilha..."
-                        className="w-full min-h-[38px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#B45309]/40 text-xs text-[#0F172A] dark:text-[#F8FAFC]"
-                      />
-                    </div>
-                  ) : (
-                    <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981] flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>
-                        {compareReport.cycleComparison?.isConsolidatedMode
-                          ? 'Ciclo consolidado de Historico_Fechamento verificado.'
-                          : `App e Planilha conferem dentro da tolerância (±${formatMoney(toleranceBRL, false)}).`}
-                      </span>
-                    </p>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
@@ -1953,28 +1812,32 @@ export function FechamentoConfigTab({
                   type="button"
                   disabled={lockBlockedBySync || lockBlockedByDivergence}
                   onClick={() => handleSaveAndLock(true)}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className={`w-full min-h-[48px] px-4 rounded-xl text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
+                    isChecklistComplete
+                      ? 'bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] dark:text-[#0B0F17]'
+                      : 'bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6]'
+                  }`}
                 >
                   <Lock className="w-4 h-4" />
-                  <span>Fechar e Travar Ciclo</span>
+                  <span>Salvar e Fechar Ciclo</span>
                 </button>
                 {lockBlockedByDivergence && (
                   <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B] text-center">
-                    Preencha a justificativa da divergência App × Planilha acima para liberar o
-                    travamento.
+                    Preencha a justificativa da divergência App × Planilha em &ldquo;Detalhes
+                    Técnicos &amp; Conciliação&rdquo; para liberar o fechamento.
                   </p>
                 )}
                 {lockBlockedBySync && (
                   <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] text-center">
-                    Para travar o ciclo com segurança, sincronize com a planilha ou clique em{' '}
+                    Sincronize com a planilha ou salve um{' '}
                     <button
                       type="button"
                       onClick={handleOneClickExcelBackup}
                       className="font-bold text-[#047857] dark:text-[#10B981] hover:underline"
                     >
-                      Backup Excel (4 abas)
-                    </button>
-                    .
+                      Backup Excel local
+                    </button>{' '}
+                    para liberar o fechamento.
                   </p>
                 )}
                 {localBackupDoneAt && hasSyncAlert && (
@@ -1993,7 +1856,7 @@ export function FechamentoConfigTab({
                 className="w-full min-h-[46px] px-4 rounded-xl border border-[#B45309]/45 dark:border-[#F59E0B]/45 text-[#B45309] dark:text-[#F59E0B] text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-[#B45309]/10"
               >
                 <Unlock className="w-4 h-4" />
-                <span>Reabrir para ajuste (com motivo)</span>
+                <span>Reabrir para editar</span>
               </button>
             )}
 
@@ -2007,85 +1870,348 @@ export function FechamentoConfigTab({
               <span>Sincronizar agora com Google Sheets</span>
             </button>
           </div>
+        </section>
+      </div>
 
-          {/* Tolerância de centavos (Anti-duplicidade e Batimento RESUMO / Planilha) */}
-          <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#243044] space-y-2 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Tolerância de centavos (conciliação)
-              </span>
-              <span className="font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
-                ±{formatMoney(toleranceBRL, false)}
-              </span>
+      {/* Gaveta Recolhível 1: Detalhes Técnicos & Conciliação (App vs. Planilha, Bloco Zeu 50/20/30, Tolerância e Auditoria/Logs) */}
+      <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setTechDrawerOpen((v) => !v)}
+          aria-expanded={techDrawerOpen}
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 bg-[#F8FAFC] dark:bg-[#0B0F17]/70 hover:bg-[#F1F5F9] dark:hover:bg-[#141B29] transition-colors text-left"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <SlidersHorizontal className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-2">
+                <span>Detalhes Técnicos &amp; Conciliação</span>
+                {hasSheetDivergence && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D]">
+                    Divergência Planilha
+                  </span>
+                )}
+              </h2>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate">
+                Comparativo App vs. Planilha, Bloco Zeu (50/20/30), Tolerância de centavos e
+                Auditoria/Logs
+              </p>
             </div>
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              Absorve arredondamentos e tarifas na conferência anti-duplicidade e no batimento com
-              a planilha (RESUMO / Pagamentos Mês).
-            </p>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[0, 0.05, 0.1, 0.25].map((preset) => {
-                const active = Math.abs(toleranceBRL - preset) < 0.001;
-                return (
+          </div>
+          <span className="p-1 rounded-lg text-[#475569] dark:text-[#94A3B8] shrink-0">
+            {techDrawerOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </span>
+        </button>
+
+        {techDrawerOpen && (
+          <div className="p-4 border-t border-[#E2E8F0] dark:border-[#243044] space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Comparativo App vs. Planilha */}
+              {onCompareWithSheets && (
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Comparativo App vs. Planilha (Historico_Fechamento)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isComparing}
+                      onClick={() => void handleRunSheetCompare()}
+                      className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline disabled:opacity-50"
+                    >
+                      {isComparing ? 'Comparando...' : compareReport ? 'Recomparar' : 'Comparar agora'}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Confronta os lançamentos do ciclo com a aba <strong>Historico_Fechamento</strong>.
+                  </p>
+                  {compareError && (
+                    <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B]">
+                      {compareError}
+                    </p>
+                  )}
+                  {compareReport && (
+                    <div className="space-y-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044]">
+                      {compareReport.cycleComparison && (
+                        <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2.5 space-y-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                              Ciclo {formatCompetenciaShort(compareReport.cycleComparison.competencia)}{' '}
+                              × Historico_Fechamento
+                            </span>
+                            {compareReport.cycleComparison.isConsolidatedMode && (
+                              <span className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
+                                Modo Consolidado
+                              </span>
+                            )}
+                          </div>
+                          {compareReport.cycleComparison.hasHistoricoRow ? (
+                            <div className="grid grid-cols-3 gap-1.5 pt-1">
+                              <div>
+                                <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
+                                  Entradas (App × Hist.)
+                                </span>
+                                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                                  {formatMoney(compareReport.cycleComparison.appEntradas, hideValues)}
+                                </strong>
+                                <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                                  {formatMoney(
+                                    compareReport.cycleComparison.sheetHistoricoEntradas,
+                                    hideValues
+                                  )}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
+                                  Saídas (App × Hist.)
+                                </span>
+                                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                                  {formatMoney(compareReport.cycleComparison.appSaidas, hideValues)}
+                                </strong>
+                                <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                                  {formatMoney(
+                                    compareReport.cycleComparison.sheetHistoricoSaidas,
+                                    hideValues
+                                  )}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-[#475569] dark:text-[#94A3B8] block">
+                                  Líquido (App × Hist.)
+                                </span>
+                                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                                  {formatMoney(compareReport.cycleComparison.appLiquido, hideValues)}
+                                </strong>
+                                <span className="num-value text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                                  {formatMoney(
+                                    compareReport.cycleComparison.sheetHistoricoLiquido,
+                                    hideValues
+                                  )}
+                                </span>
+                              </div>
+                            </div>
+                          ) : null}
+                          <p
+                            className={`text-[11px] font-semibold ${
+                              compareReport.cycleComparison.isConsolidatedMode
+                                ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                                : compareReport.cycleComparison.matchesWithinTolerance
+                                  ? 'text-[#047857] dark:text-[#10B981]'
+                                  : 'text-[#B45309] dark:text-[#F59E0B]'
+                            }`}
+                          >
+                            {compareReport.cycleComparison.summaryMessage}
+                          </p>
+                        </div>
+                      )}
+                      {hasSheetDivergence ? (
+                        <div className="rounded-lg bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 p-2.5 space-y-1.5">
+                          <p className="text-[11px] font-bold text-[#92400E] dark:text-[#FCD34D]">
+                            Divergência detectada. Justificativa obrigatória para fechar:
+                          </p>
+                          <input
+                            type="text"
+                            disabled={cycleLocked}
+                            value={divergenceJustification}
+                            onChange={(e) => setDivergenceJustification(e.target.value)}
+                            placeholder="Ex.: Lançamento novo ainda não enviado para a planilha..."
+                            className="w-full min-h-[38px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#B45309]/40 text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+                          />
+                        </div>
+                      ) : (
+                        <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981] flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>
+                            {compareReport.cycleComparison?.isConsolidatedMode
+                              ? 'Ciclo consolidado de Historico_Fechamento verificado.'
+                              : `App e Planilha conferem dentro da tolerância (±${formatMoney(toleranceBRL, false)}).`}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Bloco Zeu Confirmado (50% / 20% / 30%) */}
+              <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
+                    Bloco Zeu Confirmado (50% / 20% / 30%) · {confirmedZeuEntriesCount} repasse(s)
+                  </p>
                   <button
-                    key={preset}
                     type="button"
-                    onClick={() => handleApplyTolerance(preset)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
-                      active
-                        ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
-                        : 'bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
-                    }`}
+                    onClick={() =>
+                      onOpenInterExtract ? onOpenInterExtract() : onNavigateTab('entradas')
+                    }
+                    className="text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
                   >
-                    R$ {preset.toFixed(2).replace('.', ',')}
+                    Abrir extrato ({formatMoney(interSummary.zeuGrossToInter, hideValues)})
                   </button>
-                );
-              })}
-              <div className="flex items-center gap-1 ml-auto">
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={toleranceInput}
-                  onChange={(e) => setToleranceInput(e.target.value)}
-                  onBlur={() => handleApplyTolerance(parseBRL(toleranceInput))}
-                  aria-label="Tolerância personalizada em reais"
-                  className="w-16 min-h-[32px] px-2 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] text-right"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleApplyTolerance(parseBRL(toleranceInput))}
-                  className="min-h-[32px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
-                >
-                  OK
-                </button>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">50% Reposição</p>
+                    <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(zeuSplit.restock50, hideValues)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">20% Com. Zeu</p>
+                    <p className="font-extrabold num-value text-[#B45309] dark:text-[#F59E0B]">
+                      {formatMoney(zeuSplit.zeuCommission20, hideValues)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">30% Excedente</p>
+                    <p className="font-extrabold num-value text-[#047857] dark:text-[#10B981]">
+                      {formatMoney(zeuSplit.surplus30, hideValues)}
+                    </p>
+                  </div>
+                </div>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                  Comissão Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00).
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Origem do Saldo & Defasagem + Tolerância de centavos */}
+              <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Origem do saldo:
+                    </span>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] text-[#0057B8] dark:text-[#3B82F6]">
+                      {consolidationOriginInfo.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLagTooltip((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                    <span>Defasagem venda × repasse</span>
+                  </button>
+                </div>
+
+                {showLagTooltip && (
+                  <p className="text-[11px] leading-relaxed text-[#475569] dark:text-[#CBD5E1] bg-white dark:bg-[#141B29] border border-[#0057B8]/25 rounded-lg p-2.5">
+                    O Checkpoint registra a venda/retenção do mês de referência, enquanto o extrato
+                    do Banco Inter registra o caixa que efetivamente entrou no ciclo para pagar as
+                    contas.
+                  </p>
+                )}
+
+                <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Tolerância de centavos (conciliação)
+                    </span>
+                    <span className="font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                      ±{formatMoney(toleranceBRL, false)}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[0, 0.05, 0.1, 0.25].map((preset) => {
+                      const active = Math.abs(toleranceBRL - preset) < 0.001;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => handleApplyTolerance(preset)}
+                          className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                            active
+                              ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                              : 'bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                          }`}
+                        >
+                          R$ {preset.toFixed(2).replace('.', ',')}
+                        </button>
+                      );
+                    })}
+                    <div className="flex items-center gap-1 ml-auto">
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={toleranceInput}
+                        onChange={(e) => setToleranceInput(e.target.value)}
+                        onBlur={() => handleApplyTolerance(parseBRL(toleranceInput))}
+                        aria-label="Tolerância personalizada em reais"
+                        className="w-16 min-h-[32px] px-2 rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] text-right"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleApplyTolerance(parseBRL(toleranceInput))}
+                        className="min-h-[32px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                      >
+                        OK
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Auditoria, Logs & Histórico de Reaberturas */}
+              <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Auditoria, Logs &amp; Configurações
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {onOpenAuditDrawer && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAuditDrawer('logs')}
+                        className="min-h-[32px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#0057B8] dark:text-[#3B82F6] inline-flex items-center gap-1"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>Auditoria / Logs</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1] inline-flex items-center gap-1"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>Planilha &amp; Cartões</span>
+                    </button>
+                  </div>
+                </div>
+
+                {reopenHistory.length > 0 ? (
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    <p className="text-[11px] font-bold text-[#B45309] dark:text-[#F59E0B]">
+                      Reaberturas registradas ({reopenHistory.length})
+                    </p>
+                    {reopenHistory.slice(0, 5).map((item, idx) => (
+                      <div
+                        key={`${item.reopenedAt}-${idx}`}
+                        className="rounded-lg bg-white dark:bg-[#141B29] px-2.5 py-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8]"
+                      >
+                        <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                          {item.reason}
+                        </p>
+                        <p className="text-[10px]">
+                          {formatISOToBR(item.reopenedAt.slice(0, 10))} · {item.reopenedBy}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Nenhuma reabertura registrada neste ciclo. O backup global (Excel 4 abas e JSON)
+                    está disponível em Configurações → Backup &amp; Exportação.
+                  </p>
+                )}
               </div>
             </div>
           </div>
-
-          {/* Auditoria de Reaberturas do Ciclo */}
-          {reopenHistory.length > 0 && (
-            <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1.5 text-[11px]">
-              <p className="font-bold text-[#B45309] dark:text-[#F59E0B]">
-                Histórico de reaberturas para ajuste ({reopenHistory.length})
-              </p>
-              <div className="space-y-1 max-h-28 overflow-y-auto">
-                {reopenHistory.slice(0, 5).map((item, idx) => (
-                  <div
-                    key={`${item.reopenedAt}-${idx}`}
-                    className="rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] px-2.5 py-1.5 text-[#475569] dark:text-[#94A3B8]"
-                  >
-                    <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                      {item.reason}
-                    </p>
-                    <p className="text-[10px]">
-                      {formatISOToBR(item.reopenedAt.slice(0, 10))} · {item.reopenedBy}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-      </div>
+        )}
+      </section>
 
       {/* Accordion Recolhível: Análise Visual do Período (3 Gráficos + Resumo Estatístico Determinístico) */}
       <CycleVisualAnalysisAccordion
@@ -2245,11 +2371,11 @@ export function FechamentoConfigTab({
                   className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2"
                 >
                   <Landmark className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
-                  <span>Nova Entrada (Banco Inter)</span>
+                  <span>Entrada / Venda Bruta</span>
                 </h3>
                 <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · reflete imediatamente no
-                  fechamento
+                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · lance uma entrada no Inter
+                  e/ou atualize a Venda Bruta de referência
                 </p>
               </div>
               <button
@@ -2265,55 +2391,79 @@ export function FechamentoConfigTab({
             <div className="p-5 space-y-3.5">
               <label className="block space-y-1.5">
                 <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Origem da entrada
+                  Venda Bruta de referência (opcional — separado do caixa)
                 </span>
-                <select
-                  value={quickInterOrigin}
-                  onChange={(e) => setQuickInterOrigin(e.target.value as InterTransferOrigin)}
-                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
-                >
-                  {INTER_TRANSFER_ORIGINS.map((orig) => (
-                    <option key={orig} value={orig}>
-                      {orig}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                    Data
+                <div className="relative">
+                  <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                    R$
                   </span>
                   <input
-                    type="date"
-                    value={quickInterDate}
-                    onChange={(e) => setQuickInterDate(e.target.value)}
-                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                    type="text"
+                    inputMode="decimal"
+                    value={quickGrossSaleAmount}
+                    onChange={(e) => setQuickGrossSaleAmount(e.target.value)}
+                    onBlur={() =>
+                      setQuickGrossSaleAmount(formatCurrencyInputValue(parseBRL(quickGrossSaleAmount)))
+                    }
+                    placeholder="0,00"
+                    className="w-full min-h-[46px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
                   />
-                </label>
+                </div>
+              </label>
 
+              <div className="border-t border-[#E2E8F0] dark:border-[#243044] pt-3 space-y-3">
                 <label className="block space-y-1.5">
                   <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                    Valor
+                    Origem da entrada no Inter
                   </span>
-                  <div className="relative">
-                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
-                      R$
+                  <select
+                    value={quickInterOrigin}
+                    onChange={(e) => setQuickInterOrigin(e.target.value as InterTransferOrigin)}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {INTER_TRANSFER_ORIGINS.map((orig) => (
+                      <option key={orig} value={orig}>
+                        {orig}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Data
                     </span>
                     <input
-                      type="text"
-                      inputMode="decimal"
-                      value={quickInterAmount}
-                      onChange={(e) => setQuickInterAmount(e.target.value)}
-                      onBlur={() =>
-                        setQuickInterAmount(formatCurrencyInputValue(parseBRL(quickInterAmount)))
-                      }
-                      placeholder="0,00"
-                      className="w-full min-h-[46px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                      type="date"
+                      value={quickInterDate}
+                      onChange={(e) => setQuickInterDate(e.target.value)}
+                      className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
                     />
-                  </div>
-                </label>
+                  </label>
+
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Valor da Entrada (Inter)
+                    </span>
+                    <div className="relative">
+                      <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-[#64748B] dark:text-[#94A3B8]">
+                        R$
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={quickInterAmount}
+                        onChange={(e) => setQuickInterAmount(e.target.value)}
+                        onBlur={() =>
+                          setQuickInterAmount(formatCurrencyInputValue(parseBRL(quickInterAmount)))
+                        }
+                        placeholder="0,00"
+                        className="w-full min-h-[46px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                      />
+                    </div>
+                  </label>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2">

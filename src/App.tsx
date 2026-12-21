@@ -31,6 +31,7 @@ import type {
   CreditCardConfig,
   DisplayMode,
   DuplicateConflictPair,
+  DuplicateResolutionDecision,
   EvandroReportSnapshot,
   FinanceTransaction,
   HistoricalClosingSummary,
@@ -85,6 +86,7 @@ import {
   appendAuditLog,
   applyBillOrPixEdit,
   buildCardCyclesFromCards,
+  buildClonedFixedExpensesFromPreviousMonth,
   computePartnership7030Split,
   createInitialDB,
   DB_STORAGE_KEY,
@@ -1625,53 +1627,140 @@ export default function App() {
     });
   };
 
-  // Global Anti-Duplicity Gate: NEVER silently write suspected duplicates (±1 day, value within cent tolerance, channel, description)
+  // Global Anti-Duplicity Gate:
+  // - Hard-blocks identical grupoParcelamentoId + k/N in same cycle
+  // - Flags Fatura vs. Itens Avulsos overlap (Diferenca = Valor_Fatura - Soma_Itens_Vinculados)
+  // - Flags Cartão/Meio + Data + Valor similarity
+  // - When launching multi-installment (1/N) and the current month is locked, projects ONLY future open cycles without duplicating closed statement!
   const handleRequestAddTransactions = (
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule,
     successMessage?: string
   ) => {
     if (txs.length === 0) return;
-    const lockedTarget = txs.find((t) => isCycleLocked(dbRef.current, t.competencia));
-    if (lockedTarget) {
+
+    const unlockedTxs = txs.filter((t) => !isCycleLocked(dbRef.current, t.competencia));
+    const skippedLockedCount = txs.length - unlockedTxs.length;
+
+    if (unlockedTxs.length === 0) {
+      const lockedTarget = txs[0];
       notify(
-        `O ciclo ${lockedTarget.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de alterar.`,
+        `O ciclo ${lockedTarget.competencia} está fechado. Use "Reabrir para editar" no Fechamento (com motivo) antes de alterar.`,
         'warning'
       );
       return;
     }
+
+    const effectiveTxs = unlockedTxs;
+    const effectiveSuccessMessage =
+      skippedLockedCount > 0
+        ? `${effectiveTxs.length} parcela(s) futura(s) projetada(s) em previsão (${skippedLockedCount} ciclo(s) fechado(s) preservado(s) sem duplicidade).`
+        : successMessage;
+
     const tol = getReconciliationToleranceBRL(dbRef.current);
-    const conflicts = findPotentialDuplicates(dbRef.current.transactions, txs, tol);
+    const conflicts = findPotentialDuplicates(dbRef.current.transactions, effectiveTxs, tol);
     if (conflicts.length > 0) {
       setPendingDuplicateBatch({
-        allIncoming: txs,
+        allIncoming: effectiveTxs,
         conflicts,
         recurringRule,
-        successMessage,
+        successMessage: effectiveSuccessMessage,
       });
       return;
     }
-    handleAddTransactions(txs, recurringRule);
+    handleAddTransactions(effectiveTxs, recurringRule);
     notify(
-      successMessage ||
-        (txs.length === 1
-          ? `Lançamento "${txs[0].description}" salvo.`
-          : `${txs.length} lançamentos salvos.`)
+      effectiveSuccessMessage ||
+        (effectiveTxs.length === 1
+          ? `Lançamento "${effectiveTxs[0].description}" salvo.`
+          : `${effectiveTxs.length} lançamentos salvos.`)
     );
   };
 
-  const handleResolveDuplicateBatch = (keepIncomingIds: Set<string>) => {
+  const handleResolveDuplicateBatch = (decisions: DuplicateResolutionDecision[]) => {
     const batch = pendingDuplicateBatch;
     setPendingDuplicateBatch(null);
     if (!batch) return;
 
-    const conflictedIds = new Set(batch.conflicts.map((c) => c.incomingTx.id));
-    const approvedTxs = batch.allIncoming.filter(
-      (tx) => !conflictedIds.has(tx.id) || keepIncomingIds.has(tx.id)
-    );
-    const ignoredCount = batch.allIncoming.length - approvedTxs.length;
+    const decisionByIncoming = new Map(decisions.map((d) => [d.incomingId, d]));
+    const conflictByIncoming = new Map(batch.conflicts.map((c) => [c.incomingTx.id, c]));
+    const actor = session?.email || 'master';
 
-    if (approvedTxs.length === 0) {
+    const approvedTxs: FinanceTransaction[] = [];
+    const linkPairs: Array<{ existingId: string; incoming: FinanceTransaction }> = [];
+    const auditNotes: string[] = [];
+    let ignoredCount = 0;
+
+    for (const tx of batch.allIncoming) {
+      const conflict = conflictByIncoming.get(tx.id);
+      if (!conflict) {
+        approvedTxs.push(tx);
+        continue;
+      }
+      if (conflict.hardBlock) {
+        ignoredCount += 1;
+        continue;
+      }
+      const decision = decisionByIncoming.get(tx.id);
+      if (!decision || decision.action === 'ignore') {
+        ignoredCount += 1;
+        continue;
+      }
+      if (decision.action === 'link') {
+        linkPairs.push({ existingId: decision.existingId, incoming: tx });
+        auditNotes.push(`Vinculado "${tx.description}" ao item ${decision.existingId}`);
+        continue;
+      }
+      if (decision.action === 'save_with_reason') {
+        const cleanReason = (decision.reason || '').trim();
+        if (cleanReason.length < 5) {
+          ignoredCount += 1;
+          continue;
+        }
+        const reasonTag = `[Anti-duplicidade: ${cleanReason}]`;
+        approvedTxs.push({
+          ...tx,
+          note: tx.note ? `${tx.note} · ${reasonTag}` : reasonTag,
+        });
+        auditNotes.push(`Salvo com motivo "${tx.description}": ${cleanReason}`);
+      }
+    }
+
+    if (linkPairs.length > 0) {
+      setDb((prev) => {
+        const nextTransactions = prev.transactions.map((existing) => {
+          const matchedLinks = linkPairs.filter((lp) => lp.existingId === existing.id);
+          if (matchedLinks.length === 0) return existing;
+          const nextLinkedIds = Array.from(
+            new Set([
+              ...(existing.linkedTransactionIds || []),
+              ...matchedLinks.map((lp) => lp.incoming.id),
+            ])
+          );
+          const linkNote = matchedLinks
+            .map((lp) => `Vinculado: ${lp.incoming.description} (${formatMoney(lp.incoming.amount, false)})`)
+            .join(' · ');
+          return {
+            ...existing,
+            linkedTransactionIds: nextLinkedIds,
+            note: existing.note ? `${existing.note} · ${linkNote}` : linkNote,
+          };
+        });
+        const withAudit = appendAuditLog(
+          { ...prev, transactions: nextTransactions },
+          actor,
+          'Vínculo anti-duplicidade',
+          auditNotes.slice(0, 3).join(' | ')
+        );
+        return enqueuePendingSync(withAudit, 'tx', `Vínculo (${linkPairs.length} item(ns))`);
+      });
+    }
+
+    if (approvedTxs.length > 0) {
+      handleAddTransactions(approvedTxs, batch.recurringRule);
+    }
+
+    if (approvedTxs.length === 0 && linkPairs.length === 0) {
       notify(
         ignoredCount === 1
           ? 'Duplicado ignorado. Nenhum lançamento gravado.'
@@ -1681,19 +1770,39 @@ export default function App() {
       return;
     }
 
-    handleAddTransactions(approvedTxs, batch.recurringRule);
-    if (ignoredCount > 0) {
+    const parts: string[] = [];
+    if (approvedTxs.length > 0) parts.push(`${approvedTxs.length} salvo(s)`);
+    if (linkPairs.length > 0) parts.push(`${linkPairs.length} vinculado(s)`);
+    if (ignoredCount > 0) parts.push(`${ignoredCount} ignorado(s)`);
+    notify(`Anti-duplicidade aplicada: ${parts.join(', ')}.`);
+  };
+
+  const handlePullRecurringFixedExpenses = (competencia: string) => {
+    if (accessStatus.role !== 'master') return;
+    if (isCycleLocked(dbRef.current, competencia)) {
       notify(
-        `${approvedTxs.length} lançamento(s) salvo(s) e ${ignoredCount} duplicado(s) ignorado(s).`
+        `O ciclo ${competencia} está travado. Reabra para editar antes de puxar contas fixas.`,
+        'warning'
       );
-    } else {
-      notify(
-        batch.successMessage ||
-          (approvedTxs.length === 1
-            ? `Lançamento "${approvedTxs[0].description}" salvo.`
-            : `${approvedTxs.length} lançamentos salvos.`)
-      );
+      return;
     }
+    const { cloned, skippedAlreadyPresent, prevCompetencia } =
+      buildClonedFixedExpensesFromPreviousMonth(dbRef.current, competencia, session?.email);
+    if (cloned.length === 0) {
+      notify(
+        skippedAlreadyPresent > 0
+          ? `Todas as ${skippedAlreadyPresent} conta(s) fixa(s) de ${prevCompetencia} já constam neste ciclo.`
+          : `Nenhuma conta fixa recorrente encontrada no ciclo anterior (${prevCompetencia}).`,
+        'warning'
+      );
+      return;
+    }
+    handleAddTransactions(cloned);
+    notify(
+      `${cloned.length} conta(s) fixa(s) puxada(s) de ${prevCompetencia} como "Em aberto"${
+        skippedAlreadyPresent > 0 ? ` (${skippedAlreadyPresent} já existente(s))` : ''
+      }.`
+    );
   };
 
   const pushConfigToSheetsBackground = useCallback(
@@ -3346,6 +3455,7 @@ export default function App() {
             onDeleteTransaction={handleDeleteTransaction}
             onBulkMarkPaid={handleBulkMarkBillsPaid}
             onBulkDeleteTransactions={handleBulkDeleteBills}
+            onPullRecurringFixedExpenses={handlePullRecurringFixedExpenses}
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -3382,6 +3492,7 @@ export default function App() {
             onSaveHistoricalCycle={handleSaveHistoricalCycle}
             onDeleteHistoricalCycle={handleDeleteHistoricalCycle}
             onRequestAddInterTransfer={handleRequestAddInterTransfer}
+            onPullRecurringFixedExpenses={handlePullRecurringFixedExpenses}
             onOpenQuickCapture={(preset) => {
               setQuickCapturePreset(preset);
               setQuickCaptureMode('manual');

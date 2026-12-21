@@ -1338,6 +1338,7 @@ export function createCardPurchaseTransactions(params: {
     generated.push({
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
+      grupoParcelamentoId: count > 1 ? groupId : undefined,
       kind: 'cartao',
       sheetType: 'Cartão',
       category: resolvedCategory,
@@ -1515,6 +1516,7 @@ export function createBillOrPixTransactions(params: {
     return {
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
+      grupoParcelamentoId: count > 1 ? groupId : undefined,
       kind: 'fixo',
       sheetType,
       category: resolvedCategory,
@@ -1658,6 +1660,7 @@ export function buildTransactionsFromImportedInvoice(
       const tx: FinanceTransaction = {
         id: `${groupId}-P${String(k).padStart(2, '0')}`,
         groupId,
+        grupoParcelamentoId: item.totalInstallments > 1 ? groupId : undefined,
         kind: 'cartao',
         sheetType: 'Cartão',
         category:
@@ -4066,13 +4069,22 @@ export function getPaymentChannelLabel(tx: Pick<FinanceTransaction, 'kind' | 'ca
   return tx.paymentMethod || 'Pix';
 }
 
+function looksLikeConsolidatedInvoiceTx(tx: FinanceTransaction): boolean {
+  if (!(tx.kind === 'cartao' || Boolean(tx.cardName))) return false;
+  if ((tx.totalInstallments || 1) > 1) return false;
+  const desc = normalizeDescriptionForKey(tx.description);
+  return (
+    /\b(fatura|pagto\s*fatura|pagamento\s*fatura|total\s*fatura|fechamento\s*fatura|resumo\s*fatura)\b/.test(
+      desc
+    ) || desc.startsWith('fatura ')
+  );
+}
+
 /**
- * Strict Anti-Duplicity Check (blocks silent writes on manual launch, import & closing):
- * Compares incoming transactions against existing transactions by:
- * - Date tolerance ±1 day (purchaseDate or dueDate)
- * - Exact/near value (±R$ 0,05)
- * - Same payment method / card
- * - Normalized description match
+ * Mandatory Anti-Duplicity Engine:
+ * 1. Hard-blocks identical grupoParcelamentoId/groupId + installment k/N in the same cycle.
+ * 2. Detects Fatura vs. Itens Avulsos overlap on the same card + cycle (Diferenca = Valor_Fatura - Soma_Itens_Vinculados).
+ * 3. Flags similarity by Cartão/Meio + Data (±1 day) + Valor (within cent tolerance).
  */
 export function findPotentialDuplicates(
   existingTxs: FinanceTransaction[],
@@ -4088,7 +4100,112 @@ export function findPotentialDuplicates(
     const incDesc = normalizeDescriptionForKey(incoming.description);
     const incCents = Math.abs(Math.round(incoming.amount * 100));
     const incDate = incoming.dueDate || incoming.purchaseDate;
+    const incGroupKey = (incoming.grupoParcelamentoId || incoming.groupId || '').trim();
+    const incInstNum = Math.max(1, incoming.installmentNumber || 1);
+    const incInstTotal = Math.max(1, incoming.totalInstallments || 1);
 
+    // Rule 1 (Hard Block): same grupoParcelamentoId/groupId + installment k/N in the same cycle
+    if (incGroupKey && incInstTotal > 1) {
+      const sameInstallmentBlock = existingTxs.find((existing) => {
+        if (existing.id === incoming.id) return false;
+        const exGroupKey = (existing.grupoParcelamentoId || existing.groupId || '').trim();
+        if (!exGroupKey || exGroupKey !== incGroupKey) return false;
+        return (
+          existing.competencia === incoming.competencia &&
+          Math.max(1, existing.installmentNumber || 1) === incInstNum &&
+          Math.max(1, existing.totalInstallments || 1) === incInstTotal
+        );
+      });
+      if (sameInstallmentBlock) {
+        conflicts.push({
+          id: `${incoming.id}__${sameInstallmentBlock.id}`,
+          incomingTx: incoming,
+          existingTx: sameInstallmentBlock,
+          conflictType: 'installment_block',
+          hardBlock: true,
+          reasons: [
+            `Bloqueio obrigatório: parcela ${incInstNum}/${incInstTotal} do grupo ${incGroupKey} já lançada no ciclo ${incoming.competencia}`,
+          ],
+        });
+        continue;
+      }
+    }
+
+    // Rule 2 (Fatura vs. Itens Avulsos overlap on same card + cycle)
+    const isCardTx = incoming.kind === 'cartao' || Boolean(incoming.cardName);
+    if (isCardTx) {
+      const sameCardCycleExisting = existingTxs.filter(
+        (ex) =>
+          ex.id !== incoming.id &&
+          ex.competencia === incoming.competencia &&
+          (ex.kind === 'cartao' || Boolean(ex.cardName)) &&
+          getPaymentChannelLabel(ex).toLowerCase() === incChannel
+      );
+      if (sameCardCycleExisting.length > 0) {
+        const incomingIsInvoice = looksLikeConsolidatedInvoiceTx(incoming);
+        const existingInvoices = sameCardCycleExisting.filter(looksLikeConsolidatedInvoiceTx);
+        const existingIndividualItems = sameCardCycleExisting.filter(
+          (ex) => !looksLikeConsolidatedInvoiceTx(ex)
+        );
+
+        if (incomingIsInvoice && existingIndividualItems.length > 0) {
+          const linkedItemsSum = Number(
+            existingIndividualItems.reduce((sum, item) => sum + item.amount, 0).toFixed(2)
+          );
+          const invoiceTotal = Number(incoming.amount.toFixed(2));
+          const difference = Number((invoiceTotal - linkedItemsSum).toFixed(2));
+          conflicts.push({
+            id: `${incoming.id}__${existingIndividualItems[0].id}`,
+            incomingTx: incoming,
+            existingTx: existingIndividualItems[0],
+            conflictType: 'invoice_overlap',
+            hardBlock: false,
+            invoiceOverlapSummary: {
+              invoiceTotal,
+              linkedItemsSum,
+              difference,
+              cardName: getPaymentChannelLabel(incoming),
+              competencia: incoming.competencia,
+            },
+            reasons: [
+              `Sobreposição Fatura vs. Itens Avulsos (${existingIndividualItems.length} item(ns) já lançado(s) em ${getPaymentChannelLabel(incoming)})`,
+            ],
+          });
+          continue;
+        }
+
+        if (!incomingIsInvoice && existingInvoices.length > 0) {
+          const existingInv = existingInvoices[0];
+          const linkedItemsSum = Number(
+            (
+              existingIndividualItems.reduce((sum, item) => sum + item.amount, 0) + incoming.amount
+            ).toFixed(2)
+          );
+          const invoiceTotal = Number(existingInv.amount.toFixed(2));
+          const difference = Number((invoiceTotal - linkedItemsSum).toFixed(2));
+          conflicts.push({
+            id: `${incoming.id}__${existingInv.id}`,
+            incomingTx: incoming,
+            existingTx: existingInv,
+            conflictType: 'invoice_overlap',
+            hardBlock: false,
+            invoiceOverlapSummary: {
+              invoiceTotal,
+              linkedItemsSum,
+              difference,
+              cardName: getPaymentChannelLabel(incoming),
+              competencia: incoming.competencia,
+            },
+            reasons: [
+              `Sobreposição Itens Avulsos vs. Fatura Consolidada já registrada em ${getPaymentChannelLabel(incoming)}`,
+            ],
+          });
+          continue;
+        }
+      }
+    }
+
+    // Rule 3 (Similarity: Cartão/Meio + Data + Valor)
     for (const existing of existingTxs) {
       if (existing.id === incoming.id) continue;
 
@@ -4102,7 +4219,14 @@ export function findPotentialDuplicates(
       const exDate = existing.dueDate || existing.purchaseDate;
       const dayDiff = isoDateDiffDays(incDate, exDate);
       const sameComp = existing.competencia === incoming.competencia;
-      if (dayDiff > 1 && !(sameComp && existing.installmentNumber === incoming.installmentNumber && existing.totalInstallments === incoming.totalInstallments)) {
+      if (
+        dayDiff > 1 &&
+        !(
+          sameComp &&
+          existing.installmentNumber === incoming.installmentNumber &&
+          existing.totalInstallments === incoming.totalInstallments
+        )
+      ) {
         continue;
       }
 
@@ -4129,6 +4253,8 @@ export function findPotentialDuplicates(
         id: `${incoming.id}__${existing.id}`,
         incomingTx: incoming,
         existingTx: existing,
+        conflictType: 'similarity',
+        hardBlock: false,
         reasons,
       });
       break; // Report the strongest match per incoming tx
@@ -4136,6 +4262,109 @@ export function findPotentialDuplicates(
   }
 
   return conflicts;
+}
+
+/**
+ * Clones fixed/recurring expenses (Boletos, Pix, Contas Fixas) from the previous month
+ * into targetCompetencia as "Em aberto" (checked: false) without altering prior-month history
+ * and skipping items already present in targetCompetencia.
+ */
+export function buildClonedFixedExpensesFromPreviousMonth(
+  db: LocalFinanceDB,
+  targetCompetencia: string,
+  createdBy?: string
+): {
+  cloned: FinanceTransaction[];
+  skippedAlreadyPresent: number;
+  prevCompetencia: string;
+} {
+  const prevCompetencia = addMonthsToCompetencia(targetCompetencia, -1);
+  const prevEffective = getEffectiveTransactionsForCompetencia(db, prevCompetencia);
+  const prevFixedCandidates = prevEffective.filter(
+    (tx) =>
+      tx.kind !== 'cartao' &&
+      !tx.cardName &&
+      (tx.isRecurring || tx.kind === 'fixo')
+  );
+
+  // Deduplicate source candidates by normalized description + channel
+  const uniqueSources = new Map<string, FinanceTransaction>();
+  for (const tx of prevFixedCandidates) {
+    const key = `${normalizeDescriptionForKey(tx.description)}|${getPaymentChannelLabel(tx).toLowerCase()}`;
+    if (!uniqueSources.has(key)) {
+      uniqueSources.set(key, tx);
+    }
+  }
+
+  // Check items already materialized in targetCompetencia (stored non-virtual transactions)
+  const existingTargetStored = db.transactions.filter(
+    (tx) => tx.competencia === targetCompetencia && tx.kind !== 'cartao' && !tx.cardName
+  );
+  const existingTargetKeys = new Set(
+    existingTargetStored.map(
+      (tx) => `${normalizeDescriptionForKey(tx.description)}|${getPaymentChannelLabel(tx).toLowerCase()}`
+    )
+  );
+
+  const cloned: FinanceTransaction[] = [];
+  let skippedAlreadyPresent = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const [key, src] of uniqueSources.entries()) {
+    if (existingTargetKeys.has(key)) {
+      skippedAlreadyPresent += 1;
+      continue;
+    }
+
+    const srcDate = src.dueDate || src.purchaseDate || `${prevCompetencia}-10`;
+    const dayNum = Number(srcDate.slice(8, 10)) || 10;
+    const nextDate = clampDateInCompetencia(targetCompetencia, dayNum);
+    const id = generateId('FIX');
+    const groupId = generateId('GRPFIX');
+
+    cloned.push({
+      id,
+      groupId,
+      kind: 'fixo',
+      sheetType: src.sheetType || (src.boletoPixType === 'Boleto' ? 'Boleto' : 'Fixo'),
+      category: src.category,
+      subcategory: src.subcategory,
+      paymentMethod: src.paymentMethod || 'Pix',
+      boletoPixType: src.boletoPixType,
+      dueDate: src.dueDate ? nextDate : undefined,
+      description: src.description,
+      note: src.note || `Puxado de ${prevCompetencia}`,
+      purchaseDate: nextDate,
+      competencia: targetCompetencia,
+      amount: Number(src.amount.toFixed(2)),
+      paidAmount: 0,
+      totalPurchaseAmount: Number(src.amount.toFixed(2)),
+      installmentNumber: 1,
+      totalInstallments: 1,
+      isRecurring: true,
+      recurringRuleId: src.recurringRuleId,
+      checked: false,
+      checkedAt: undefined,
+      createdBy: createdBy || src.createdBy,
+      source: 'recurring',
+      importOrigin: 'Recorrente',
+      importedAt: nowIso,
+      fingerprint: buildCanonicalKey({
+        cardName: getPaymentChannelLabel(src),
+        competencia: targetCompetencia,
+        description: src.description,
+        installmentNumber: 1,
+        totalInstallments: 1,
+        amount: src.amount,
+      }),
+    });
+  }
+
+  return {
+    cloned,
+    skippedAlreadyPresent,
+    prevCompetencia,
+  };
 }
 
 /**
