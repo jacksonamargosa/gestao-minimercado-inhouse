@@ -42,6 +42,7 @@ import {
 } from '../types/finance';
 import {
   buildEvandroAccountabilitySnapshot,
+  classifyTransactionFlow,
   computeEvandroAdvancesForCompetencia,
   computeInterCashSummary,
   computeMonthTotals,
@@ -816,11 +817,27 @@ export function FechamentoConfigTab({
   const isPartnershipActive = selectedCompetencia >= PARTNERSHIP_START_COMPETENCIA;
   const liquidoOperacionalLimpo = Number((netProfit + currentCycleRetiradaCrystian).toFixed(2));
 
-  // 3-Step Closing Checklist (visible when cycle is Aberto)
+  // 3-Step Guided Closing Stepper (visible when cycle is Aberto)
+  const pendingInterCount = interSummary.pendingTransfers.length;
+  const openRealSaidasCount = useMemo(
+    () =>
+      cycleTxs.filter(
+        (tx) => !tx.checked && !classifyTransactionFlow(tx, selectedCompetencia).isNaoSaida
+      ).length,
+    [cycleTxs, selectedCompetencia]
+  );
   const checklistStep1Done =
-    totalEntradasLiquidas > 0 || interSummary.confirmedTransfers.length > 0;
-  const checklistStep2Done = totalDespesasCiclo > 0 || cycleTxs.length > 0;
-  const checklistStep3Done = cycleDuplicatePairs.length === 0;
+    (totalEntradasLiquidas > 0 || interSummary.confirmedTransfers.length > 0) &&
+    pendingInterCount === 0;
+  const checklistStep2Done =
+    (totalDespesasCiclo > 0 || cycleTxs.length > 0) &&
+    openRealSaidasCount === 0 &&
+    cycleDuplicatePairs.length === 0;
+  const checklistStep3Done =
+    checklistStep1Done &&
+    checklistStep2Done &&
+    !lockBlockedBySync &&
+    !lockBlockedByDivergence;
   const checklistCompletedCount =
     (checklistStep1Done ? 1 : 0) + (checklistStep2Done ? 1 : 0) + (checklistStep3Done ? 1 : 0);
   const isChecklistComplete = checklistCompletedCount === 3;
@@ -947,8 +964,8 @@ export function FechamentoConfigTab({
       {/* 3-Step Closing Checklist + Quick-Entry Shortcuts Bar (Visible when cycle is Aberto) */}
       {!cycleLocked && (
         <div className="print:hidden space-y-3">
-          {/* Mini Checklist de Fechamento (3 passos) */}
-          <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
+          {/* Stepper de Fechamento Guiado (3 etapas com semáforo e resolução em 1 clique) */}
+          <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
                 <CheckCircle2
@@ -958,79 +975,152 @@ export function FechamentoConfigTab({
                       : 'text-[#0057B8] dark:text-[#3B82F6]'
                   }`}
                 />
-                <span>Checklist de Fechamento ({checklistCompletedCount}/3)</span>
+                <span>Fechamento Guiado ({checklistCompletedCount}/3 etapas)</span>
               </h2>
               {isChecklistComplete ? (
                 <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-[#047857]/12 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]">
-                  Pronto para &ldquo;Salvar e Fechar Ciclo&rdquo;
+                  Tudo conferido · pronto para travar
                 </span>
               ) : (
                 <span className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                  Conclua as 3 etapas antes de fechar o mês
+                  Siga a ordem 1 → 2 → 3 para fechar o ciclo sem divergências
                 </span>
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
               {[
                 {
                   num: '1',
-                  label: 'Entradas conferidas',
-                  done: checklistStep1Done,
+                  label: 'Entradas (Inter)',
+                  state: checklistStep1Done
+                    ? ('done' as const)
+                    : pendingInterCount > 0
+                      ? ('warn' as const)
+                      : ('pending' as const),
                   hint: checklistStep1Done
-                    ? formatMoney(totalEntradasLiquidas, hideValues)
-                    : 'Lance ou confira Inter',
+                    ? `${formatMoney(totalEntradasLiquidas, hideValues)} confirmados`
+                    : pendingInterCount > 0
+                      ? `${pendingInterCount} transferência(s) pendente(s) no Inter`
+                      : 'Nenhuma entrada confirmada ainda',
+                  actionLabel:
+                    pendingInterCount > 0
+                      ? 'Confirmar Entradas'
+                      : totalEntradasLiquidas <= 0
+                        ? 'Lançar Entrada'
+                        : 'Ver Entradas',
+                  onAction: () =>
+                    totalEntradasLiquidas <= 0 && pendingInterCount === 0
+                      ? openQuickInterModal()
+                      : onNavigateTab('entradas'),
                 },
                 {
                   num: '2',
-                  label: 'Contas/Faturas lançadas',
-                  done: checklistStep2Done,
+                  label: 'Saídas (Fixas + Faturas)',
+                  state: checklistStep2Done
+                    ? ('done' as const)
+                    : cycleDuplicatePairs.length > 0 || openRealSaidasCount > 0
+                      ? ('warn' as const)
+                      : ('pending' as const),
                   hint: checklistStep2Done
-                    ? formatMoney(totalDespesasCiclo, hideValues)
-                    : 'Puxe fixas ou lance faturas',
+                    ? `${formatMoney(totalDespesasCiclo, hideValues)} conferidos`
+                    : [
+                        openRealSaidasCount > 0
+                          ? `${openRealSaidasCount} em aberto`
+                          : totalDespesasCiclo <= 0
+                            ? 'Sem saídas lançadas'
+                            : null,
+                        cycleDuplicatePairs.length > 0
+                          ? `${cycleDuplicatePairs.length} duplicidade(s)`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · '),
+                  actionLabel:
+                    totalDespesasCiclo <= 0 && onPullRecurringFixedExpenses
+                      ? 'Puxar Fixas'
+                      : 'Conferir Saídas',
+                  onAction: () =>
+                    totalDespesasCiclo <= 0 && onPullRecurringFixedExpenses
+                      ? onPullRecurringFixedExpenses(selectedCompetencia)
+                      : onNavigateTab('compras_custos'),
                 },
                 {
                   num: '3',
-                  label: 'Sem duplicidades',
-                  done: checklistStep3Done,
-                  hint: checklistStep3Done
-                    ? 'Nenhuma suspeita'
-                    : `${cycleDuplicatePairs.length} suspeita(s) pendente(s)`,
+                  label: '70/30 e Travar',
+                  state: checklistStep3Done
+                    ? ('done' as const)
+                    : lockBlockedByDivergence || lockBlockedBySync
+                      ? ('warn' as const)
+                      : ('pending' as const),
+                  hint: lockBlockedByDivergence
+                    ? 'Resolva divergência com a planilha'
+                    : lockBlockedBySync
+                      ? 'Sincronize alterações pendentes'
+                      : isPartnershipActive
+                        ? `Loja ${formatMoney(masterShare70, hideValues)} · Evandro ${formatMoney(evandroShare30, hideValues)}`
+                        : `Líquido ${formatMoney(netProfit, hideValues)} (Legado)`,
+                  actionLabel: 'Travar Ciclo',
+                  onAction: () => handleSaveAndLock(true),
+                  disabled: lockBlockedBySync || lockBlockedByDivergence,
                 },
-              ].map((step) => (
-                <div
-                  key={step.num}
-                  className={`rounded-xl border px-3 py-2 flex items-center gap-2.5 ${
-                    step.done
-                      ? 'bg-[#047857]/8 dark:bg-[#10B981]/12 border-[#047857]/30 dark:border-[#10B981]/30'
-                      : 'bg-[#F8FAFC] dark:bg-[#0B0F17] border-[#E2E8F0] dark:border-[#243044]'
-                  }`}
-                >
-                  <span
-                    className={`w-6 h-6 rounded-full text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
-                      step.done
-                        ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
-                        : 'bg-[#E2E8F0] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]'
-                    }`}
+              ].map((step) => {
+                const containerCls =
+                  step.state === 'done'
+                    ? 'bg-[#047857]/8 dark:bg-[#10B981]/12 border-[#047857]/30 dark:border-[#10B981]/30'
+                    : step.state === 'warn'
+                      ? 'bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/10 border-[#F59E0B]/40 dark:border-[#F59E0B]/30'
+                      : 'bg-[#F8FAFC] dark:bg-[#0B0F17] border-[#E2E8F0] dark:border-[#243044]';
+                const badgeCls =
+                  step.state === 'done'
+                    ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                    : step.state === 'warn'
+                      ? 'bg-[#D97706] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17]'
+                      : 'bg-[#E2E8F0] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]';
+
+                return (
+                  <div
+                    key={step.num}
+                    className={`rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2 ${containerCls}`}
                   >
-                    {step.done ? <Check className="w-3.5 h-3.5" /> : step.num}
-                  </span>
-                  <div className="min-w-0">
-                    <p
-                      className={`font-bold truncate ${
-                        step.done
-                          ? 'text-[#047857] dark:text-[#34D399]'
-                          : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className={`w-6 h-6 rounded-full text-[11px] font-extrabold flex items-center justify-center shrink-0 ${badgeCls}`}
+                      >
+                        {step.state === 'done' ? <Check className="w-3.5 h-3.5" /> : step.num}
+                      </span>
+                      <div className="min-w-0">
+                        <p
+                          className={`font-bold truncate ${
+                            step.state === 'done'
+                              ? 'text-[#047857] dark:text-[#34D399]'
+                              : step.state === 'warn'
+                                ? 'text-[#92400E] dark:text-[#FCD34D]'
+                                : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                          }`}
+                        >
+                          {step.num}. {step.label}
+                        </p>
+                        <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] truncate num-value">
+                          {step.hint}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={step.disabled}
+                      onClick={step.onAction}
+                      className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                        step.num === '3' && checklistStep3Done
+                          ? 'bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                          : 'bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] text-[#0F172A] dark:text-[#F8FAFC] hover:border-[#0057B8]'
                       }`}
                     >
-                      {step.num}. {step.label}
-                    </p>
-                    <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] truncate num-value">
-                      {step.hint}
-                    </p>
+                      {step.actionLabel}
+                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
 

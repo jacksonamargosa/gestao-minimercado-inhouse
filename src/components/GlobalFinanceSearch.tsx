@@ -18,6 +18,7 @@ import type {
   TransactionOriginBadge,
 } from '../types/finance';
 import {
+  classifyTransactionFlow,
   getEffectiveTransactionsForCompetencia,
   getPaymentChannelLabel,
   getTransactionCategory,
@@ -33,7 +34,13 @@ import {
   getCurrentCompetencia,
 } from '../utils/format';
 
-export type GlobalSearchFilter = 'tudo' | 'entradas' | 'saidas' | 'parcelas' | 'recorrentes';
+export type GlobalSearchFilter =
+  | 'tudo'
+  | 'entradas'
+  | 'saidas'
+  | 'nao_saida'
+  | 'parcelas'
+  | 'recorrentes';
 type MatchMode = 'contains' | 'exact';
 
 interface GlobalSearchResultItem {
@@ -49,6 +56,8 @@ interface GlobalSearchResultItem {
   amount: number;
   isProjected: boolean;
   isLinkedToInvoice?: boolean;
+  isNaoSaida?: boolean;
+  naoSaidaReason?: string;
   isCycleLocked: boolean;
   installmentLabel?: string;
   targetTab: MainTab;
@@ -139,6 +148,7 @@ export function GlobalFinanceSearch({
     };
 
     // 1. All stored transactions across every cycle
+    const currentComp = getCurrentCompetencia();
     for (const tx of db.transactions) {
       seenTxIds.add(tx.id);
       const badge = getTransactionOriginBadge(tx);
@@ -153,6 +163,7 @@ export function GlobalFinanceSearch({
       const targetFilter: OfficialPaymentFilter = isCard
         ? ((tx.cardName as OfficialPaymentFilter) || 'Todos')
         : 'Boletos e Pix';
+      const flowClass = classifyTransactionFlow(tx, currentComp);
 
       const searchableText = normalizeText(
         [
@@ -168,6 +179,7 @@ export function GlobalFinanceSearch({
           instLabel || '',
           tx.isRecurring ? 'recorrente fixo mensal' : '',
           tx.projectedStatus === 'Previsto' ? 'projetado previsto' : 'realizado',
+          flowClass.isNaoSaida ? `nao saida ${flowClass.reason || ''}` : 'saida',
           tx.amount.toFixed(2).replace('.', ','),
           tx.amount.toFixed(2),
         ].join(' ')
@@ -186,6 +198,8 @@ export function GlobalFinanceSearch({
         amount: Number(tx.amount.toFixed(2)),
         isProjected: tx.projectedStatus === 'Previsto' && !tx.checked,
         isLinkedToInvoice: Boolean(tx.linkedInvoiceId),
+        isNaoSaida: flowClass.isNaoSaida,
+        naoSaidaReason: flowClass.reason,
         isCycleLocked: checkLocked(tx.competencia),
         installmentLabel: instLabel,
         targetTab: 'compras_custos',
@@ -323,7 +337,8 @@ export function GlobalFinanceSearch({
           return false;
         }
         if (filter === 'entradas' && item.direction !== 'entrada') return false;
-        if (filter === 'saidas' && item.direction !== 'saida') return false;
+        if (filter === 'saidas' && (item.direction !== 'saida' || item.isNaoSaida)) return false;
+        if (filter === 'nao_saida' && !item.isNaoSaida) return false;
         if (filter === 'parcelas' && item.originBadge !== 'Parcela k/N') return false;
         if (filter === 'recorrentes' && item.originBadge !== 'Recorrente Herdado') return false;
 
@@ -355,7 +370,7 @@ export function GlobalFinanceSearch({
       let countedSum = 0;
       let countedRecords = 0;
       for (const item of visible) {
-        if (item.isLinkedToInvoice) continue;
+        if (filter !== 'nao_saida' && (item.isLinkedToInvoice || item.isNaoSaida)) continue;
         countedSum += item.amount;
         countedRecords += 1;
       }
@@ -499,6 +514,7 @@ export function GlobalFinanceSearch({
                 { id: 'tudo', label: 'Tudo' },
                 { id: 'entradas', label: 'Entradas' },
                 { id: 'saidas', label: 'Saídas' },
+                { id: 'nao_saida', label: 'Não saída' },
                 { id: 'parcelas', label: 'Parcelas k/N' },
                 { id: 'recorrentes', label: 'Recorrentes' },
               ] as const
@@ -681,9 +697,12 @@ export function GlobalFinanceSearch({
                               Projetado
                             </span>
                           )}
-                          {item.isLinkedToInvoice && (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#DCFCE7] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] shrink-0">
-                              Conciliado na fatura
+                          {item.isNaoSaida && (
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1] shrink-0"
+                              title={item.naoSaidaReason || 'Não entra no total de Saídas'}
+                            >
+                              Não saída{item.naoSaidaReason ? ` · ${item.naoSaidaReason}` : ''}
                             </span>
                           )}
                         </div>
@@ -701,7 +720,7 @@ export function GlobalFinanceSearch({
                         className={`text-xs sm:text-sm font-extrabold num-value ${
                           item.direction === 'entrada'
                             ? 'text-[#047857] dark:text-[#10B981]'
-                            : item.isLinkedToInvoice
+                            : item.isNaoSaida
                               ? 'text-[#64748B] line-through'
                               : 'text-[#0F172A] dark:text-[#F8FAFC]'
                         }`}

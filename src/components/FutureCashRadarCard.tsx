@@ -59,7 +59,7 @@ export function FutureCashRadarCard({
 
   return (
     <section
-      className={`bg-white dark:bg-[#141B29] border ${tone.border} rounded-2xl p-4 space-y-3`}
+      className={`bg-white dark:bg-[#141B29] border border-dashed ${tone.border} rounded-2xl p-4 space-y-3`}
       aria-label="Radar de Caixa — Sobra e Fôlego do Ciclo"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">

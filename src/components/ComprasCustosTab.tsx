@@ -21,6 +21,7 @@ import {
   type UserRole,
 } from '../types/finance';
 import {
+  classifyTransactionFlow,
   computeCycleBillsBreakdown,
   computeMonthTotals,
   computeRestockCeilingSummary,
@@ -486,6 +487,7 @@ export function ComprasCustosTab({
                 <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
                   {billsBreakdown.items.slice(0, 6).map((tx) => {
                     const badge = getTransactionOriginBadge(tx);
+                    const flowClass = classifyTransactionFlow(tx, selectedCompetencia);
                     const hasEditedAmount =
                       tx.originalAmount !== undefined &&
                       Math.abs(tx.originalAmount - tx.amount) > 0.005;
@@ -507,6 +509,11 @@ export function ComprasCustosTab({
                                 Projetado
                               </span>
                             )}
+                            {flowClass.isNaoSaida && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1]">
+                                Não saída
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                             {tx.boletoPixType || tx.paymentMethod || 'Pix'} · Venc.{' '}
@@ -520,7 +527,13 @@ export function ComprasCustosTab({
                           )}
                         </div>
                         <div className="text-right shrink-0">
-                          <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          <p
+                            className={`font-extrabold num-value ${
+                              flowClass.isNaoSaida
+                                ? 'line-through text-[#94A3B8]'
+                                : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                            }`}
+                          >
                             {formatMoney(tx.amount, hideValues)}
                           </p>
                           <p

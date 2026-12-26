@@ -60,6 +60,21 @@ export function HistoricalAnalyticsSection({
   );
 
   const series = analysis.series;
+  const seriesWithMA3 = useMemo(
+    () =>
+      series.map((pt, idx) => {
+        const start = Math.max(0, idx - 2);
+        const windowPts = series.slice(start, idx + 1);
+        const avg =
+          windowPts.reduce((acc, item) => acc + item.saldoLiquido, 0) /
+          Math.max(1, windowPts.length);
+        return {
+          ...pt,
+          mediaMovel3m: Number(avg.toFixed(2)),
+        };
+      }),
+    [series]
+  );
   const partnershipSeries = analysis.partnershipSeries;
 
   // Find the exact label for the 2026-03 partnership vertical marker if within series
@@ -192,7 +207,7 @@ export function HistoricalAnalyticsSection({
                 <div className="h-72 w-full">
                   <ResponsiveContainer width="100%" height="100%">
                     <ComposedChart
-                      data={series}
+                      data={seriesWithMA3}
                       margin={{ top: 16, right: 14, left: 6, bottom: 4 }}
                     >
                       <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
@@ -224,7 +239,7 @@ export function HistoricalAnalyticsSection({
                         }}
                       />
                       <Legend wrapperStyle={{ fontSize: 11 }} />
-                      <ReferenceLine y={0} stroke={colors.border} strokeWidth={1} />
+                      <ReferenceLine y={0} stroke={colors.muted} strokeWidth={1.6} />
                       {partnershipMarkerLabel && (
                         <ReferenceLine
                           x={partnershipMarkerLabel}
@@ -257,20 +272,31 @@ export function HistoricalAnalyticsSection({
                         fillOpacity={0.78}
                       />
                       <Line
-                        type="monotone"
+                        type="linear"
                         dataKey="vendaBruta"
                         name="Venda Bruta"
                         stroke={colors.accent}
-                        strokeWidth={2.2}
-                        dot={series.length <= 18 ? { r: 3 } : false}
+                        strokeWidth={2}
+                        dot={{ r: series.length <= 24 ? 3 : 2, strokeWidth: 1.5 }}
+                        activeDot={{ r: 5 }}
                       />
                       <Line
-                        type="monotone"
+                        type="linear"
                         dataKey="saldoLiquido"
                         name="Saldo Líquido"
                         stroke={colors.warning}
-                        strokeWidth={2.5}
-                        dot={series.length <= 18 ? { r: 3.5 } : false}
+                        strokeWidth={2.4}
+                        dot={{ r: series.length <= 24 ? 3.5 : 2.5, strokeWidth: 1.5 }}
+                        activeDot={{ r: 5.5 }}
+                      />
+                      <Line
+                        type="linear"
+                        dataKey="mediaMovel3m"
+                        name="Média Móvel 3m"
+                        stroke="#7C3AED"
+                        strokeWidth={2}
+                        strokeDasharray="6 4"
+                        dot={false}
                       />
                     </ComposedChart>
                   </ResponsiveContainer>

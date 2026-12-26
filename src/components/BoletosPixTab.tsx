@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -29,6 +29,7 @@ import {
 } from '../types/finance';
 import {
   classifyDueDateStatus,
+  classifyTransactionFlow,
   computeCycleBillsBreakdown,
   createBillOrPixTransactions,
   getCategories,
@@ -40,6 +41,7 @@ import {
   isBillPartOfSeries,
   isCycleLocked,
   matchesPurchaseOriginFilter,
+  normalizeDescriptionForKey,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -112,6 +114,57 @@ export function BoletosPixTab({
   const [categoryOverride, setCategoryOverride] = useState('');
   const [subcategoryOverride, setSubcategoryOverride] = useState('');
   const [note, setNote] = useState('');
+  const descriptionInputRef = useRef<HTMLInputElement | null>(null);
+  const userPickedTypeRef = useRef(false);
+
+  const applyDescriptionAutoFill = (rawDesc: string) => {
+    setDescription(rawDesc);
+    const trimmed = rawDesc.trim();
+    if (trimmed.length < 2) return;
+    const norm = normalizeDescriptionForKey(trimmed);
+    if (!norm) return;
+
+    // 1. Match recurring catalog rule
+    const matchedRule = db.recurringRules.find((r) => {
+      const rNorm = normalizeDescriptionForKey(r.description);
+      return rNorm === norm || rNorm.startsWith(norm) || norm.includes(rNorm);
+    });
+    if (matchedRule) {
+      if (!userPickedTypeRef.current) {
+        setBoletoPixType(matchedRule.paymentMethod === 'Pix' ? 'Pix' : 'Boleto');
+      }
+      if (matchedRule.category) setCategoryOverride(matchedRule.category);
+      if (matchedRule.subcategory) setSubcategoryOverride(matchedRule.subcategory);
+      return;
+    }
+
+    // 2. Match most recent non-card transaction in history
+    const matchedTx = [...db.transactions]
+      .reverse()
+      .find((tx) => {
+        if (tx.kind === 'cartao' || tx.cardName) return false;
+        const tNorm = normalizeDescriptionForKey(tx.description);
+        return tNorm === norm || (norm.length >= 4 && (tNorm.startsWith(norm) || tNorm.includes(norm)));
+      });
+    if (matchedTx) {
+      if (!userPickedTypeRef.current) {
+        const isPix = matchedTx.boletoPixType === 'Pix' || matchedTx.paymentMethod === 'Pix';
+        setBoletoPixType(isPix ? 'Pix' : 'Boleto');
+      }
+      setCategoryOverride(getTransactionCategory(matchedTx));
+      setSubcategoryOverride(getTransactionSubcategory(matchedTx));
+      return;
+    }
+
+    // 3. Deterministic minimarket keyword hints for Boleto vs Pix
+    if (!userPickedTypeRef.current) {
+      if (/\b(pix|zeu|picol[eé]|marmita|limpeza|fret|motoboy|combust|gasolina|etanol)\b/i.test(trimmed)) {
+        setBoletoPixType('Pix');
+      } else if (/\b(inhouse|palm|mei|das|internet|totem|energia|agua|aluguel|boleto|contabil)\b/i.test(trimmed)) {
+        setBoletoPixType('Boleto');
+      }
+    }
+  };
 
   // List filter & multi-selection state
   const [subFilter, setSubFilter] = useState<StatusSubFilter>('todos');
@@ -170,17 +223,21 @@ export function BoletosPixTab({
   }, [billsBreakdown]);
 
   // Visual Due-Date Alert Groups: Vencidos | Vencendo hoje | Próximos 3 dias
+  // Suppresses false overdue alerts on locked/historical cycles and Não saída items
   const dueAlerts = useMemo(() => {
     const today = getTodayISO();
     const vencidos: FinanceTransaction[] = [];
     const hoje: FinanceTransaction[] = [];
     const proximos3: FinanceTransaction[] = [];
 
-    for (const tx of allCycleBills) {
-      const status = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked, today);
-      if (status === 'vencido') vencidos.push(tx);
-      else if (status === 'hoje') hoje.push(tx);
-      else if (status === 'proximos_3_dias') proximos3.push(tx);
+    if (!cycleLocked) {
+      for (const tx of allCycleBills) {
+        if (classifyTransactionFlow(tx, selectedCompetencia).isNaoSaida) continue;
+        const status = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked, today);
+        if (status === 'vencido') vencidos.push(tx);
+        else if (status === 'hoje') hoje.push(tx);
+        else if (status === 'proximos_3_dias') proximos3.push(tx);
+      }
     }
 
     return {
@@ -189,7 +246,7 @@ export function BoletosPixTab({
       proximos3,
       allUrgent: [...vencidos, ...hoje, ...proximos3],
     };
-  }, [allCycleBills]);
+  }, [allCycleBills, cycleLocked, selectedCompetencia]);
 
   const filteredBills = useMemo(() => {
     const today = getTodayISO();
@@ -368,6 +425,10 @@ export function BoletosPixTab({
     setIsRecurring(false);
     setCategoryOverride('');
     setSubcategoryOverride('');
+    userPickedTypeRef.current = false;
+    window.setTimeout(() => {
+      descriptionInputRef.current?.focus();
+    }, 20);
   };
 
   const editingIsSeries = useMemo(
@@ -762,7 +823,10 @@ export function BoletosPixTab({
                   <button
                     key={typeOpt}
                     type="button"
-                    onClick={() => setBoletoPixType(typeOpt)}
+                    onClick={() => {
+                      userPickedTypeRef.current = true;
+                      setBoletoPixType(typeOpt);
+                    }}
                     className={`min-h-[44px] rounded-xl text-sm font-bold border transition-colors ${
                       selected
                         ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
@@ -778,13 +842,14 @@ export function BoletosPixTab({
             {/* Description + Shortcuts */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Descrição da despesa
+                Descrição da despesa (Enter salva e inicia o próximo)
               </label>
               <input
+                ref={descriptionInputRef}
                 type="text"
                 required
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => applyDescriptionAutoFill(e.target.value)}
                 placeholder="Ex.: Internet, MEI, Palm, Inhouse, Energia..."
                 className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
               />
@@ -793,7 +858,7 @@ export function BoletosPixTab({
                   <button
                     key={s}
                     type="button"
-                    onClick={() => setDescription(s)}
+                    onClick={() => applyDescriptionAutoFill(s)}
                     className="min-h-[32px] px-2.5 rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#0057B8]"
                   >
                     {s}
@@ -1044,27 +1109,36 @@ export function BoletosPixTab({
             <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
               {filteredBills.map((tx) => {
                 const st = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked);
+                const flowClass = classifyTransactionFlow(tx, selectedCompetencia);
                 const isSelected = selectedIds.has(tx.id);
                 const statusText =
                   st === 'pago'
                     ? 'Pago'
-                    : st === 'vencido'
-                      ? 'Vencido'
-                      : st === 'hoje'
-                        ? 'Vence hoje'
-                        : st === 'proximos_3_dias'
-                          ? 'Vence em até 3 dias'
-                          : 'Em aberto';
+                    : flowClass.isNaoSaida
+                      ? 'Não saída'
+                      : st === 'vencido'
+                        ? cycleLocked
+                          ? 'Histórico / Travado'
+                          : 'Vencido'
+                        : st === 'hoje'
+                          ? 'Vence hoje'
+                          : st === 'proximos_3_dias'
+                            ? 'Vence em até 3 dias'
+                            : 'Em aberto';
                 const statusClass =
                   st === 'pago'
                     ? 'text-[#047857] dark:text-[#10B981]'
-                    : st === 'vencido'
-                      ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                      : st === 'hoje'
-                        ? 'text-[#B45309] dark:text-[#F59E0B]'
-                        : st === 'proximos_3_dias'
-                          ? 'text-[#0284C7] dark:text-[#38BDF8]'
-                          : 'text-[#475569] dark:text-[#94A3B8]';
+                    : flowClass.isNaoSaida
+                      ? 'text-[#64748B] dark:text-[#94A3B8]'
+                      : st === 'vencido'
+                        ? cycleLocked
+                          ? 'text-[#64748B] dark:text-[#94A3B8]'
+                          : 'text-[#B91C1C] dark:text-[#EF4444]'
+                        : st === 'hoje'
+                          ? 'text-[#B45309] dark:text-[#F59E0B]'
+                          : st === 'proximos_3_dias'
+                            ? 'text-[#0284C7] dark:text-[#38BDF8]'
+                            : 'text-[#475569] dark:text-[#94A3B8]';
 
                 return (
                   <div
@@ -1115,9 +1189,12 @@ export function BoletosPixTab({
                               Ajustado neste mês
                             </span>
                           )}
-                          {tx.excludedFromMonthCost && (
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#64748B] dark:text-[#94A3B8]">
-                              Fora do custo do mês
+                          {flowClass.isNaoSaida && (
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1]"
+                              title={flowClass.reason || 'Não entra no total de Saídas do mês'}
+                            >
+                              Não saída{flowClass.reason ? ` · ${flowClass.reason}` : ''}
                             </span>
                           )}
                         </div>

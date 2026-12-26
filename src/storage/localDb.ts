@@ -2718,7 +2718,7 @@ export function computeCycleBillsBreakdown(
   let paid = 0;
 
   for (const tx of items) {
-    if (tx.excludedFromMonthCost) continue;
+    if (classifyTransactionFlow(tx, competencia).isNaoSaida) continue;
     const val = Number(tx.amount) || 0;
     if (tx.checked) {
       paid += tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val;
@@ -2834,13 +2834,11 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
   const cardsByName = new Map(getAllCards(db).map((c) => [c.name, c]));
 
   for (const tx of txs) {
-    if (tx.excludedFromMonthCost) continue;
+    if (classifyTransactionFlow(tx, competencia).isNaoSaida) continue;
     const val = Number(tx.amount) || 0;
     const paidVal = tx.checked ? (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val) : 0;
 
     if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
-      // Bucket protection: items reconciled/linked to a closed invoice in this cycle do NOT double-count into cash totals!
-      if (tx.linkedInvoiceId) continue;
       cardsPaidTotal += paidVal;
       if (tx.cardName === 'Cartão Atacadão') {
         atacadaoTotal += val;
@@ -4212,6 +4210,61 @@ export function looksLikeConsolidatedInvoiceTx(tx: FinanceTransaction): boolean 
  * 2. Detects Fatura vs. Itens Avulsos overlap on the same card + cycle (Diferenca = Valor_Fatura - Soma_Itens_Vinculados).
  * 3. Flags similarity by Cartão/Meio + Data (±1 day) + Valor (within cent tolerance).
  */
+export interface TransactionFlowClassification {
+  kind: 'saida' | 'nao_saida';
+  isSaida: boolean;
+  isNaoSaida: boolean;
+  reason?: string;
+}
+
+/**
+ * Deterministic Saídas vs. Não saída classifier:
+ * - Saídas: realized operational outflows counted in cycle totals, Liquido_Total, and 70/30.
+ * - Não saída: excludedFromMonthCost, linkedInvoiceId (covered by closed invoice),
+ *   credits/refunds/internal invoice payments, or future k/N projections (e.g. 2027-01+).
+ */
+export function classifyTransactionFlow(
+  tx: FinanceTransaction,
+  referenceCompetencia?: string
+): TransactionFlowClassification {
+  if (tx.flowClassification === 'nao_saida') {
+    return { kind: 'nao_saida', isSaida: false, isNaoSaida: true, reason: 'Marcado como Não saída' };
+  }
+  if (tx.excludedFromMonthCost) {
+    return { kind: 'nao_saida', isSaida: false, isNaoSaida: true, reason: 'Fora do custo do mês' };
+  }
+  if (tx.linkedInvoiceId) {
+    return {
+      kind: 'nao_saida',
+      isSaida: false,
+      isNaoSaida: true,
+      reason: 'Vinculado à fatura fechada',
+    };
+  }
+  if (tx.amount < 0 || tx.statementType === 'Credito/Pagamento') {
+    return {
+      kind: 'nao_saida',
+      isSaida: false,
+      isNaoSaida: true,
+      reason: 'Estorno / Pagamento interno',
+    };
+  }
+  const refComp = referenceCompetencia || getCurrentCompetencia();
+  if (
+    tx.projectedStatus === 'Previsto' &&
+    tx.competencia > refComp &&
+    (tx.kind === 'cartao' || Boolean(tx.cardName))
+  ) {
+    return {
+      kind: 'nao_saida',
+      isSaida: false,
+      isNaoSaida: true,
+      reason: 'Projeção futura k/N',
+    };
+  }
+  return { kind: 'saida', isSaida: true, isNaoSaida: false };
+}
+
 export function findPotentialDuplicates(
   existingTxs: FinanceTransaction[],
   incomingTxs: FinanceTransaction[],
@@ -4248,6 +4301,7 @@ export function findPotentialDuplicates(
           incomingTx: incoming,
           existingTx: sameInstallmentBlock,
           conflictType: 'installment_block',
+          severity: 'hard_block',
           hardBlock: true,
           reasons: [
             `Bloqueio obrigatório: parcela ${incInstNum}/${incInstTotal} do grupo ${incGroupKey} já lançada no ciclo ${incoming.competencia}`,
@@ -4357,12 +4411,20 @@ export function findPotentialDuplicates(
       }
 
       const exDesc = normalizeDescriptionForKey(existing.description);
+      const isDescEquivalent = descriptionsLookEquivalent(incDesc, exDesc);
       const descMatches =
-        descriptionsLookEquivalent(incDesc, exDesc) ||
+        isDescEquivalent ||
         (dayDiff <= 1 && centsDiff === 0 && incChannel === exChannel);
       if (!descMatches) continue;
 
+      const incMainCat = getTransactionCategory(incoming).trim().toLowerCase();
+      const exMainCat = getTransactionCategory(existing).trim().toLowerCase();
+      const isSoftWarning = !isDescEquivalent && incMainCat !== exMainCat;
+
       const reasons: string[] = [];
+      if (isSoftWarning) {
+        reasons.push('Aviso leve (descrição e categoria diferentes — provável lançamento distinto)');
+      }
       if (dayDiff === 0) reasons.push('Mesma data');
       else if (dayDiff === 1) reasons.push('Data com diferença de ±1 dia');
       else reasons.push(`Mesma competência (${existing.competencia})`);
@@ -4371,7 +4433,7 @@ export function findPotentialDuplicates(
       else reasons.push(`Valor aproximado (±R$ ${tolLabel})`);
 
       reasons.push(`Meio: ${getPaymentChannelLabel(existing)}`);
-      if (descriptionsLookEquivalent(incDesc, exDesc)) {
+      if (isDescEquivalent) {
         reasons.push('Descrição equivalente');
       }
 
@@ -4380,6 +4442,7 @@ export function findPotentialDuplicates(
         incomingTx: incoming,
         existingTx: existing,
         conflictType: 'similarity',
+        severity: isSoftWarning ? 'soft_warning' : 'conflict',
         hardBlock: false,
         reasons,
       });

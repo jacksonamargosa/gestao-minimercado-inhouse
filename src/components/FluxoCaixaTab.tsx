@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -228,6 +228,9 @@ export function FluxoCaixaTab({
   const [trfStatus, setTrfStatus] = useState<InterTransferStatus>('pendente');
   const [trfCycleMismatchConfirmed, setTrfCycleMismatchConfirmed] = useState(false);
   const [trfNote, setTrfNote] = useState('');
+  const [trfKeepOpen, setTrfKeepOpen] = useState(false);
+  const trfAmountInputRef = useRef<HTMLInputElement | null>(null);
+  const lastAutoTrfNoteRef = useRef('');
 
   // Dedicated Edit Modal State for existing Inter transfers (never re-submits as new)
   const [editingTransfer, setEditingTransfer] = useState<InterTransferEntry | null>(null);
@@ -316,21 +319,52 @@ export function FluxoCaixaTab({
     );
   };
 
+  const buildAutoTransferDefaults = (origin: InterTransferOrigin, comp: string) => {
+    const shortComp = formatCompetenciaShort(comp);
+    const defaultDate =
+      origin === 'Shoppbud -> Inter' || origin === 'PWA InHouse -> Inter'
+        ? `${comp}-01`
+        : getTodayISO().slice(0, 7) === comp
+          ? getTodayISO()
+          : `${comp}-10`;
+    const defaultNote =
+      origin === 'Shoppbud -> Inter'
+        ? `Resgate Shoppbud (${shortComp})`
+        : origin === 'PWA InHouse -> Inter'
+          ? `Repasse PWA InHouse (${shortComp})`
+          : origin === 'Zeu -> Inter'
+            ? `Repasse Zeu (${shortComp})`
+            : `Transferência PagBank (${shortComp})`;
+    return { defaultDate, defaultNote };
+  };
+
+  const handleSelectTransferOrigin = (origin: InterTransferOrigin) => {
+    setTrfOrigin(origin);
+    setTrfCycleMismatchConfirmed(false);
+    const { defaultDate, defaultNote } = buildAutoTransferDefaults(origin, trfCompetencia);
+    setTrfDate(defaultDate);
+    if (!trfNote.trim() || trfNote === lastAutoTrfNoteRef.current) {
+      setTrfNote(defaultNote);
+      lastAutoTrfNoteRef.current = defaultNote;
+    }
+    window.setTimeout(() => trfAmountInputRef.current?.focus(), 20);
+  };
+
   const openNewTransferModal = (defaultOrigin: InterTransferOrigin = 'PagBank -> Inter') => {
+    const { defaultDate, defaultNote } = buildAutoTransferDefaults(
+      defaultOrigin,
+      selectedCompetencia
+    );
     setTrfOrigin(defaultOrigin);
     setTrfCompetencia(selectedCompetencia);
     setTrfStatus('pendente');
     setTrfCycleMismatchConfirmed(false);
-    setTrfDate(
-      defaultOrigin === 'Shoppbud -> Inter' || defaultOrigin === 'PWA InHouse -> Inter'
-        ? `${selectedCompetencia}-01`
-        : getTodayISO().slice(0, 7) === selectedCompetencia
-          ? getTodayISO()
-          : `${selectedCompetencia}-01`
-    );
+    setTrfDate(defaultDate);
     setTrfAmount('');
-    setTrfNote('');
+    setTrfNote(defaultNote);
+    lastAutoTrfNoteRef.current = defaultNote;
     setTransferModalOpen(true);
+    window.setTimeout(() => trfAmountInputRef.current?.focus(), 50);
   };
 
   const openEditTransferModal = (entry: InterTransferEntry) => {
@@ -385,8 +419,14 @@ export function FluxoCaixaTab({
       createdBy: currentUserEmail,
     });
 
-    setTransferModalOpen(false);
     onRequestAddInterTransfer(entry);
+
+    if (trfKeepOpen) {
+      setTrfAmount('');
+      window.setTimeout(() => trfAmountInputRef.current?.focus(), 30);
+    } else {
+      setTransferModalOpen(false);
+    }
   };
 
   const handleSubmitEditTransfer = (e: FormEvent) => {
@@ -854,21 +894,26 @@ export function FluxoCaixaTab({
 
   const chart2LeftVal = histRec ? displayCompromissos : summary.faltaPagarNoCiclo;
   const chart2RightVal = histRec ? displayEntradasInter : summary.caixaDisponivelReceber;
-
-  const chart2Data = [
-    {
-      name: histRec ? 'Compromissos' : 'Falta pagar',
-      valor: chart2LeftVal,
-      fill: chart2LeftVal > chart2RightVal ? colors.negative : colors.warning,
-    },
-    {
-      name: histRec ? 'Entradas Inter' : 'Caixa Inter / disp.',
-      valor: chart2RightVal,
-      fill: colors.positive,
-    },
-  ];
-
   const coverageGap = Number((chart2RightVal - chart2LeftVal).toFixed(2));
+
+  // Horizontal 100% stacked bar breakdown (eliminates disproportionate vertical bar scale)
+  const coveragePaidVal = histRec
+    ? Math.max(0, Math.min(displayCompromissos, displayEntradasInter))
+    : Math.max(0, summary.totalParcelasBoletosFixos - summary.faltaPagarNoCiclo);
+  const coverageOpenVal = histRec
+    ? Math.max(0, displayCompromissos - coveragePaidVal)
+    : Math.max(0, summary.faltaPagarNoCiclo);
+  const coverageSurplusVal = Math.max(0, displayEntradasInter - displayCompromissos);
+  const coverageDeficitVal = Math.max(0, displayCompromissos - displayEntradasInter);
+  const coverageBaseTotal = Math.max(
+    0.01,
+    coveragePaidVal + coverageOpenVal + coverageSurplusVal
+  );
+  const coveragePaidPct = Number(((coveragePaidVal / coverageBaseTotal) * 100).toFixed(1));
+  const coverageOpenPct = Number(((coverageOpenVal / coverageBaseTotal) * 100).toFixed(1));
+  const coverageSurplusPct = Number(
+    Math.max(0, 100 - coveragePaidPct - coverageOpenPct).toFixed(1)
+  );
 
   const handleOpenCheckpoint = () => {
     if (onOpenAuditDrawer) {
@@ -2010,7 +2055,7 @@ export function FluxoCaixaTab({
                   )}
                 </div>
 
-                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-dashed border-[#94A3B8] dark:border-[#334155] p-3">
                   <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                     Venda Bruta (Ref.{' '}
                     {formatCompetenciaShort(addMonthsToCompetencia(selectedCompetencia, -1))})
@@ -2019,13 +2064,13 @@ export function FluxoCaixaTab({
                     {formatMoney(displayGrossSales, hideValues)}
                   </p>
                   <p className="text-[11px] num-value text-[#047857] dark:text-[#10B981]">
-                    Fora do Líquido e 70/30
+                    Referência (fora do Líquido e 70/30)
                   </p>
                 </div>
 
-                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-dashed border-[#94A3B8] dark:border-[#334155] p-3">
                   <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                    Ref. mês anterior (
+                    Estimativa Ref. (
                     {formatCompetenciaShort(
                       interSummary.previousCheckpointComparison.prevCompetencia
                     )}
@@ -2142,16 +2187,16 @@ export function FluxoCaixaTab({
           </div>
         </section>
 
-        {/* Gráfico 2: Cobertura do Ciclo */}
-        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
+        {/* Gráfico 2: Cobertura do Ciclo (Barra 100% empilhada horizontal sem distorção de escala) */}
+        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-4">
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
-                <span>Cobertura do Ciclo</span>
+                <span>Cobertura do Ciclo (100% Empilhada)</span>
               </h2>
               <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                O que falta pagar no ciclo × Caixa disponível no Inter / a resgatar
+                Composição proporcional: Pago · Em aberto · {coverageDeficitVal > 0 ? 'Déficit' : 'Folga'}
               </p>
             </div>
             <span
@@ -2165,45 +2210,129 @@ export function FluxoCaixaTab({
             </span>
           </div>
 
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chart2Data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
-                <XAxis
-                  dataKey="name"
-                  tick={{ fill: colors.muted, fontSize: 12 }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  tick={{ fill: colors.muted, fontSize: 11 }}
-                  axisLine={false}
-                  tickLine={false}
-                  tickFormatter={(v: number) => (hideValues ? '•••' : formatCompactBRL(v))}
-                />
-                <Tooltip
-                  formatter={(v) => formatMoney(Number(v ?? 0), hideValues)}
-                  contentStyle={{
-                    backgroundColor: colors.card,
-                    borderColor: colors.border,
-                    borderRadius: 12,
-                    color: colors.text,
-                    fontSize: 12,
-                  }}
-                />
-                <Bar dataKey="valor" radius={[8, 8, 0, 0]} maxBarSize={68}>
-                  {chart2Data.map((entry) => (
-                    <Cell key={entry.name} fill={entry.fill} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+          <div className="space-y-3.5 py-2">
+            {/* Horizontal 100% Stacked Bar */}
+            <div className="space-y-1.5">
+              <div
+                className="h-9 w-full rounded-xl overflow-hidden bg-[#F1F5F9] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] flex"
+                role="img"
+                aria-label={`Pago ${coveragePaidPct}%, Em aberto ${coverageOpenPct}%, Folga ${coverageSurplusPct}%`}
+              >
+                {coveragePaidPct > 0 && (
+                  <div
+                    style={{ width: `${coveragePaidPct}%` }}
+                    className="h-full bg-[#047857] dark:bg-[#10B981] flex items-center justify-center text-[11px] font-bold text-white dark:text-[#0B0F17] num-value transition-all"
+                    title={`Pago: ${formatMoney(coveragePaidVal, hideValues)} (${coveragePaidPct}%)`}
+                  >
+                    {coveragePaidPct >= 14 ? `${coveragePaidPct.toFixed(0)}%` : ''}
+                  </div>
+                )}
+                {coverageOpenPct > 0 && (
+                  <div
+                    style={{ width: `${coverageOpenPct}%` }}
+                    className={`h-full flex items-center justify-center text-[11px] font-bold text-white dark:text-[#0B0F17] num-value transition-all ${
+                      coverageDeficitVal > 0
+                        ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+                        : 'bg-[#D97706] dark:bg-[#F59E0B]'
+                    }`}
+                    title={`Em aberto: ${formatMoney(coverageOpenVal, hideValues)} (${coverageOpenPct}%)`}
+                  >
+                    {coverageOpenPct >= 14 ? `${coverageOpenPct.toFixed(0)}%` : ''}
+                  </div>
+                )}
+                {coverageSurplusPct > 0 && (
+                  <div
+                    style={{ width: `${coverageSurplusPct}%` }}
+                    className="h-full bg-[#0057B8] dark:bg-[#3B82F6] flex items-center justify-center text-[11px] font-bold text-white num-value transition-all"
+                    title={`Folga: ${formatMoney(coverageSurplusVal, hideValues)} (${coverageSurplusPct}%)`}
+                  >
+                    {coverageSurplusPct >= 14 ? `${coverageSurplusPct.toFixed(0)}%` : ''}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center justify-between text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] num-value">
+                <span>0%</span>
+                <span>50%</span>
+                <span>100%</span>
+              </div>
+            </div>
+
+            {/* Clean 3-column breakdown matching the 100% bar */}
+            <div className="grid grid-cols-3 gap-2 text-xs">
+              <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-2.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#047857] dark:bg-[#10B981] shrink-0" />
+                  <span>Pago</span>
+                </span>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+                  {formatMoney(coveragePaidVal, hideValues)}
+                </p>
+                <p className="text-[10px] font-semibold num-value text-[#047857] dark:text-[#34D399]">
+                  {coveragePaidPct.toFixed(1).replace('.', ',')}%
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-2.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-xs shrink-0 ${
+                      coverageDeficitVal > 0
+                        ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+                        : 'bg-[#D97706] dark:bg-[#F59E0B]'
+                    }`}
+                  />
+                  <span>Em aberto</span>
+                </span>
+                <p className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+                  {formatMoney(coverageOpenVal, hideValues)}
+                </p>
+                <p
+                  className={`text-[10px] font-semibold num-value ${
+                    coverageDeficitVal > 0
+                      ? 'text-[#B91C1C] dark:text-[#F87171]'
+                      : 'text-[#B45309] dark:text-[#FCD34D]'
+                  }`}
+                >
+                  {coverageOpenPct.toFixed(1).replace('.', ',')}%
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-2.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-xs shrink-0 ${
+                      coverageDeficitVal > 0
+                        ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+                        : 'bg-[#0057B8] dark:bg-[#3B82F6]'
+                    }`}
+                  />
+                  <span>{coverageDeficitVal > 0 ? 'Déficit' : 'Folga'}</span>
+                </span>
+                <p
+                  className={`text-sm font-extrabold num-value mt-1 ${
+                    coverageDeficitVal > 0
+                      ? 'text-[#B91C1C] dark:text-[#F87171]'
+                      : 'text-[#0057B8] dark:text-[#60A5FA]'
+                  }`}
+                >
+                  {formatMoney(
+                    coverageDeficitVal > 0 ? coverageDeficitVal : coverageSurplusVal,
+                    hideValues
+                  )}
+                </p>
+                <p className="text-[10px] font-semibold num-value text-[#64748B] dark:text-[#94A3B8]">
+                  {coverageDeficitVal > 0
+                    ? 'Abaixo do caixa'
+                    : `${coverageSurplusPct.toFixed(1).replace('.', ',')}%`}
+                </p>
+              </div>
+            </div>
           </div>
 
           <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-xs">
             <span className="text-[#475569] dark:text-[#94A3B8]">
               {coverageGap >= 0
-                ? 'Folga estimada sobre o que falta pagar'
+                ? 'Caixa Inter disponível após pagar pendências'
                 : 'Falta de caixa p/ cobrir pendências'}
             </span>
             <span
@@ -2287,7 +2416,7 @@ export function FluxoCaixaTab({
                       <button
                         key={origin}
                         type="button"
-                        onClick={() => setTrfOrigin(origin)}
+                        onClick={() => handleSelectTransferOrigin(origin)}
                         className={`min-h-[42px] px-2 rounded-xl text-xs font-semibold border transition-colors ${
                           active
                             ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
@@ -2413,6 +2542,7 @@ export function FluxoCaixaTab({
                   Valor bruto recebido no Inter (R$)
                 </span>
                 <input
+                  ref={trfAmountInputRef}
                   type="text"
                   inputMode="decimal"
                   required
@@ -2478,21 +2608,36 @@ export function FluxoCaixaTab({
               </label>
             </div>
 
-            <div className="px-5 py-4 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setTransferModalOpen(false)}
-                className="min-h-[46px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#475569] dark:text-[#94A3B8]"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={trfTargetLocked || (trfDateDiffersFromCycle && !trfCycleMismatchConfirmed)}
-                className="min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {trfStatus === 'pendente' ? 'Salvar como pendente' : 'Salvar e confirmar'}
-              </button>
+            <div className="px-5 py-3.5 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] space-y-2.5">
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={trfKeepOpen}
+                  onChange={(e) => setTrfKeepOpen(e.target.checked)}
+                  className="w-4 h-4 rounded accent-[#0057B8]"
+                />
+                <span>Manter aberto para próximo lançamento (Enter)</span>
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTransferModalOpen(false)}
+                  className="min-h-[44px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-sm font-semibold text-[#475569] dark:text-[#94A3B8]"
+                >
+                  Fechar
+                </button>
+                <button
+                  type="submit"
+                  disabled={trfTargetLocked || (trfDateDiffersFromCycle && !trfCycleMismatchConfirmed)}
+                  className="min-h-[44px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {trfKeepOpen
+                    ? 'Salvar e próximo (Enter)'
+                    : trfStatus === 'pendente'
+                      ? 'Salvar como pendente'
+                      : 'Salvar e confirmar'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

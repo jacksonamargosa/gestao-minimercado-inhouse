@@ -115,6 +115,7 @@ import type { RecurringBatchItemPayload } from './components/RecurringBatchLaunc
 import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
 import { DuplicateConflictModal, TransferDuplicateModal } from './components/DuplicateConflictModal';
 import { GlobalFinanceSearch } from './components/GlobalFinanceSearch';
+import { MonthlyPendingInbox } from './components/MonthlyPendingInbox';
 import { GuideModal } from './components/GuideModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SyncConfirmModal } from './components/SyncConfirmModal';
@@ -1715,7 +1716,7 @@ export default function App() {
     );
   };
 
-  const handleResolveDuplicateBatch = (decisions: DuplicateResolutionDecision[]) => {
+  const handleResolveDuplicateBatch = async (decisions: DuplicateResolutionDecision[]) => {
     const batch = pendingDuplicateBatch;
     setPendingDuplicateBatch(null);
     if (!batch) return;
@@ -1727,7 +1728,7 @@ export default function App() {
     const approvedTxs: FinanceTransaction[] = [];
     const linkPairs: Array<{ existingId: string; incoming: FinanceTransaction }> = [];
     const auditNotes: string[] = [];
-    let ignoredCount = 0;
+    let discardedCount = 0;
 
     for (const tx of batch.allIncoming) {
       const conflict = conflictByIncoming.get(tx.id);
@@ -1736,28 +1737,42 @@ export default function App() {
         continue;
       }
       if (conflict.hardBlock) {
-        ignoredCount += 1;
+        discardedCount += 1;
         continue;
       }
       const decision = decisionByIncoming.get(tx.id);
-      if (!decision || decision.action === 'ignore') {
-        ignoredCount += 1;
+      const resolvedAction = decision?.resolvedAction || decision?.action;
+      if (!decision || resolvedAction === 'discard') {
+        discardedCount += 1;
         continue;
       }
-      if (decision.action === 'link') {
-        linkPairs.push({ existingId: decision.existingId, incoming: tx });
+      if (resolvedAction === 'ignore_duplicate') {
+        // Explicitly NOT a duplicate: keep existing AND persist the new item!
+        approvedTxs.push({
+          ...tx,
+          antiDupOverride: false,
+        });
+        auditNotes.push(`Confirmado distinto (não é duplicata): "${tx.description}"`);
+        continue;
+      }
+      if (resolvedAction === 'link') {
+        linkPairs.push({
+          existingId: decision.existingId,
+          incoming: { ...tx, linkedToId: decision.existingId },
+        });
         auditNotes.push(`Vinculado "${tx.description}" ao item ${decision.existingId}`);
         continue;
       }
-      if (decision.action === 'save_with_reason') {
+      if (resolvedAction === 'save_with_reason') {
         const cleanReason = (decision.reason || '').trim();
         if (cleanReason.length < 5) {
-          ignoredCount += 1;
+          discardedCount += 1;
           continue;
         }
         const reasonTag = `[Anti-duplicidade: ${cleanReason}]`;
         approvedTxs.push({
           ...tx,
+          antiDupOverride: true,
           note: tx.note ? `${tx.note} · ${reasonTag}` : reasonTag,
         });
         auditNotes.push(`Salvo com motivo "${tx.description}": ${cleanReason}`);
@@ -1800,19 +1815,19 @@ export default function App() {
 
     if (approvedTxs.length === 0 && linkPairs.length === 0) {
       notify(
-        ignoredCount === 1
-          ? 'Duplicado ignorado. Nenhum lançamento gravado.'
-          : `${ignoredCount} duplicados ignorados. Nenhum lançamento gravado.`,
+        discardedCount === 1
+          ? 'Duplicado descartado. Nenhum lançamento gravado.'
+          : `${discardedCount} duplicados descartados. Nenhum lançamento gravado.`,
         'warning'
       );
       return;
     }
 
     const parts: string[] = [];
-    if (approvedTxs.length > 0) parts.push(`${approvedTxs.length} salvo(s)`);
+    if (approvedTxs.length > 0) parts.push(`${approvedTxs.length} adicionado(s) ao ciclo`);
     if (linkPairs.length > 0) parts.push(`${linkPairs.length} vinculado(s)`);
-    if (ignoredCount > 0) parts.push(`${ignoredCount} ignorado(s)`);
-    notify(`Anti-duplicidade aplicada: ${parts.join(', ')}.`);
+    if (discardedCount > 0) parts.push(`${discardedCount} descartado(s)`);
+    notify(`Decisões aplicadas e salvas: ${parts.join(', ')}.`);
   };
 
   const handlePullRecurringFixedExpenses = (competencia: string) => {
@@ -3644,6 +3659,19 @@ export default function App() {
               )}
             </div>
           ))}
+
+        {effectiveRole === 'master' && (
+          <MonthlyPendingInbox
+            db={db}
+            selectedCompetencia={selectedCompetencia}
+            hideValues={hideValues}
+            onConfirmInterTransfer={handleConfirmInterTransfer}
+            onNavigate={(tab, paymentFilter) => {
+              if (paymentFilter) setSelectedPaymentFilter(paymentFilter);
+              setActiveTab(tab);
+            }}
+          />
+        )}
 
         {justResetCache && (
           <div className="print:hidden mb-4 p-4 rounded-2xl bg-white dark:bg-[#141B29] border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

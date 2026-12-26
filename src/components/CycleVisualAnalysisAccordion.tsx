@@ -482,6 +482,20 @@ export function CycleVisualAnalysisAccordion({
     avg3Metrics,
   ]);
 
+  // Enrich seriesChartData with deterministic 3-month moving average on realized saldo líquido
+  const seriesChartDataWithMA3 = useMemo(() => {
+    const realizedWindow: number[] = [];
+    return seriesChartData.map((pt) => {
+      if (pt.liquidoRealizado === null || pt.liquidoRealizado === undefined) {
+        return { ...pt, mediaMovel3m: null as number | null };
+      }
+      realizedWindow.push(pt.liquidoRealizado);
+      const slice = realizedWindow.slice(-3);
+      const avg = slice.reduce((acc, v) => acc + v, 0) / slice.length;
+      return { ...pt, mediaMovel3m: Number(avg.toFixed(2)) };
+    });
+  }, [seriesChartData]);
+
   // 100% Deterministic Statistical Summary (NO AI)
   const eficienciaCaixaPct =
     scopeTotals.vendaBruta > 0.01
@@ -889,7 +903,7 @@ export function CycleVisualAnalysisAccordion({
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart
-                    data={seriesChartData}
+                    data={seriesChartDataWithMA3}
                     margin={{ top: 14, right: 12, left: -8, bottom: 0 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
@@ -905,7 +919,7 @@ export function CycleVisualAnalysisAccordion({
                       tickLine={false}
                       tickFormatter={(v) => (hideValues ? '••' : formatCompactBRL(Number(v)))}
                     />
-                    <ReferenceLine y={0} stroke={colors.muted} strokeDasharray="2 2" />
+                    <ReferenceLine y={0} stroke={colors.muted} strokeWidth={1.6} />
                     {partnershipMarkerLabel && (
                       <ReferenceLine
                         x={partnershipMarkerLabel}
@@ -948,7 +962,7 @@ export function CycleVisualAnalysisAccordion({
                       maxBarSize={26}
                     />
                     <Line
-                      type="monotone"
+                      type="linear"
                       dataKey="liquidoRealizado"
                       name={
                         cashViewMode === 'operacional_limpa'
@@ -961,7 +975,17 @@ export function CycleVisualAnalysisAccordion({
                       connectNulls={false}
                     />
                     <Line
-                      type="monotone"
+                      type="linear"
+                      dataKey="mediaMovel3m"
+                      name="Média Móvel 3m"
+                      stroke="#64748B"
+                      strokeWidth={2}
+                      strokeDasharray="6 4"
+                      dot={false}
+                      connectNulls={false}
+                    />
+                    <Line
+                      type="linear"
                       dataKey="liquidoProjetado"
                       name="Projeção 1/N (Previsto)"
                       stroke="#7C3AED"

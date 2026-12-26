@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, Check, Link2, Lock, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, Check, Info, Link2, Lock, ShieldAlert, Trash2, X } from 'lucide-react';
 import type {
   DuplicateConflictPair,
   DuplicateResolutionAction,
@@ -16,11 +16,12 @@ interface DuplicateConflictModalProps {
   onClose: () => void;
   /**
    * Called with explicit resolution decisions per conflict:
-   * - 'ignore': discard incoming duplicate (only option when pair.hardBlock === true)
-   * - 'link': link incoming metadata to existingTx without duplicating amount
-   * - 'save_with_reason': save incomingTx with mandatory justification recorded in note & audit
+   * - 'ignore_duplicate': NOT a duplicate -> keeps existingTx AND ADDS incomingTx
+   * - 'save_with_reason': saves incomingTx with antiDupOverride = true and mandatory reason
+   * - 'link': links incoming metadata to existingTx (linkedToId) without duplicating cycle total
+   * - 'discard': discards incomingTx (only mandatory when pair.hardBlock === true)
    */
-  onResolve: (decisions: DuplicateResolutionDecision[]) => void;
+  onResolve: (decisions: DuplicateResolutionDecision[]) => void | Promise<void>;
 }
 
 export function DuplicateConflictModal({
@@ -32,12 +33,17 @@ export function DuplicateConflictModal({
 }: DuplicateConflictModalProps) {
   const [actions, setActions] = useState<Record<string, DuplicateResolutionAction>>({});
   const [reasons, setReasons] = useState<Record<string, string>>({});
+  const [submitting, setSubmitting] = useState(false);
 
   if (!open || conflicts.length === 0) return null;
 
   const getAction = (pair: DuplicateConflictPair): DuplicateResolutionAction => {
-    if (pair.hardBlock) return 'ignore';
-    return actions[pair.incomingTx.id] || 'ignore';
+    if (pair.hardBlock) return 'discard';
+    if (actions[pair.incomingTx.id]) return actions[pair.incomingTx.id];
+    // Soft warnings (different description & category) and similarity conflicts default to ignore_duplicate (add both)
+    // Invoice overlaps default to 'link' to avoid double counting
+    if (pair.conflictType === 'invoice_overlap') return 'link';
+    return 'ignore_duplicate';
   };
 
   const getReason = (incomingId: string): string => reasons[incomingId] || '';
@@ -47,35 +53,53 @@ export function DuplicateConflictModal({
     return act === 'save_with_reason' && getReason(pair.incomingTx.id).trim().length < 5;
   });
 
-  const handleConfirm = () => {
-    if (hasInvalidSaveReason) return;
-    const decisions: DuplicateResolutionDecision[] = conflicts.map((pair) => {
-      const action = getAction(pair);
-      return {
-        incomingId: pair.incomingTx.id,
-        existingId: pair.existingTx.id,
-        action,
-        reason:
-          action === 'save_with_reason' ? getReason(pair.incomingTx.id).trim() : undefined,
-      };
-    });
-    setActions({});
-    setReasons({});
-    onResolve(decisions);
+  const handleConfirm = async () => {
+    if (hasInvalidSaveReason || submitting) return;
+    setSubmitting(true);
+    try {
+      const decisions: DuplicateResolutionDecision[] = conflicts.map((pair) => {
+        const action = getAction(pair);
+        return {
+          incomingId: pair.incomingTx.id,
+          existingId: pair.existingTx.id,
+          action,
+          resolvedAction: action,
+          reason:
+            action === 'save_with_reason' ? getReason(pair.incomingTx.id).trim() : undefined,
+        };
+      });
+      setActions({});
+      setReasons({});
+      await onResolve(decisions);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleIgnoreAll = () => {
-    const decisions: DuplicateResolutionDecision[] = conflicts.map((pair) => ({
-      incomingId: pair.incomingTx.id,
-      existingId: pair.existingTx.id,
-      action: 'ignore',
-    }));
-    setActions({});
-    setReasons({});
-    onResolve(decisions);
+  const handleAddAnywayAll = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const decisions: DuplicateResolutionDecision[] = conflicts.map((pair) => {
+        const act: DuplicateResolutionAction = pair.hardBlock ? 'discard' : 'ignore_duplicate';
+        return {
+          incomingId: pair.incomingTx.id,
+          existingId: pair.existingTx.id,
+          action: act,
+          resolvedAction: act,
+        };
+      });
+      setActions({});
+      setReasons({});
+      await onResolve(decisions);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const hardBlockedCount = conflicts.filter((c) => c.hardBlock).length;
+  const nonHardCount = conflicts.length - hardBlockedCount;
+  const softWarningCount = conflicts.filter((c) => c.severity === 'soft_warning').length;
 
   return (
     <div
@@ -90,22 +114,41 @@ export function DuplicateConflictModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#243044] flex items-start justify-between gap-3 bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10">
+        <div
+          className={`px-5 py-4 border-b border-[#E2E8F0] dark:border-[#243044] flex items-start justify-between gap-3 ${
+            softWarningCount === conflicts.length
+              ? 'bg-[#EFF6FF] dark:bg-[#1E3A5F]/25'
+              : 'bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10'
+          }`}
+        >
           <div className="flex items-start gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#B45309]/15 dark:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#F59E0B] flex items-center justify-center shrink-0">
-              <AlertTriangle className="w-5 h-5" />
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                softWarningCount === conflicts.length
+                  ? 'bg-[#0057B8]/15 dark:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#60A5FA]'
+                  : 'bg-[#B45309]/15 dark:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#F59E0B]'
+              }`}
+            >
+              {softWarningCount === conflicts.length ? (
+                <Info className="w-5 h-5" />
+              ) : (
+                <AlertTriangle className="w-5 h-5" />
+              )}
             </div>
             <div className="min-w-0">
               <h2
                 id="duplicate-conflict-title"
                 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]"
               >
-                Motor Anti-Duplicidade — {conflicts.length} conflito(s)
+                {softWarningCount === conflicts.length
+                  ? `Aviso leve — ${conflicts.length} lançamento(s) com valor/data parecido(s)`
+                  : `Conferência Anti-Duplicidade — ${conflicts.length} item(ns)`}
               </h2>
               <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5 leading-relaxed">
-                A gravação foi pausada para proteger o ciclo. Para cada conflito escolha{' '}
-                <strong>Vincular</strong>, <strong>Ignorar</strong> ou{' '}
-                <strong>Salvar com motivo</strong>.
+                <strong>Ignorar (não é duplicata)</strong> mantém o item existente{' '}
+                <strong>e adiciona o novo lançamento</strong>. Escolha <strong>Vincular</strong> se
+                for o mesmo gasto já coberto ou <strong>Salvar com motivo</strong> para registrar
+                justificativa na auditoria.
                 {hardBlockedCount > 0
                   ? ` (${hardBlockedCount} bloqueado(s) por parcela k/N idêntica no mesmo grupo.)`
                   : ''}
@@ -129,6 +172,7 @@ export function DuplicateConflictModal({
             const action = getAction(pair);
             const reasonVal = getReason(pair.incomingTx.id);
             const isHardBlock = Boolean(pair.hardBlock);
+            const isSoft = pair.severity === 'soft_warning';
             const overlap = pair.invoiceOverlapSummary;
 
             return (
@@ -137,7 +181,9 @@ export function DuplicateConflictModal({
                 className={`rounded-2xl border p-4 space-y-3 ${
                   isHardBlock
                     ? 'border-[#B91C1C]/45 dark:border-[#EF4444]/45 bg-[#FEF2F2]/60 dark:bg-[#EF4444]/8'
-                    : 'border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8]/60 dark:bg-[#0B0F17]/60'
+                    : isSoft
+                      ? 'border-[#0057B8]/30 dark:border-[#3B82F6]/30 bg-[#EFF6FF]/50 dark:bg-[#1E3A5F]/15'
+                      : 'border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8]/60 dark:bg-[#0B0F17]/60'
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -145,16 +191,20 @@ export function DuplicateConflictModal({
                     className={`font-bold flex items-center gap-1.5 ${
                       isHardBlock
                         ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                        : 'text-[#B45309] dark:text-[#F59E0B]'
+                        : isSoft
+                          ? 'text-[#0057B8] dark:text-[#60A5FA]'
+                          : 'text-[#B45309] dark:text-[#F59E0B]'
                     }`}
                   >
                     {isHardBlock ? (
                       <Lock className="w-3.5 h-3.5 shrink-0" />
+                    ) : isSoft ? (
+                      <Info className="w-3.5 h-3.5 shrink-0" />
                     ) : (
                       <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
                     )}
                     <span>
-                      {conflicts.length > 1 ? `Conflito ${idx + 1}/${conflicts.length} · ` : ''}
+                      {conflicts.length > 1 ? `Item ${idx + 1}/${conflicts.length} · ` : ''}
                       {pair.reasons.join(' · ')}
                     </span>
                   </span>
@@ -206,7 +256,7 @@ export function DuplicateConflictModal({
                 {/* Side-by-side comparison */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-1.5">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-[#047857] dark:text-[#10B981]">
+                    <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981]">
                       Já registrado no ciclo
                     </p>
                     <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] break-words">
@@ -239,7 +289,7 @@ export function DuplicateConflictModal({
                   </div>
 
                   <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/40 dark:border-[#3B82F6]/40 p-3.5 space-y-1.5">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-[#0057B8] dark:text-[#3B82F6]">
+                    <p className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6]">
                       Novo lançamento
                     </p>
                     <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] break-words">
@@ -278,7 +328,7 @@ export function DuplicateConflictModal({
                     <Lock className="w-4 h-4 shrink-0" />
                     <span>
                       Bloqueado automaticamente — não é permitido duplicar a mesma parcela k/N do
-                      mesmo grupo de parcelamento no mesmo ciclo. Este item será ignorado.
+                      mesmo grupo de parcelamento no mesmo ciclo.
                     </span>
                   </div>
                 ) : (
@@ -287,31 +337,19 @@ export function DuplicateConflictModal({
                       <button
                         type="button"
                         onClick={() =>
-                          setActions((prev) => ({ ...prev, [pair.incomingTx.id]: 'link' }))
+                          setActions((prev) => ({
+                            ...prev,
+                            [pair.incomingTx.id]: 'ignore_duplicate',
+                          }))
                         }
                         className={`min-h-[42px] px-3 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 transition-colors ${
-                          action === 'link'
+                          action === 'ignore_duplicate'
                             ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] border-transparent'
                             : 'bg-white dark:bg-[#141B29] text-[#047857] dark:text-[#34D399] border-[#047857]/35 dark:border-[#10B981]/35'
                         }`}
                       >
-                        <Link2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>Vincular</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActions((prev) => ({ ...prev, [pair.incomingTx.id]: 'ignore' }))
-                        }
-                        className={`min-h-[42px] px-3 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 transition-colors ${
-                          action === 'ignore'
-                            ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] border-transparent'
-                            : 'bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
-                        }`}
-                      >
-                        <X className="w-3.5 h-3.5 shrink-0" />
-                        <span>Ignorar</span>
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                        <span>Ignorar (não é duplicata)</span>
                       </button>
 
                       <button
@@ -331,19 +369,63 @@ export function DuplicateConflictModal({
                         <Check className="w-3.5 h-3.5 shrink-0" />
                         <span>Salvar com motivo</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActions((prev) => ({ ...prev, [pair.incomingTx.id]: 'link' }))
+                        }
+                        className={`min-h-[42px] px-3 rounded-xl text-xs font-bold border inline-flex items-center justify-center gap-1.5 transition-colors ${
+                          action === 'link'
+                            ? 'bg-[#6D28D9] dark:bg-[#8B5CF6] text-white border-transparent'
+                            : 'bg-white dark:bg-[#141B29] text-[#6D28D9] dark:text-[#A78BFA] border-[#6D28D9]/35 dark:border-[#8B5CF6]/35'
+                        }`}
+                      >
+                        <Link2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Vincular</span>
+                      </button>
                     </div>
 
-                    {action === 'link' && (
-                      <p className="text-[11px] text-[#047857] dark:text-[#34D399] bg-[#047857]/8 dark:bg-[#10B981]/10 border border-[#047857]/25 rounded-lg px-2.5 py-1.5">
-                        Vincula a referência deste item ao lançamento já registrado sem somar o
-                        valor novamente no ciclo.
-                      </p>
-                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      {action === 'ignore_duplicate' && (
+                        <p className="text-[#047857] dark:text-[#34D399] font-medium">
+                          Mantém o lançamento já registrado e <strong>adiciona o novo item</strong>{' '}
+                          normalmente no ciclo.
+                        </p>
+                      )}
+                      {action === 'link' && (
+                        <p className="text-[#6D28D9] dark:text-[#C4B5FD] font-medium">
+                          Vincula o novo item ao lançamento existente (<code>linkedToId</code>) sem
+                          duplicar o total do ciclo.
+                        </p>
+                      )}
+                      {action === 'discard' && (
+                        <p className="text-[#B91C1C] dark:text-[#FCA5A5] font-medium">
+                          Este novo lançamento será descartado (duplicata real).
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActions((prev) => ({
+                            ...prev,
+                            [pair.incomingTx.id]:
+                              action === 'discard' ? 'ignore_duplicate' : 'discard',
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#64748B] hover:text-[#B91C1C] dark:hover:text-[#F87171] ml-auto"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>
+                          {action === 'discard' ? 'Desfazer descarte' : 'É duplicata real (descartar)'}
+                        </span>
+                      </button>
+                    </div>
 
                     {action === 'save_with_reason' && (
                       <label className="block space-y-1">
                         <span className="text-[11px] font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                          Motivo obrigatório (mín. 5 caracteres) — registrado na Auditoria
+                          Motivo curto obrigatório (mín. 5 caracteres) — salvo com flag de auditoria
                         </span>
                         <input
                           type="text"
@@ -354,7 +436,7 @@ export function DuplicateConflictModal({
                               [pair.incomingTx.id]: e.target.value,
                             }))
                           }
-                          placeholder="Ex.: Duas compras distintas no mesmo fornecedor e valor..."
+                          placeholder="Ex.: Duas contas distintas com mesmo valor neste ciclo..."
                           className="w-full min-h-[42px] px-3 rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/40 dark:border-[#3B82F6]/40 text-xs text-[#0F172A] dark:text-[#F8FAFC]"
                         />
                       </label>
@@ -368,22 +450,29 @@ export function DuplicateConflictModal({
 
         {/* Footer Actions */}
         <div className="px-5 py-4 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-          <button
-            type="button"
-            onClick={handleIgnoreAll}
-            className="min-h-[44px] px-4 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-xs font-bold text-[#475569] dark:text-[#CBD5E1]"
-          >
-            Ignorar conflitos ({conflicts.length})
-          </button>
+          {nonHardCount > 0 ? (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleAddAnywayAll()}
+              className="min-h-[44px] px-4 rounded-xl border border-[#047857]/45 dark:border-[#10B981]/45 bg-white dark:bg-[#141B29] text-xs font-bold text-[#047857] dark:text-[#34D399] hover:bg-[#ECFDF5] dark:hover:bg-[#10B981]/10 disabled:opacity-50"
+            >
+              Adicionar mesmo assim ({nonHardCount})
+            </button>
+          ) : (
+            <span className="text-xs text-[#64748B]">
+              Todos os itens listados são bloqueios obrigatórios de parcela.
+            </span>
+          )}
 
           <button
             type="button"
-            disabled={hasInvalidSaveReason}
-            onClick={handleConfirm}
+            disabled={hasInvalidSaveReason || submitting}
+            onClick={() => void handleConfirm()}
             className="min-h-[46px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Check className="w-4 h-4" />
-            <span>Aplicar decisões</span>
+            <span>{submitting ? 'Salvando...' : 'Aplicar decisões'}</span>
           </button>
         </div>
       </div>
@@ -433,8 +522,8 @@ export function TransferDuplicateModal({
                 Possível entrada duplicada no Banco Inter
               </h2>
               <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5 leading-relaxed">
-                A gravação foi pausada para conferência. Compare os dados lado a lado antes de
-                salvar.
+                Compare os dados lado a lado. Escolha <strong>Manter ambos</strong> se forem
+                transferências distintas.
               </p>
             </div>
           </div>
@@ -455,7 +544,7 @@ export function TransferDuplicateModal({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="rounded-xl bg-[#F4F6F8]/60 dark:bg-[#0B0F17]/60 border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-1.5">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-[#047857] dark:text-[#10B981]">
+              <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981]">
                 Já registrado
               </p>
               <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -477,7 +566,7 @@ export function TransferDuplicateModal({
             </div>
 
             <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/40 dark:border-[#3B82F6]/40 p-3.5 space-y-1.5">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-[#0057B8] dark:text-[#3B82F6]">
+              <p className="text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6]">
                 Novo registro
               </p>
               <p className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -507,7 +596,7 @@ export function TransferDuplicateModal({
             className="min-h-[48px] px-4 rounded-xl bg-[#0F172A] hover:bg-[#1E293B] dark:bg-[#F8FAFC] dark:hover:bg-[#E2E8F0] text-white dark:text-[#0F172A] text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
           >
             <X className="w-4 h-4" />
-            <span>Ignorar duplicado</span>
+            <span>Descartar duplicado</span>
           </button>
           <button
             type="button"

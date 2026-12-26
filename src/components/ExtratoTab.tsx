@@ -24,6 +24,7 @@ import type {
   UserRole,
 } from '../types/finance';
 import {
+  classifyTransactionFlow,
   getConsolidatedHistoricalSeries,
   getCycleHistoricalFallback,
   getEffectiveTransactionsForCompetencia,
@@ -46,6 +47,7 @@ type ExtratoFilter =
   | 'todos'
   | 'entradas'
   | 'saidas'
+  | 'nao_saida'
   | 'cartoes'
   | 'parcelas'
   | 'recorrentes';
@@ -60,6 +62,8 @@ interface UnifiedLedgerRow {
   channel: string;
   amount: number;
   countedInMonth: boolean;
+  isNaoSaida?: boolean;
+  naoSaidaReason?: string;
   checked?: boolean;
   isRecurring?: boolean;
   installmentLabel?: string;
@@ -238,6 +242,7 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
           : tx.origemLancamento === 'recorrente'
             ? 'Recorrente'
             : getTransactionOriginBadge(tx);
+      const flowClass = classifyTransactionFlow(tx, selectedCompetencia);
 
       rows.push({
         id: `TX-${tx.id}`,
@@ -248,7 +253,9 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
         subcategory: getTransactionSubcategory(tx),
         channel,
         amount: tx.amount,
-        countedInMonth: !tx.linkedInvoiceId && !tx.excludedFromMonthCost,
+        countedInMonth: !flowClass.isNaoSaida,
+        isNaoSaida: flowClass.isNaoSaida,
+        naoSaidaReason: flowClass.reason,
         checked: tx.checked,
         isRecurring: tx.isRecurring,
         installmentLabel:
@@ -280,7 +287,8 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
     const q = searchQuery.trim().toLowerCase();
     const list = allMonthRows.filter((row) => {
       if (filterType === 'entradas' && row.direction !== 'entrada') return false;
-      if (filterType === 'saidas' && row.direction !== 'saida') return false;
+      if (filterType === 'saidas' && (row.direction !== 'saida' || row.isNaoSaida)) return false;
+      if (filterType === 'nao_saida' && !row.isNaoSaida) return false;
       if (
         filterType === 'cartoes' &&
         !(row.rawTx && (row.rawTx.kind === 'cartao' || Boolean(row.rawTx.cardName)))
@@ -291,7 +299,7 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
       if (filterType === 'recorrentes' && !row.isRecurring) return false;
 
       if (q) {
-        const hay = `${row.description} ${row.category} ${row.subcategory || ''} ${row.channel} ${row.originTag} ${row.note || ''} ${row.amount.toFixed(2).replace('.', ',')}`.toLowerCase();
+        const hay = `${row.description} ${row.category} ${row.subcategory || ''} ${row.channel} ${row.originTag} ${row.naoSaidaReason || ''} ${row.note || ''} ${row.amount.toFixed(2).replace('.', ',')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -572,6 +580,7 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                 { id: 'todos', label: 'Todos' },
                 ...(isMaster ? [{ id: 'entradas', label: 'Entradas' } as const] : []),
                 { id: 'saidas', label: 'Saídas' },
+                { id: 'nao_saida', label: 'Não saída' },
                 { id: 'cartoes', label: 'Cartões / Faturas' },
                 { id: 'parcelas', label: 'Parcelas k/N' },
                 ...(isMaster ? [{ id: 'recorrentes', label: 'Recorrentes' } as const] : []),
@@ -753,14 +762,12 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                                 Ajustado neste mês
                               </span>
                             )}
-                            {row.excludedFromMonthCost && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] text-[#64748B] text-[10px] font-bold">
-                                Fora do custo
-                              </span>
-                            )}
-                            {row.linkedInvoiceId && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
-                                Conciliado na fatura
+                            {row.isNaoSaida && (
+                              <span
+                                className="px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1] text-[10px] font-bold"
+                                title={row.naoSaidaReason || 'Não entra no total de Saídas do mês'}
+                              >
+                                Não saída{row.naoSaidaReason ? ` · ${row.naoSaidaReason}` : ''}
                               </span>
                             )}
                           </div>

@@ -168,12 +168,17 @@ export type DueDateAlertStatus =
 
 export type DuplicateConflictType = 'installment_block' | 'invoice_overlap' | 'similarity';
 
-export type DuplicateResolutionAction = 'ignore' | 'link' | 'save_with_reason';
+export type DuplicateResolutionAction =
+  | 'ignore_duplicate'
+  | 'link'
+  | 'save_with_reason'
+  | 'discard';
 
 export interface DuplicateResolutionDecision {
   incomingId: string;
   existingId: string;
   action: DuplicateResolutionAction;
+  resolvedAction?: DuplicateResolutionAction;
   reason?: string;
 }
 
@@ -191,6 +196,7 @@ export interface DuplicateConflictPair {
   existingTx: FinanceTransaction;
   reasons: string[];
   conflictType?: DuplicateConflictType;
+  severity?: 'hard_block' | 'conflict' | 'soft_warning';
   hardBlock?: boolean;
   invoiceOverlapSummary?: InvoiceOverlapSummary;
 }
@@ -275,6 +281,9 @@ export interface FinanceTransaction {
   statementType?: 'Debito' | 'Credito/Pagamento' | 'Saldo_Anterior' | 'Encargo';
   invoiceDueDate?: string; // YYYY-MM-DD (Vencimento_Fatura)
   antiDuplicateKey?: string; // Cartao|Data|Valor|Parcela
+  antiDupOverride?: boolean; // Liberado explicitamente pelo usuário após aviso de duplicidade
+  linkedToId?: string; // ID do lançamento vinculado (conciliação / agrupamento)
+  flowClassification?: 'saida' | 'nao_saida'; // Classificação contábil: Saída real vs. Não saída (informativo/crédito/conciliado)
   importedAt?: string; // ISO datetime
   captureOrigin?: 'manual' | 'foto' | 'audio';
   fingerprint?: string;
