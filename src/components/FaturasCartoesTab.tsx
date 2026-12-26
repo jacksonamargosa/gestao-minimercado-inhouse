@@ -21,9 +21,11 @@ import {
 } from 'lucide-react';
 import {
   OFFICIAL_PAYMENT_FILTERS,
+  type BulkTransactionEditPayload,
   type CardOrProjectionEditPayload,
   type ExpenseCategory,
   type FinanceTransaction,
+  type InterTransferEntry,
   type InvoiceParseResult,
   type LocalFinanceDB,
   type MainTab,
@@ -58,6 +60,10 @@ import {
 import type { ThemeMode } from '../hooks/useTheme';
 import { CardsRecurringChart } from './CardsRecurringChart';
 import {
+  BulkDeleteTransactionsModal,
+  BulkEditTransactionsModal,
+} from './BulkMonthActionsModals';
+import {
   extractInvoiceFilePayload,
   isDebitInvoiceCategory,
   parseInvoiceStatement,
@@ -87,7 +93,8 @@ interface FaturasCartoesTabProps {
   onRequestAddTransactions: (
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule,
-    successMessage?: string
+    successMessage?: string,
+    replaceTransactionIds?: string[]
   ) => void;
   onToggleChecked: (tx: FinanceTransaction) => void;
   onEditCardTransaction?: (
@@ -99,6 +106,23 @@ interface FaturasCartoesTabProps {
   onLinkManualInvoiceMatches?: (patches: ManualInvoiceLinkPatch[]) => void;
   onBeforeBatchImportSnapshot?: (reason: string) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
+  onBulkEditTransactions?: (
+    txs: FinanceTransaction[],
+    payload: BulkTransactionEditPayload,
+    competencia: string
+  ) => void;
+  onBulkDeleteTransactions?: (
+    txs: FinanceTransaction[],
+    scope: 'single' | 'future',
+    options?: {
+      transfers?: InterTransferEntry[];
+      downloadJson?: boolean;
+      downloadCsv?: boolean;
+      competencia?: string;
+      filterLabel?: string;
+    }
+  ) => void;
+  bulkModeSignal?: number;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
   openImportSignal?: number;
@@ -123,6 +147,9 @@ export function FaturasCartoesTab({
   onLinkManualInvoiceMatches,
   onBeforeBatchImportSnapshot,
   onDeleteTransaction,
+  onBulkEditTransactions,
+  onBulkDeleteTransactions,
+  bulkModeSignal = 0,
   onNavigateTab,
   onNotify,
   openImportSignal = 0,
@@ -173,6 +200,7 @@ export function FaturasCartoesTab({
   // Invoice Import Drawer (Master-only)
   const [showImport, setShowImport] = useState(false);
   const [importCard, setImportCard] = useState<string>('Cartão Atacadão');
+  const [importCompetencia, setImportCompetencia] = useState<string>(selectedCompetencia);
   const [importText, setImportText] = useState('');
   const [parsedItems, setParsedItems] = useState<ParsedInvoiceItem[]>([]);
   const [parseResult, setParseResult] = useState<InvoiceParseResult | null>(null);
@@ -180,6 +208,25 @@ export function FaturasCartoesTab({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importSectionRef = useRef<HTMLElement | null>(null);
   const handledImportSignalRef = useRef<number>(openImportSignal);
+  const lastImportSourceRef = useRef<{
+    rawText: string;
+    options?: Parameters<typeof parseInvoiceStatement>[4];
+  } | null>(null);
+
+  // Bulk month selection state (Master-only)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkEditModalOpen, setBulkEditModalOpen] = useState(false);
+  const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
+  const [bulkDeleteFilterLabel, setBulkDeleteFilterLabel] = useState<string | undefined>(undefined);
+  const handledBulkSignalRef = useRef<number>(bulkModeSignal);
+  const cardListSectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    setImportCompetencia(selectedCompetencia);
+    setSelectedIds(new Set());
+    setBulkEditModalOpen(false);
+    setBulkDeleteModalOpen(false);
+  }, [selectedCompetencia]);
 
   const openInvoiceImporter = () => {
     if (!isMaster) return;
@@ -299,6 +346,18 @@ export function FaturasCartoesTab({
       })
       .sort((a, b) => b.purchaseDate.localeCompare(a.purchaseDate));
   }, [db, selectedCompetencia, selectedPaymentFilter, originFilter, searchQuery]);
+
+  useEffect(() => {
+    if (bulkModeSignal > handledBulkSignalRef.current) {
+      handledBulkSignalRef.current = bulkModeSignal;
+      if (monthCardTxs.length > 0) {
+        setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
+      }
+      window.setTimeout(() => {
+        cardListSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    }
+  }, [bulkModeSignal, monthCardTxs]);
 
   // 3-Bucket Card Summary for selected cycle (zero overlap with closed invoices)
   const cardBuckets = useMemo(() => {
@@ -472,27 +531,76 @@ export function FaturasCartoesTab({
     setSubcategoryOverride('');
   };
 
+  const runInvoiceParseWithCycleDetection = (
+    rawText: string,
+    preferredCycle: string,
+    options?: Parameters<typeof parseInvoiceStatement>[4],
+    allowAutoDetectCycle = true
+  ) => {
+    lastImportSourceRef.current = { rawText, options };
+    let result = parseInvoiceStatement(
+      rawText,
+      importCard,
+      preferredCycle,
+      db.transactions,
+      options
+    );
+    let effectiveCycle = preferredCycle;
+    const detectedCycle =
+      result.detectedDueDate && /^\d{4}-\d{2}/.test(result.detectedDueDate)
+        ? result.detectedDueDate.slice(0, 7)
+        : null;
+    if (allowAutoDetectCycle && detectedCycle && detectedCycle !== preferredCycle) {
+      effectiveCycle = detectedCycle;
+      setImportCompetencia(detectedCycle);
+      result = parseInvoiceStatement(
+        rawText,
+        importCard,
+        detectedCycle,
+        db.transactions,
+        options
+      );
+    }
+    setParseResult(result);
+    setParsedItems(result.items);
+    return { result, effectiveCycle };
+  };
+
+  const handleChangeImportCompetencia = (nextComp: string) => {
+    if (!/^\d{4}-\d{2}$/.test(nextComp)) return;
+    setImportCompetencia(nextComp);
+    if (lastImportSourceRef.current && parsedItems.length > 0) {
+      runInvoiceParseWithCycleDetection(
+        lastImportSourceRef.current.rawText,
+        nextComp,
+        lastImportSourceRef.current.options,
+        false
+      );
+    }
+  };
+
   const handleParseInvoiceText = () => {
     if (!importText.trim()) {
       onNotify('Cole o texto da fatura para extrair os lançamentos.', 'warning');
       return;
     }
-    const result = parseInvoiceStatement(
+    const { result, effectiveCycle } = runInvoiceParseWithCycleDetection(
       importText,
-      importCard,
-      selectedCompetencia,
-      db.transactions,
-      { sourceFormat: 'text' }
+      importCompetencia,
+      { sourceFormat: 'text' },
+      true
     );
-    setParseResult(result);
-    setParsedItems(result.items);
     if (result.items.length === 0) {
       onNotify(
         result.diagnosticsMessage || 'Nenhum lançamento reconhecido no texto colado.',
         'warning'
       );
     } else {
-      onNotify(`${result.items.length} linha(s) extraída(s) da fatura ${importCard}.`);
+      const cycleMsg =
+        effectiveCycle !== selectedCompetencia
+          ? ` (ciclo detectado da fatura: ${effectiveCycle})`
+          : '';
+      onNotify(`${result.items.length} linha(s) extraída(s) da fatura ${importCard}${cycleMsg}.`);
     }
   };
 
@@ -501,21 +609,18 @@ export function FaturasCartoesTab({
     if (!file) return;
     try {
       const payload = await extractInvoiceFilePayload(file);
-      const result = parseInvoiceStatement(
+      const { result, effectiveCycle } = runInvoiceParseWithCycleDetection(
         payload.rawText,
-        importCard,
-        selectedCompetencia,
-        db.transactions,
+        importCompetencia,
         {
           sourceFormat: payload.sourceFormat,
           tableRows: payload.tableRows,
           resumoSheetTotalBRL: payload.resumoSheetTotalBRL,
           detectedSheets: payload.detectedSheets,
           isScannedPdfWarning: payload.isScannedPdfWarning,
-        }
+        },
+        true
       );
-      setParseResult(result);
-      setParsedItems(result.items);
       if (result.isScannedPdfWarning) {
         onNotify(
           'PDF escaneado detectado (sem texto selecionável). Use XLSX/CSV ou cole o texto da fatura.',
@@ -527,7 +632,11 @@ export function FaturasCartoesTab({
           'warning'
         );
       } else {
-        onNotify(`${result.items.length} lançamento(s) extraído(s) de ${file.name}.`);
+        const cycleMsg =
+          effectiveCycle !== selectedCompetencia
+            ? ` · ciclo da fatura: ${effectiveCycle}`
+            : '';
+        onNotify(`${result.items.length} lançamento(s) extraído(s) de ${file.name}${cycleMsg}.`);
       }
     } catch (err) {
       const msg =
@@ -584,21 +693,25 @@ export function FaturasCartoesTab({
       originTag,
       lockedSet
     );
-    if (built.transactions.length === 0 && built.manualLinksToApply.length === 0) {
-      onNotify('Nenhum lançamento novo ou vínculo selecionado para importar.', 'warning');
+    if (
+      built.transactions.length === 0 &&
+      built.manualLinksToApply.length === 0 &&
+      built.replaceTransactionIds.length === 0
+    ) {
+      onNotify('Nenhum lançamento novo, reconciliação ou vínculo selecionado para importar.', 'warning');
       return;
     }
 
     // Automatic pre-import safety snapshot logged to audit trail
     onBeforeBatchImportSnapshot?.(
-      `Snapshot pré-importação de fatura ${importCard} (${selectedCompetencia}, ${originTag})`
+      `Snapshot pré-importação de fatura ${importCard} (${importCompetencia}, ${originTag})`
     );
 
     if (built.manualLinksToApply.length > 0) {
       onLinkManualInvoiceMatches?.(built.manualLinksToApply);
     }
 
-    if (built.transactions.length > 0) {
+    if (built.transactions.length > 0 || built.replaceTransactionIds.length > 0) {
       const enriched = built.transactions.map((tx) => {
         const inf = inferCategoryAndSubcategory(tx.description, 'cartao', undefined, categories);
         return {
@@ -619,10 +732,19 @@ export function FaturasCartoesTab({
         built.projectedFutureCount > 0
           ? ` · +${built.projectedFutureCount} parcela(s) futura(s) k/N projetada(s)`
           : '';
+      const reconcileNote =
+        built.reconciledProjectedCount > 0
+          ? ` · ${built.reconciledProjectedCount} projeção(ões) reconciliada(s) sem duplicar`
+          : '';
+      const cleanupNote =
+        built.cleanedStaleProjectionsCount > 0
+          ? ` · ${built.cleanedStaleProjectionsCount} projeção(ões) obsoleta(s) removida(s) (k/N encerrada)`
+          : '';
       onRequestAddTransactions(
         enriched,
         undefined,
-        `${enriched.length} lançamento(s) da fatura ${importCard} importado(s) (${originTag})${linkNote}${futureNote}${lockedNote}.`
+        `${enriched.length} lançamento(s) da fatura ${importCard} (${importCompetencia}) importado(s) (${originTag})${linkNote}${futureNote}${reconcileNote}${cleanupNote}${lockedNote}.`,
+        built.replaceTransactionIds
       );
     } else if (built.manualLinksToApply.length > 0) {
       onNotify(
@@ -633,6 +755,7 @@ export function FaturasCartoesTab({
     setParsedItems([]);
     setParseResult(null);
     setImportText('');
+    lastImportSourceRef.current = null;
     setShowImport(false);
   };
 
@@ -1058,7 +1181,7 @@ export function FaturasCartoesTab({
           {/* Optional Master Invoice Importer (PDF + XLSX + CSV + Texto) */}
           {isMaster && showImport ? (
             <div className="space-y-3 pt-1">
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <label className="space-y-1">
                   <span className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
                     Cartão da fatura
@@ -1074,6 +1197,17 @@ export function FaturasCartoesTab({
                       </option>
                     ))}
                   </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                    Ciclo da fatura
+                  </span>
+                  <input
+                    type="month"
+                    value={importCompetencia}
+                    onChange={(e) => handleChangeImportCompetencia(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
                 </label>
                 <div className="flex items-end">
                   <input
@@ -1162,7 +1296,7 @@ export function FaturasCartoesTab({
                         <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
                           <FileSpreadsheet className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
                           <span>
-                            Conferência da Fatura — {importCard} ({formatCompetenciaLong(selectedCompetencia)})
+                            Conferência da Fatura — {importCard} ({formatCompetenciaLong(importCompetencia)})
                           </span>
                         </h3>
                         <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
@@ -1170,10 +1304,19 @@ export function FaturasCartoesTab({
                           {parseResult?.detectedSheets && parseResult.detectedSheets.length > 0
                             ? ` · Abas lidas: ${parseResult.detectedSheets.join(', ')}`
                             : ''}
-                          {' · '}Backup de segurança automático antes de gravar
+                          {' · '}Projeções k/N calculadas a partir de <strong>{importCompetencia}</strong>
                         </p>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                          <span>Ciclo:</span>
+                          <input
+                            type="month"
+                            value={importCompetencia}
+                            onChange={(e) => handleChangeImportCompetencia(e.target.value)}
+                            className="min-h-[34px] px-2 rounded-lg border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                          />
+                        </label>
                         <button
                           type="button"
                           onClick={handleExportCleanCsv}
@@ -1365,13 +1508,29 @@ export function FaturasCartoesTab({
                                         </span>
                                       )}
                                     </div>
-                                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
                                       {formatISOToBR(item.purchaseDate)} · Parcela{' '}
                                       {item.currentInstallment}/{item.totalInstallments}
                                       {item.category === 'tarifa_anuidade' ? ' · Anuidade/Tarifa' : ''}
                                       {item.category === 'encargo' ? ' · Encargo' : ''}
-                                      {item.futureInstallmentsToCreate > 0
-                                        ? ` · +${item.futureInstallmentsToCreate} parcela(s) futura(s) em 2027-01+`
+                                      {item.futureInstallmentsToCreate > 0 &&
+                                      item.projectedTargetCycles &&
+                                      item.projectedTargetCycles.length > 0
+                                        ? ` · +${item.futureInstallmentsToCreate} parcela(s) futura(s) em ${
+                                            item.projectedTargetCycles.length === 1
+                                              ? item.projectedTargetCycles[0]
+                                              : `${item.projectedTargetCycles[0]} a ${
+                                                  item.projectedTargetCycles[
+                                                    item.projectedTargetCycles.length - 1
+                                                  ]
+                                                }`
+                                          }`
+                                        : ''}
+                                      {(item.replacesProjectedCount || 0) > 0
+                                        ? ` · Reconcilia ${item.replacesProjectedCount} projeção(ões)`
+                                        : ''}
+                                      {(item.staleFutureIdsToRemoveCount || 0) > 0
+                                        ? ` · Remove ${item.staleFutureIdsToRemoveCount} projeção(ões) futura(s) obsoleta(s)`
                                         : ''}
                                     </p>
                                     {item.isDuplicate && (
@@ -1896,7 +2055,10 @@ export function FaturasCartoesTab({
         </section>
 
         {/* Card Statement List */}
-        <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
+        <section
+          ref={cardListSectionRef}
+          className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3"
+        >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -1921,6 +2083,120 @@ export function FaturasCartoesTab({
             </div>
           </div>
 
+          {/* Master Bulk Selection Bar for Cards */}
+          {isMaster && monthCardTxs.length > 0 && (() => {
+            const selectedVisible = monthCardTxs.filter((tx) => selectedIds.has(tx.id));
+            const selectedSum = Number(
+              selectedVisible.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)
+            );
+            const allSelected = selectedVisible.length === monthCardTxs.length;
+            const activeFilterDesc = `${selectedPaymentFilter}${
+              originFilter !== 'todos' ? ` · ${originFilter}` : ''
+            }${searchQuery.trim() ? ` · "${searchQuery.trim()}"` : ''}`;
+
+            return (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 text-xs">
+                  <label className="inline-flex items-center gap-2 font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allSelected}
+                      onChange={() => {
+                        if (allSelected) {
+                          setSelectedIds(new Set());
+                        } else {
+                          setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
+                        }
+                      }}
+                      className="w-4 h-4 rounded accent-[#0057B8]"
+                    />
+                    <span>Selecionar todos os visíveis ({monthCardTxs.length})</span>
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedVisible.length > 0 && (
+                      <span className="text-[11px] font-bold num-value text-[#0057B8] dark:text-[#60A5FA]">
+                        {selectedVisible.length} selecionado(s) ·{' '}
+                        {formatMoney(selectedSum, hideValues)}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={cycleLocked}
+                      title={
+                        cycleLocked
+                          ? 'Reabra o ciclo no perfil Master para alterar'
+                          : 'Limpar todos os lançamentos visíveis deste filtro/mês'
+                      }
+                      onClick={() => {
+                        setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
+                        setBulkDeleteFilterLabel(`Filtro atual (${activeFilterDesc})`);
+                        setBulkDeleteModalOpen(true);
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-[#B91C1C]/35 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#B91C1C]/10 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      {cycleLocked ? <Lock className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
+                      <span>Limpar este filtro/mês</span>
+                    </button>
+                  </div>
+                </div>
+
+                {selectedVisible.length > 0 && (
+                  <div className="rounded-xl border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/45 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 p-3 flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                        Ações em Lote · {selectedVisible.length} item(ns) · Soma:{' '}
+                        <strong className="num-value text-[#0057B8] dark:text-[#60A5FA]">
+                          {formatMoney(selectedSum, hideValues)}
+                        </strong>
+                      </span>
+                      {cycleLocked && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B45309] dark:text-[#FCD34D]">
+                          <Lock className="w-3.5 h-3.5" />
+                          Reabra o ciclo no perfil Master para alterar
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onBulkEditTransactions && (
+                        <button
+                          type="button"
+                          disabled={cycleLocked}
+                          onClick={() => setBulkEditModalOpen(true)}
+                          className="min-h-[36px] px-3 rounded-xl bg-[#0057B8] hover:bg-[#004696] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Editar em lote ({selectedVisible.length})</span>
+                        </button>
+                      )}
+                      {onBulkDeleteTransactions && (
+                        <button
+                          type="button"
+                          disabled={cycleLocked}
+                          onClick={() => {
+                            setBulkDeleteFilterLabel(undefined);
+                            setBulkDeleteModalOpen(true);
+                          }}
+                          className="min-h-[36px] px-3 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Excluir em lote ({selectedVisible.length})</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIds(new Set())}
+                        className="min-h-[36px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#CBD5E1] text-xs font-semibold ml-auto"
+                      >
+                        Limpar seleção
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {monthCardTxs.length === 0 ? (
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] py-8 text-center">
               Nenhuma compra nos cartões para este filtro em{' '}
@@ -1934,6 +2210,7 @@ export function FaturasCartoesTab({
                 const originBadge = getTransactionOriginBadge(tx);
                 const isProjected = tx.projectedStatus === 'Previsto' && !tx.checked;
                 const isLinked = Boolean(tx.linkedInvoiceId);
+                const isRowSelected = selectedIds.has(tx.id);
                 const hasEditedAmount =
                   tx.originalAmount !== undefined &&
                   Math.abs(tx.originalAmount - tx.amount) > 0.005;
@@ -1953,11 +2230,33 @@ export function FaturasCartoesTab({
                 return (
                   <div
                     key={tx.id}
-                    className={`py-3 flex items-start justify-between gap-3 ${
+                    className={`py-3 flex items-start justify-between gap-3 transition-colors ${
                       isLinked ? 'opacity-70' : ''
+                    } ${
+                      isRowSelected
+                        ? 'bg-[#0057B8]/5 dark:bg-[#3B82F6]/10 -mx-2 px-2 rounded-xl'
+                        : ''
                     }`}
                   >
                     <div className="flex items-start gap-2.5 min-w-0">
+                      {isMaster && (
+                        <label className="pt-2 shrink-0 cursor-pointer flex items-center justify-center min-h-[28px] min-w-[22px]">
+                          <input
+                            type="checkbox"
+                            checked={isRowSelected}
+                            onChange={() =>
+                              setSelectedIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(tx.id)) next.delete(tx.id);
+                                else next.add(tx.id);
+                                return next;
+                              })
+                            }
+                            aria-label={`Selecionar ${tx.description}`}
+                            className="w-4 h-4 rounded accent-[#0057B8]"
+                          />
+                        </label>
+                      )}
                       <button
                         type="button"
                         disabled={cycleLocked}
@@ -2357,6 +2656,53 @@ export function FaturasCartoesTab({
           </div>
         </div>
       )}
+      {/* Bulk Edit & Bulk Delete Modals (Cards) */}
+      <BulkEditTransactionsModal
+        open={bulkEditModalOpen}
+        onClose={() => setBulkEditModalOpen(false)}
+        selectedTransactions={monthCardTxs.filter((tx) => selectedIds.has(tx.id))}
+        competencia={selectedCompetencia}
+        categories={categories}
+        cards={activeCards}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={isMaster}
+        onConfirm={(payload) => {
+          const targets = monthCardTxs.filter((tx) => selectedIds.has(tx.id));
+          if (targets.length > 0 && onBulkEditTransactions) {
+            onBulkEditTransactions(targets, payload, selectedCompetencia);
+            setSelectedIds(new Set());
+          }
+        }}
+      />
+
+      <BulkDeleteTransactionsModal
+        open={bulkDeleteModalOpen}
+        onClose={() => {
+          setBulkDeleteModalOpen(false);
+          setBulkDeleteFilterLabel(undefined);
+        }}
+        db={db}
+        selectedTransactions={monthCardTxs.filter((tx) => selectedIds.has(tx.id))}
+        competencia={selectedCompetencia}
+        filterLabel={bulkDeleteFilterLabel}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={isMaster}
+        onConfirm={(scope, options) => {
+          const targets = monthCardTxs.filter((tx) => selectedIds.has(tx.id));
+          if (targets.length > 0 && onBulkDeleteTransactions) {
+            onBulkDeleteTransactions(targets, scope, {
+              downloadJson: options.downloadJson,
+              downloadCsv: options.downloadCsv,
+              competencia: selectedCompetencia,
+              filterLabel: bulkDeleteFilterLabel,
+            });
+            setSelectedIds(new Set());
+            setBulkDeleteFilterLabel(undefined);
+          }
+        }}
+      />
     </div>
   );
 }

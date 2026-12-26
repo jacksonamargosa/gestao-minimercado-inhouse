@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownCircle,
   ArrowUpCircle,
   ArrowUpDown,
   Calendar,
   CheckCircle2,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -16,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  BulkTransactionEditPayload,
   FinanceTransaction,
   InterTransferEntry,
   LocalFinanceDB,
@@ -25,6 +27,8 @@ import type {
 } from '../types/finance';
 import {
   classifyTransactionFlow,
+  getActiveCards,
+  getCategories,
   getConsolidatedHistoricalSeries,
   getCycleHistoricalFallback,
   getEffectiveTransactionsForCompetencia,
@@ -42,6 +46,10 @@ import {
   getCurrentCompetencia,
   getTodayISO,
 } from '../utils/format';
+import {
+  BulkDeleteTransactionsModal,
+  BulkEditTransactionsModal,
+} from './BulkMonthActionsModals';
 
 type ExtratoFilter =
   | 'todos'
@@ -86,6 +94,22 @@ interface ExtratoTabProps {
   onToggleExcludedFromMonthCost?: (tx: FinanceTransaction) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onDeleteInterTransfer?: (transferId: string) => void;
+  onBulkEditTransactions?: (
+    txs: FinanceTransaction[],
+    payload: BulkTransactionEditPayload,
+    competencia: string
+  ) => void;
+  onBulkDeleteTransactions?: (
+    txs: FinanceTransaction[],
+    scope: 'single' | 'future',
+    options?: {
+      transfers?: InterTransferEntry[];
+      downloadJson?: boolean;
+      downloadCsv?: boolean;
+      competencia?: string;
+      filterLabel?: string;
+    }
+  ) => void;
   onNavigateToEdit: (
     targetTab: MainTab,
     paymentFilter?: OfficialPaymentFilter
@@ -160,17 +184,31 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
   onToggleExcludedFromMonthCost,
   onDeleteTransaction,
   onDeleteInterTransfer,
+  onBulkEditTransactions,
+  onBulkDeleteTransactions,
   onNavigateToEdit,
   onNotify,
 }) => {
   const isMaster = effectiveRole === 'master';
   const todayIso = getTodayISO();
   const currentComp = getCurrentCompetencia();
+  const categories = useMemo(() => getCategories(db), [db]);
+  const activeCards = useMemo(() => getActiveCards(db), [db]);
 
   const [filterType, setFilterType] = useState<ExtratoFilter>('todos');
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteRow, setConfirmDeleteRow] = useState<UnifiedLedgerRow | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteFilterLabel, setBulkDeleteFilterLabel] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setBulkEditOpen(false);
+    setBulkDeleteOpen(false);
+  }, [selectedCompetencia]);
 
   const cycleLocked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
@@ -604,7 +642,41 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
             })}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {isMaster && !isConsolidatedOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (cycleLocked) {
+                    onNotify('Ciclo travado — Reabra o ciclo no perfil Master para alterar.', 'warning');
+                    return;
+                  }
+                  if (selectedIds.size > 0) {
+                    setSelectedIds(new Set());
+                  } else {
+                    setSelectedIds(new Set(filteredRows.map((r) => r.id)));
+                  }
+                }}
+                title={
+                  cycleLocked
+                    ? 'Reabra o ciclo no perfil Master para alterar'
+                    : 'Selecionar todos os visíveis para edição ou exclusão em lote'
+                }
+                className={`min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap border transition-colors ${
+                  cycleLocked
+                    ? 'bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#92400E] dark:text-[#FCD34D]'
+                    : 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/35 dark:border-[#3B82F6]/40 text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#0057B8]/18'
+                }`}
+              >
+                {cycleLocked ? (
+                  <Lock className="w-3.5 h-3.5" />
+                ) : (
+                  <CheckSquare className="w-3.5 h-3.5" />
+                )}
+                <span>Ações em Lote do Mês</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
@@ -628,6 +700,127 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Master Bulk Selection Strip for Extrato */}
+        {isMaster && !isConsolidatedOnly && filteredRows.length > 0 && (() => {
+          const selectedVisibleRows = filteredRows.filter((r) => selectedIds.has(r.id));
+          const selectedTxs = selectedVisibleRows
+            .map((r) => r.rawTx)
+            .filter((t): t is FinanceTransaction => Boolean(t));
+          const selectedSum = Number(
+            selectedVisibleRows.reduce((s, r) => s + r.amount, 0).toFixed(2)
+          );
+          const allSelected = selectedVisibleRows.length === filteredRows.length;
+
+          return (
+            <div className="pt-2.5 border-t border-[#E2E8F0] dark:border-[#243044] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <label className="inline-flex items-center gap-2 font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allSelected}
+                    onChange={() => {
+                      if (allSelected) {
+                        setSelectedIds(new Set());
+                      } else {
+                        setSelectedIds(new Set(filteredRows.map((r) => r.id)));
+                      }
+                    }}
+                    className="w-4 h-4 rounded accent-[#0057B8]"
+                  />
+                  <span>Selecionar todos os visíveis ({filteredRows.length})</span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedVisibleRows.length > 0 && (
+                    <span className="text-[11px] font-bold num-value text-[#0057B8] dark:text-[#60A5FA]">
+                      {selectedVisibleRows.length} selecionado(s) ·{' '}
+                      {formatMoney(selectedSum, hideValues)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={cycleLocked}
+                    title={
+                      cycleLocked
+                        ? 'Reabra o ciclo no perfil Master para alterar'
+                        : 'Limpar todos os lançamentos visíveis deste filtro/mês'
+                    }
+                    onClick={() => {
+                      setSelectedIds(new Set(filteredRows.map((r) => r.id)));
+                      setBulkDeleteFilterLabel(
+                        `Extrato · ${filterType}${searchQuery.trim() ? ` · "${searchQuery.trim()}"` : ''}`
+                      );
+                      setBulkDeleteOpen(true);
+                    }}
+                    className="min-h-[30px] px-2.5 rounded-lg border border-[#B91C1C]/35 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#B91C1C]/10 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    {cycleLocked ? <Lock className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
+                    <span>Limpar este filtro/mês</span>
+                  </button>
+                </div>
+              </div>
+
+              {selectedVisibleRows.length > 0 && (
+                <div className="rounded-xl border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/45 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 p-3 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      {selectedVisibleRows.length} item(ns) selecionado(s) · Soma:{' '}
+                      <strong className="num-value text-[#0057B8] dark:text-[#60A5FA]">
+                        {formatMoney(selectedSum, hideValues)}
+                      </strong>
+                    </span>
+                    {cycleLocked && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B45309] dark:text-[#FCD34D]">
+                        <Lock className="w-3.5 h-3.5" />
+                        Reabra o ciclo no perfil Master para alterar
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onBulkEditTransactions && (
+                      <button
+                        type="button"
+                        disabled={cycleLocked || selectedTxs.length === 0}
+                        onClick={() => setBulkEditOpen(true)}
+                        title={
+                          selectedTxs.length === 0
+                            ? 'Selecione ao menos uma Saída/Cartão/Boleto para editar em lote'
+                            : 'Editar lançamentos selecionados em lote'
+                        }
+                        className="min-h-[36px] px-3 rounded-xl bg-[#0057B8] hover:bg-[#004696] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Editar em lote ({selectedTxs.length})</span>
+                      </button>
+                    )}
+                    {onBulkDeleteTransactions && (
+                      <button
+                        type="button"
+                        disabled={cycleLocked}
+                        onClick={() => {
+                          setBulkDeleteFilterLabel(undefined);
+                          setBulkDeleteOpen(true);
+                        }}
+                        className="min-h-[36px] px-3 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Excluir em lote ({selectedVisibleRows.length})</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedIds(new Set())}
+                      className="min-h-[36px] px-3 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#CBD5E1] text-xs font-semibold ml-auto"
+                    >
+                      Limpar seleção
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Daily Timeline */}
@@ -709,12 +902,36 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
 
                 {/* Day Entries */}
                 <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
-                  {group.items.map((row) => (
+                  {group.items.map((row) => {
+                    const isRowSelected = selectedIds.has(row.id);
+                    return (
                     <div
                       key={row.id}
-                      className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-[#F8FAFC]/70 dark:hover:bg-[#0B0F17]/50 transition-colors"
+                      className={`px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-colors ${
+                        isRowSelected
+                          ? 'bg-[#0057B8]/5 dark:bg-[#3B82F6]/10'
+                          : 'hover:bg-[#F8FAFC]/70 dark:hover:bg-[#0B0F17]/50'
+                      }`}
                     >
                       <div className="flex items-start gap-3 min-w-0">
+                        {isMaster && (
+                          <label className="pt-1.5 shrink-0 cursor-pointer flex items-center justify-center min-h-[24px] min-w-[20px]">
+                            <input
+                              type="checkbox"
+                              checked={isRowSelected}
+                              onChange={() =>
+                                setSelectedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(row.id)) next.delete(row.id);
+                                  else next.add(row.id);
+                                  return next;
+                                })
+                              }
+                              aria-label={`Selecionar ${row.description}`}
+                              className="w-4 h-4 rounded accent-[#0057B8]"
+                            />
+                          </label>
+                        )}
                         <div
                           className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
                             row.direction === 'entrada'
@@ -847,7 +1064,8 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                         )}
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               </section>
             );
@@ -894,6 +1112,69 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
           </div>
         </div>
       )}
+      {/* Bulk Edit & Bulk Delete Modals (Extrato) */}
+      <BulkEditTransactionsModal
+        open={bulkEditOpen}
+        onClose={() => setBulkEditOpen(false)}
+        selectedTransactions={filteredRows
+          .filter((r) => selectedIds.has(r.id) && r.rawTx)
+          .map((r) => r.rawTx!)}
+        competencia={selectedCompetencia}
+        categories={categories}
+        cards={activeCards}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={isMaster}
+        onConfirm={(payload) => {
+          const targets = filteredRows
+            .filter((r) => selectedIds.has(r.id) && r.rawTx)
+            .map((r) => r.rawTx!);
+          if (targets.length > 0 && onBulkEditTransactions) {
+            onBulkEditTransactions(targets, payload, selectedCompetencia);
+            setSelectedIds(new Set());
+          }
+        }}
+      />
+
+      <BulkDeleteTransactionsModal
+        open={bulkDeleteOpen}
+        onClose={() => {
+          setBulkDeleteOpen(false);
+          setBulkDeleteFilterLabel(undefined);
+        }}
+        db={db}
+        selectedTransactions={filteredRows
+          .filter((r) => selectedIds.has(r.id) && r.rawTx)
+          .map((r) => r.rawTx!)}
+        selectedTransfers={filteredRows
+          .filter((r) => selectedIds.has(r.id) && r.rawTransfer)
+          .map((r) => r.rawTransfer!)}
+        competencia={selectedCompetencia}
+        filterLabel={bulkDeleteFilterLabel}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={isMaster}
+        onConfirm={(scope, options) => {
+          const selectedRows = filteredRows.filter((r) => selectedIds.has(r.id));
+          const txs = selectedRows
+            .map((r) => r.rawTx)
+            .filter((t): t is FinanceTransaction => Boolean(t));
+          const transfers = selectedRows
+            .map((r) => r.rawTransfer)
+            .filter((t): t is InterTransferEntry => Boolean(t));
+          if ((txs.length > 0 || transfers.length > 0) && onBulkDeleteTransactions) {
+            onBulkDeleteTransactions(txs, scope, {
+              transfers,
+              downloadJson: options.downloadJson,
+              downloadCsv: options.downloadCsv,
+              competencia: selectedCompetencia,
+              filterLabel: bulkDeleteFilterLabel,
+            });
+            setSelectedIds(new Set());
+            setBulkDeleteFilterLabel(undefined);
+          }
+        }}
+      />
     </div>
   );
 };

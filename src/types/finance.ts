@@ -500,7 +500,24 @@ export interface CycleHistoricoComparison {
   summaryMessage: string;
 }
 
-export type PurchaseOriginFilter = 'todos' | 'recorrentes' | 'parcelas' | 'faturas_fechadas';
+export type PurchaseOriginFilter =
+  | 'todos'
+  | 'faturas_fechadas'
+  | 'recorrentes'
+  | 'manuais'
+  | 'parcelas'
+  | 'saidas'
+  | 'nao_saida';
+
+export interface BulkTransactionEditPayload {
+  category?: ExpenseCategory;
+  subcategory?: string;
+  paymentTarget?:
+    | { kind: 'cartao'; cardName: CardName }
+    | { kind: 'fixo'; boletoPixType: 'Boleto' | 'Pix' };
+  status?: 'aberto' | 'pago';
+  flowClassification?: 'saida' | 'nao_saida';
+}
 
 export type TransactionOriginBadge =
   | 'Fatura Fechada'
@@ -688,6 +705,10 @@ export interface ParsedInvoiceItem {
   manualMatchResolution?: 'vincular' | 'manter_separado' | 'ignorar';
   futureInstallmentsToCreate: number; // New remaining installments (k+1..n) NOT already in DB
   existingFutureCount: number; // Future installments already present in DB
+  grupoParcelamentoId?: string; // Hash determinístico (cartao + dataCompra + descricaoNormalizada + totalParcelasN)
+  projectedTargetCycles?: string[]; // Ciclos exatos cicloDaFatura + (m - k) para m = k+1..N
+  replacesProjectedCount?: number; // Quantidade de projeções Previstas existentes que serão substituídas/reconciliadas
+  staleFutureIdsToRemoveCount?: number; // Projeções futuras obsoletas removidas automaticamente quando k === N
   nextInvoiceConfirmed: boolean; // Cross-checked against "Próxima fatura" section
   rawLine: string;
 }

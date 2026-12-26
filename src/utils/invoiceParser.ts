@@ -17,7 +17,9 @@ import {
 import {
   buildCanonicalKey,
   buildExactAntiDuplicateKey,
+  computeGrupoParcelamentoId,
   getTransactionAntiDuplicateKey,
+  getTransactionGrupoParcelamentoId,
   inferExpenseCategory,
   normalizeDescriptionForKey,
 } from '../storage/localDb';
@@ -1072,6 +1074,24 @@ export function parseInvoiceStatement(
       rawCurrentEntries.push({ ...parsedLine, rawLine: line });
     }
 
+    if (!detectedDueDate) {
+      for (const line of lines.slice(0, 60)) {
+        const brMatch = /vencimento(?:\s+da\s+fatura)?\s*[:\-]?\s*(\d{2}\/\d{2}\/\d{4})/i.exec(line);
+        if (brMatch) {
+          const iso = normalizeToISODate(brMatch[1]);
+          if (iso) {
+            detectedDueDate = iso;
+            break;
+          }
+        }
+        const isoMatch = /vencimento(?:\s+da\s+fatura)?\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/i.exec(line);
+        if (isoMatch) {
+          detectedDueDate = isoMatch[1];
+          break;
+        }
+      }
+    }
+
     sectionUsed = hasAtacadaoSectionHeader
       ? 'LANÇAMENTOS NO BRASIL'
       : hasInterSectionHeader
@@ -1085,10 +1105,10 @@ export function parseInvoiceStatement(
     }
   }
 
-  // Exact anti-duplicity index: Cartao|Data|Valor|Parcela
-  // Avoids false positives on purchases from different days (e.g. 28/11 vs 22/11)
+  // Exact anti-duplicity index: Cartao|Data|Valor|Parcela (somente Realizados/pagos; Previsto aberto será reconciliado/substituído)
   const existingExactMap = new Map<string, FinanceTransaction>();
   for (const tx of existingTransactions) {
+    if (tx.projectedStatus === 'Previsto' && !tx.checked) continue;
     const key = getTransactionAntiDuplicateKey(tx);
     if (!existingExactMap.has(key)) {
       existingExactMap.set(key, tx);
@@ -1115,9 +1135,14 @@ export function parseInvoiceStatement(
       tx.kind === 'cartao' &&
       (tx.source === 'manual' || tx.origemLancamento === 'manual') &&
       tx.origemLancamento !== 'fatura_importada' &&
-      !tx.importOrigin
+      !tx.importOrigin &&
+      !(tx.projectedStatus === 'Previsto' && !tx.checked)
   );
   const usedManualMatchIds = new Set<string>();
+
+  const existingProjectedCardTxs = existingTransactions.filter(
+    (tx) => tx.kind === 'cartao' && tx.projectedStatus === 'Previsto' && !tx.checked
+  );
 
   const batchSeenExactKeys = new Set<string>();
   const items: ParsedInvoiceItem[] = [];
@@ -1125,6 +1150,16 @@ export function parseInvoiceStatement(
   for (const entry of rawCurrentEntries) {
     const resolvedCard = entry.cardName || cardName;
     const resolvedCardNorm = normalizeCardKey(resolvedCard);
+    const deterministicGroupId =
+      entry.totalInstallments > 1
+        ? computeGrupoParcelamentoId(
+            resolvedCard,
+            entry.purchaseDate,
+            entry.description,
+            entry.totalInstallments
+          )
+        : undefined;
+
     const antiDuplicateKey = buildExactAntiDuplicateKey({
       cardName: resolvedCard,
       purchaseDate: entry.purchaseDate,
@@ -1200,25 +1235,60 @@ export function parseInvoiceStatement(
     const isLastInstallment =
       entry.totalInstallments > 1 && entry.currentInstallment >= entry.totalInstallments;
 
-    // Count remaining future installments (k+1..n) not yet created in DB (exact key)
+    // Exact future cycles: cicloDaFatura + (m - k) for m = k+1..N
     let futureInstallmentsToCreate = 0;
     let existingFutureCount = 0;
+    const projectedTargetCycles: string[] = [];
 
     if (isDebitInvoiceCategory(entry.category) && entry.currentInstallment < entry.totalInstallments) {
-      for (let k = entry.currentInstallment + 1; k <= entry.totalInstallments; k += 1) {
+      for (let m = entry.currentInstallment + 1; m <= entry.totalInstallments; m += 1) {
+        const targetCycle = addMonthsToCompetencia(
+          invoiceCompetencia,
+          m - entry.currentInstallment
+        );
         const futureExactKey = buildExactAntiDuplicateKey({
           cardName: resolvedCard,
           purchaseDate: entry.purchaseDate,
           amount: entry.amount,
-          installmentNumber: k,
+          installmentNumber: m,
           totalInstallments: entry.totalInstallments,
         });
         if (existingExactMap.has(futureExactKey)) {
           existingFutureCount += 1;
         } else {
           futureInstallmentsToCreate += 1;
+          projectedTargetCycles.push(targetCycle);
         }
       }
+    }
+
+    // Count existing Previsto projections that will be cleanly replaced/reconciled
+    let replacesProjectedCount = 0;
+    let staleFutureIdsToRemoveCount = 0;
+    if (isDebitInvoiceCategory(entry.category)) {
+      const matchedProjIds = new Set<string>();
+      for (const ptx of existingProjectedCardTxs) {
+        if (normalizeCardKey(ptx.cardName) !== resolvedCardNorm) continue;
+        const ptxGroupId = getTransactionGrupoParcelamentoId(ptx);
+
+        if (deterministicGroupId && ptxGroupId === deterministicGroupId) {
+          if (isLastInstallment && ptx.competencia > invoiceCompetencia) {
+            staleFutureIdsToRemoveCount += 1;
+            continue;
+          }
+          if (
+            (ptx.installmentNumber >= entry.currentInstallment &&
+              ptx.installmentNumber <= entry.totalInstallments) ||
+            ptx.competencia === invoiceCompetencia ||
+            projectedTargetCycles.includes(ptx.competencia)
+          ) {
+            matchedProjIds.add(ptx.id);
+          }
+        } else if (getTransactionAntiDuplicateKey(ptx) === antiDuplicateKey) {
+          matchedProjIds.add(ptx.id);
+        }
+      }
+      replacesProjectedCount = matchedProjIds.size;
     }
 
     const nextInvoiceConfirmed = matchesNextInvoiceReference(entry, nextInvoiceReference);
@@ -1251,6 +1321,10 @@ export function parseInvoiceStatement(
       forceImportDuplicate: false,
       futureInstallmentsToCreate,
       existingFutureCount,
+      grupoParcelamentoId: deterministicGroupId,
+      projectedTargetCycles,
+      replacesProjectedCount,
+      staleFutureIdsToRemoveCount,
       nextInvoiceConfirmed,
       importClassification,
       manualMatchTxId: manualMatch?.id,

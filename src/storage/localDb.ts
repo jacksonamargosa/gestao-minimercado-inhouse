@@ -1303,6 +1303,15 @@ export function createCardPurchaseTransactions(params: {
 
   const firstComp = computeCardFirstCompetencia(params.purchaseDate, params.closingDay);
   const groupId = generateId('GRP');
+  const deterministicGroupId =
+    count > 1
+      ? computeGrupoParcelamentoId(
+          params.cardName,
+          params.purchaseDate,
+          params.description.trim(),
+          count
+        )
+      : undefined;
   const inferred = inferCategoryAndSubcategory(params.description.trim(), 'cartao');
   const resolvedCategory = params.category || inferred.category;
   const resolvedSubcategory = params.subcategory || inferred.subcategory;
@@ -1341,7 +1350,7 @@ export function createCardPurchaseTransactions(params: {
     generated.push({
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
-      grupoParcelamentoId: count > 1 ? groupId : undefined,
+      grupoParcelamentoId: deterministicGroupId,
       kind: 'cartao',
       sheetType: 'Cartão',
       category: resolvedCategory,
@@ -1555,11 +1564,69 @@ export function createBillOrPixTransactions(params: {
   return { transactions };
 }
 
+function normalizeCardIdentity(cardName?: string): string {
+  return String(cardName || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Gera um identificador determinístico para cada compra parcelada:
+ * grupoParcelamentoId = hash(cartao + dataCompra + descricaoNormalizada + totalParcelasN).
+ */
+export function computeGrupoParcelamentoId(
+  cardName: string,
+  purchaseDate: string,
+  description: string,
+  totalInstallments: number
+): string {
+  const normCard = normalizeCardIdentity(cardName);
+  const normDate = normalizeToISODate(purchaseDate) || String(purchaseDate || '').trim();
+  const normDesc = normalizeDescriptionForKey(description);
+  const totalN = Math.max(1, Math.round(totalInstallments || 1));
+  const payload = `${normCard}|${normDate}|${normDesc}|${totalN}`;
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < payload.length; i += 1) {
+    const code = payload.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `GPARC-${hex1}${hex2}`;
+}
+
+/**
+ * Retorna o grupoParcelamentoId determinístico (GPARC-...) de um lançamento.
+ * Para registros legados com ID aleatório (IMP-/GRP-), recalcula on-the-fly de forma determinística.
+ */
+export function getTransactionGrupoParcelamentoId(tx: FinanceTransaction): string | undefined {
+  if (tx.grupoParcelamentoId && tx.grupoParcelamentoId.startsWith('GPARC-')) {
+    return tx.grupoParcelamentoId;
+  }
+  if ((tx.totalInstallments || 1) > 1) {
+    return computeGrupoParcelamentoId(
+      tx.cardName || tx.paymentMethod || '',
+      tx.purchaseDate,
+      tx.description,
+      tx.totalInstallments || 1
+    );
+  }
+  return tx.grupoParcelamentoId;
+}
+
 /**
  * Generates transactions for selected imported statement lines AND remaining installments (k+1..n).
- * - Never generates future installments when k === n (last installment).
- * - Never duplicates future installments that already exist in Lancamentos_Contas or earlier in the same batch.
- * - Requires explicit forceDuplicateIds set to import items flagged as duplicate.
+ * - Computes every installment cycle strictly as cicloDaFatura + (m - k) months.
+ * - Uses deterministic grupoParcelamentoId = hash(cartao + dataCompra + descricaoNormalizada + totalParcelasN).
+ * - Idempotently replaces/reconciles existing Previsto projections of the same (cartao + grupoParcelamentoId).
+ * - Removes stale future Previsto projections when k === N (last installment), never touching locked cycles.
  */
 export interface ManualInvoiceLinkPatch {
   txId: string;
@@ -1583,15 +1650,34 @@ export function buildTransactionsFromImportedInvoice(
   projectedFutureCount: number;
   manualLinksToApply: ManualInvoiceLinkPatch[];
   skippedLockedFutureCycles: string[];
+  replaceTransactionIds: string[];
+  reconciledProjectedCount: number;
+  cleanedStaleProjectionsCount: number;
 } {
   const created: FinanceTransaction[] = [];
+  const createdIdsSet = new Set<string>();
   const manualLinksToApply: ManualInvoiceLinkPatch[] = [];
   const skippedLockedSet = new Set<string>();
+  const replaceIdsSet = new Set<string>();
   const workingPool: FinanceTransaction[] = [...existingTransactions];
   const existingExactKeys = new Set(workingPool.map((tx) => getTransactionAntiDuplicateKey(tx)));
   let skippedDuplicates = 0;
   let projectedFutureCount = 0;
+  let reconciledProjectedCount = 0;
+  let cleanedStaleProjectionsCount = 0;
   const nowIso = new Date().toISOString();
+
+  const evictProjectedFromWorkingPool = (txId: string) => {
+    const idx = workingPool.findIndex((t) => t.id === txId);
+    if (idx === -1) return;
+    const [removed] = workingPool.splice(idx, 1);
+    replaceIdsSet.add(txId);
+    const removedKey = getTransactionAntiDuplicateKey(removed);
+    const stillHasKey = workingPool.some((t) => getTransactionAntiDuplicateKey(t) === removedKey);
+    if (!stillHasKey) {
+      existingExactKeys.delete(removedKey);
+    }
+  };
 
   for (const item of items) {
     if (!item.selected) continue;
@@ -1621,9 +1707,43 @@ export function buildTransactionsFromImportedInvoice(
     }
 
     const groupId = generateId('IMP');
+    const deterministicGroupId =
+      item.totalInstallments > 1
+        ? item.grupoParcelamentoId ||
+          computeGrupoParcelamentoId(
+            item.cardName,
+            item.purchaseDate,
+            item.description,
+            item.totalInstallments
+          )
+        : undefined;
+    const itemNormCard = normalizeCardIdentity(item.cardName);
     const totalPurchaseAmount = Number(
       (item.installmentAmount * item.totalInstallments).toFixed(2)
     );
+
+    // Regra crítica: se k === N (última parcela na fatura atual), remover qualquer projeção Previsto
+    // pendente em meses futuros abertos (ex.: 2027-01+) deste mesmo cartao + grupoParcelamentoId.
+    if (deterministicGroupId && item.currentInstallment >= item.totalInstallments) {
+      const staleFutureIds = workingPool
+        .filter(
+          (tx) =>
+            !createdIdsSet.has(tx.id) &&
+            tx.kind === 'cartao' &&
+            normalizeCardIdentity(tx.cardName) === itemNormCard &&
+            getTransactionGrupoParcelamentoId(tx) === deterministicGroupId &&
+            tx.competencia > item.invoiceCompetencia &&
+            tx.projectedStatus === 'Previsto' &&
+            !tx.checked &&
+            !lockedCompetencias?.has(tx.competencia)
+        )
+        .map((tx) => tx.id);
+
+      for (const staleId of staleFutureIds) {
+        evictProjectedFromWorkingPool(staleId);
+        cleanedStaleProjectionsCount += 1;
+      }
+    }
 
     const linkedExistingCurrent =
       item.importClassification === 'possivel_match_manual' &&
@@ -1663,6 +1783,34 @@ export function buildTransactionsFromImportedInvoice(
         totalInstallments: item.totalInstallments,
       });
 
+      // Reconciliação idempotente: substitui projeções Previsto abertas do mesmo (cartao + grupoParcelamentoId)
+      // ou mesma chave exata (evitando empilhamento/duplicação ou deslocamento antigo de mês).
+      const reconcilableProjectedIds = workingPool
+        .filter((tx) => {
+          if (createdIdsSet.has(tx.id)) return false;
+          if (tx.kind !== 'cartao') return false;
+          if (tx.projectedStatus !== 'Previsto' || tx.checked) return false;
+          if (lockedCompetencias?.has(tx.competencia)) return false;
+          if (normalizeCardIdentity(tx.cardName) !== itemNormCard) return false;
+
+          if (deterministicGroupId) {
+            const txGroupId = getTransactionGrupoParcelamentoId(tx);
+            if (
+              txGroupId === deterministicGroupId &&
+              (tx.installmentNumber === k || tx.competencia === competencia)
+            ) {
+              return true;
+            }
+          }
+          return getTransactionAntiDuplicateKey(tx) === exactKey;
+        })
+        .map((tx) => tx.id);
+
+      for (const projId of reconcilableProjectedIds) {
+        evictProjectedFromWorkingPool(projId);
+        reconciledProjectedCount += 1;
+      }
+
       const canonicalKey = buildCanonicalKey({
         cardName: item.cardName,
         competencia,
@@ -1688,7 +1836,7 @@ export function buildTransactionsFromImportedInvoice(
           )
         : null;
 
-      // For future installments (k+1..n), ALWAYS block duplicates even if current line was forced
+      // For future installments (k+1..n), ALWAYS block duplicates against Realizado/checked/same-batch items
       if ((exactExists || futureDupCheck) && (isFuture || !isForced)) {
         skippedDuplicates += 1;
         continue;
@@ -1705,7 +1853,7 @@ export function buildTransactionsFromImportedInvoice(
       const tx: FinanceTransaction = {
         id: `${groupId}-P${String(k).padStart(2, '0')}`,
         groupId,
-        grupoParcelamentoId: item.totalInstallments > 1 ? groupId : undefined,
+        grupoParcelamentoId: deterministicGroupId,
         kind: 'cartao',
         sheetType: 'Cartão',
         category:
@@ -1737,6 +1885,7 @@ export function buildTransactionsFromImportedInvoice(
       };
 
       created.push(tx);
+      createdIdsSet.add(tx.id);
       workingPool.push(tx);
       existingExactKeys.add(exactKey);
       if (isFuture) projectedFutureCount += 1;
@@ -1749,6 +1898,9 @@ export function buildTransactionsFromImportedInvoice(
     projectedFutureCount,
     manualLinksToApply,
     skippedLockedFutureCycles: Array.from(skippedLockedSet).sort(),
+    replaceTransactionIds: Array.from(replaceIdsSet),
+    reconciledProjectedCount,
+    cleanedStaleProjectionsCount,
   };
 }
 
@@ -5869,6 +6021,9 @@ export function matchesPurchaseOriginFilter(
   if (filter === 'faturas_fechadas') return badge === 'Fatura Fechada';
   if (filter === 'parcelas') return badge === 'Parcela k/N';
   if (filter === 'recorrentes') return badge === 'Recorrente Herdado';
+  if (filter === 'manuais') return badge === 'Manual';
+  if (filter === 'saidas') return !classifyTransactionFlow(tx, tx.competencia).isNaoSaida;
+  if (filter === 'nao_saida') return classifyTransactionFlow(tx, tx.competencia).isNaoSaida;
   return true;
 }
 

@@ -28,6 +28,7 @@ import type {
   AuthUserSession,
   BillEditScope,
   BillOrPixEditPayload,
+  BulkTransactionEditPayload,
   CardOrProjectionEditPayload,
   CashflowCheckpoint,
   CategoryConfig,
@@ -98,6 +99,7 @@ import {
   findPotentialDuplicates,
   findPotentialTransferDuplicates,
   getReconciliationToleranceBRL,
+  getTransactionGrupoParcelamentoId,
   isCycleLocked,
   loadLocalDB,
   migrateCategoryRecords,
@@ -127,6 +129,8 @@ import { APP_BUILD_TIME_BR, APP_VERSION } from './utils/appVersion';
 import { loadDBFromIndexedDB } from './storage/indexedDbMirror';
 import {
   downloadDatedExcelBackup,
+  downloadSafetySnapshotCsv,
+  downloadSafetySnapshotJson,
   savePreRefactorSnapshotLocal,
 } from './utils/backupWorkbook';
 
@@ -138,6 +142,7 @@ interface PendingDuplicateBatch {
   conflicts: DuplicateConflictPair[];
   recurringRule?: RecurringExpenseRule;
   successMessage?: string;
+  replaceTransactionIds?: string[];
 }
 
 const BASE_TABS: Array<{
@@ -1636,14 +1641,23 @@ export default function App() {
 
   const handleAddTransactions = (
     txs: FinanceTransaction[],
-    recurringRule?: RecurringExpenseRule
+    recurringRule?: RecurringExpenseRule,
+    replaceTransactionIds?: string[]
   ) => {
-    if (txs.length === 0 && !recurringRule) return;
+    const hasReplacements = Boolean(replaceTransactionIds && replaceTransactionIds.length > 0);
+    if (txs.length === 0 && !recurringRule && !hasReplacements) return;
     const actor = session?.email || 'usuario';
+    const replaceSet = new Set(replaceTransactionIds || []);
     setDb((prev) => {
+      const baseTransactions =
+        replaceSet.size > 0
+          ? prev.transactions.filter(
+              (item) => !(replaceSet.has(item.id) && !isCycleLocked(prev, item.competencia))
+            )
+          : prev.transactions;
       const next: LocalFinanceDB = {
         ...prev,
-        transactions: [...prev.transactions, ...txs],
+        transactions: [...baseTransactions, ...txs],
         recurringRules: recurringRule
           ? [...prev.recurringRules, recurringRule]
           : prev.recurringRules,
@@ -1654,10 +1668,14 @@ export default function App() {
           : txs[0]?.captureOrigin === 'audio'
             ? '[Áudio] '
             : '';
+      const replaceSuffix =
+        replaceSet.size > 0 ? ` (${replaceSet.size} projeção(ões) reconciliada(s)/removida(s))` : '';
       const detail =
-        txs.length === 1
-          ? `${originTag}${txs[0].description} (${txs[0].competencia})`
-          : `${originTag}${txs.length} lançamentos (${txs[0]?.description || 'Lote'})`;
+        txs.length === 0
+          ? `Limpeza automática de ${replaceSet.size} projeção(ões) obsoleta(s)`
+          : txs.length === 1
+            ? `${originTag}${txs[0].description} (${txs[0].competencia})${replaceSuffix}`
+            : `${originTag}${txs.length} lançamentos (${txs[0]?.description || 'Lote'})${replaceSuffix}`;
       return enqueuePendingSync(
         appendAuditLog(next, actor, 'Novo lançamento', detail),
         'tx',
@@ -1670,13 +1688,28 @@ export default function App() {
   // - Hard-blocks identical grupoParcelamentoId + k/N in same cycle
   // - Flags Fatura vs. Itens Avulsos overlap (Diferenca = Valor_Fatura - Soma_Itens_Vinculados)
   // - Flags Cartão/Meio + Data + Valor similarity
-  // - When launching multi-installment (1/N) and the current month is locked, projects ONLY future open cycles without duplicating closed statement!
+  // - Supports atomic replaceTransactionIds so idempotent invoice imports cleanly replace Previsto projections
   const handleRequestAddTransactions = (
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule,
-    successMessage?: string
+    successMessage?: string,
+    replaceTransactionIds?: string[]
   ) => {
-    if (txs.length === 0) return;
+    const safeReplaceIds = (replaceTransactionIds || []).filter((id) => {
+      const target = dbRef.current.transactions.find((t) => t.id === id);
+      return target ? !isCycleLocked(dbRef.current, target.competencia) : false;
+    });
+
+    if (txs.length === 0 && safeReplaceIds.length === 0) return;
+
+    if (txs.length === 0 && safeReplaceIds.length > 0) {
+      handleAddTransactions([], recurringRule, safeReplaceIds);
+      notify(
+        successMessage ||
+          `${safeReplaceIds.length} projeção(ões) futura(s) obsoleta(s) removida(s) automaticamente.`
+      );
+      return;
+    }
 
     const unlockedTxs = txs.filter((t) => !isCycleLocked(dbRef.current, t.competencia));
     const skippedLockedCount = txs.length - unlockedTxs.length;
@@ -1697,17 +1730,23 @@ export default function App() {
         : successMessage;
 
     const tol = getReconciliationToleranceBRL(dbRef.current);
-    const conflicts = findPotentialDuplicates(dbRef.current.transactions, effectiveTxs, tol);
+    const replaceSet = new Set(safeReplaceIds);
+    const existingForCheck =
+      replaceSet.size > 0
+        ? dbRef.current.transactions.filter((t) => !replaceSet.has(t.id))
+        : dbRef.current.transactions;
+    const conflicts = findPotentialDuplicates(existingForCheck, effectiveTxs, tol);
     if (conflicts.length > 0) {
       setPendingDuplicateBatch({
         allIncoming: effectiveTxs,
         conflicts,
         recurringRule,
         successMessage: effectiveSuccessMessage,
+        replaceTransactionIds: safeReplaceIds.length > 0 ? safeReplaceIds : undefined,
       });
       return;
     }
-    handleAddTransactions(effectiveTxs, recurringRule);
+    handleAddTransactions(effectiveTxs, recurringRule, safeReplaceIds);
     notify(
       effectiveSuccessMessage ||
         (effectiveTxs.length === 1
@@ -1809,8 +1848,8 @@ export default function App() {
       });
     }
 
-    if (approvedTxs.length > 0) {
-      handleAddTransactions(approvedTxs, batch.recurringRule);
+    if (approvedTxs.length > 0 || (batch.replaceTransactionIds && batch.replaceTransactionIds.length > 0)) {
+      handleAddTransactions(approvedTxs, batch.recurringRule, batch.replaceTransactionIds);
     }
 
     if (approvedTxs.length === 0 && linkPairs.length === 0) {
@@ -2916,49 +2955,221 @@ export default function App() {
     );
   };
 
-  const handleBulkDeleteBills = (txs: FinanceTransaction[], scope: 'single' | 'future') => {
+  const handleBulkEditTransactions = (
+    txs: FinanceTransaction[],
+    payload: BulkTransactionEditPayload,
+    competencia: string
+  ) => {
     if (accessStatus.role !== 'master' || txs.length === 0) return;
 
     const currentDb = dbRef.current;
-    const affectedCycles = new Set<string>();
-    for (const tx of txs) {
-      affectedCycles.add(tx.competencia);
-      if (scope === 'future') {
-        if (tx.isRecurring && tx.recurringRuleId) {
-          for (const item of currentDb.transactions) {
-            if (
-              item.recurringRuleId === tx.recurringRuleId &&
-              item.competencia >= tx.competencia
-            ) {
-              affectedCycles.add(item.competencia);
-            }
-          }
-        } else if (tx.groupId) {
-          for (const item of currentDb.transactions) {
-            if (item.groupId === tx.groupId && item.competencia >= tx.competencia) {
-              affectedCycles.add(item.competencia);
-            }
-          }
-        }
-      }
-    }
-
-    const lockedCycles = Array.from(affectedCycles).filter((c) => isCycleLocked(currentDb, c));
+    const lockedCycles = Array.from(
+      new Set(
+        [competencia, ...txs.map((t) => t.competencia)].filter((c) => isCycleLocked(currentDb, c))
+      )
+    );
     if (lockedCycles.length > 0) {
       notify(
-        `Ciclo(s) fechado(s): ${lockedCycles.map((c) => formatCompetenciaLong(c)).join(', ')}. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de excluir.`,
+        `Ciclo travado (${lockedCycles.map((c) => formatCompetenciaLong(c)).join(', ')}). Reabra o ciclo no perfil Master para alterar.`,
         'warning'
       );
       return;
     }
 
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    const nowBr = new Date().toLocaleString('pt-BR');
+    const totalAmount = Number(
+      txs.reduce((acc, item) => acc + (Number(item.amount) || 0), 0).toFixed(2)
+    );
+
+    const applyPatch = (item: FinanceTransaction): FinanceTransaction => {
+      const next: FinanceTransaction = { ...item };
+      if (payload.category) {
+        next.category = payload.category;
+      }
+      if (payload.subcategory) {
+        next.subcategory = payload.subcategory;
+      }
+      if (payload.paymentTarget) {
+        if (payload.paymentTarget.kind === 'cartao') {
+          next.kind = 'cartao';
+          next.sheetType = 'Cartão';
+          next.cardName = payload.paymentTarget.cardName;
+          next.paymentMethod = 'Crédito';
+          next.boletoPixType = undefined;
+        } else {
+          next.kind = 'fixo';
+          next.sheetType = payload.paymentTarget.boletoPixType === 'Boleto' ? 'Boleto' : 'Fixo';
+          next.cardName = undefined;
+          next.paymentMethod = payload.paymentTarget.boletoPixType;
+          next.boletoPixType = payload.paymentTarget.boletoPixType;
+        }
+      }
+      if (payload.status === 'pago') {
+        next.checked = true;
+        next.paidAmount = next.amount;
+        next.checkedAt = nowIso;
+        if (next.projectedStatus === 'Previsto') {
+          next.projectedStatus = 'Realizado';
+        }
+      } else if (payload.status === 'aberto') {
+        next.checked = false;
+        next.paidAmount = 0;
+        next.checkedAt = undefined;
+      }
+      if (payload.flowClassification === 'nao_saida') {
+        next.flowClassification = 'nao_saida';
+        next.excludedFromMonthCost = true;
+      } else if (payload.flowClassification === 'saida') {
+        next.flowClassification = 'saida';
+        next.excludedFromMonthCost = false;
+      }
+      return next;
+    };
+
+    const changedFields: string[] = [];
+    if (payload.category) changedFields.push(`Categoria=${payload.category}`);
+    if (payload.subcategory) changedFields.push(`Subcategoria=${payload.subcategory}`);
+    if (payload.paymentTarget) {
+      changedFields.push(
+        `Meio=${
+          payload.paymentTarget.kind === 'cartao'
+            ? payload.paymentTarget.cardName
+            : payload.paymentTarget.boletoPixType
+        }`
+      );
+    }
+    if (payload.status) {
+      changedFields.push(`Status=${payload.status === 'pago' ? 'Pago' : 'Em aberto'}`);
+    }
+    if (payload.flowClassification) {
+      changedFields.push(
+        `Classificação=${payload.flowClassification === 'saida' ? 'Saídas' : 'Não saída'}`
+      );
+    }
+
+    setDb((prev) => {
+      const realIdsToEdit = new Set(
+        txs.filter((t) => !t.id.startsWith('VIRTUAL-')).map((t) => t.id)
+      );
+      const virtualTxs = txs.filter((t) => t.id.startsWith('VIRTUAL-'));
+      const toMaterialize: FinanceTransaction[] = [];
+
+      for (const vtx of virtualTxs) {
+        const existing = vtx.recurringRuleId
+          ? prev.transactions.find(
+              (item) =>
+                item.recurringRuleId === vtx.recurringRuleId &&
+                item.competencia === vtx.competencia
+            )
+          : undefined;
+        if (existing) {
+          realIdsToEdit.add(existing.id);
+        } else {
+          toMaterialize.push(
+            applyPatch({
+              ...vtx,
+              id: generateId('FIX'),
+              excecaoManual: true,
+              createdBy: actor,
+            })
+          );
+        }
+      }
+
+      const updatedTransactions = prev.transactions.map((item) =>
+        realIdsToEdit.has(item.id) && !isCycleLocked(prev, item.competencia)
+          ? applyPatch(item)
+          : item
+      );
+
+      const auditDetail = `Usuário: ${actor} | Ciclo: ${competencia} | Itens: ${txs.length} | Valor afetado: R$ ${totalAmount.toFixed(2).replace('.', ',')} | Data/Hora: ${nowBr} | Campos: ${changedFields.join(', ')}`;
+
+      return enqueuePendingSync(
+        appendAuditLog(
+          {
+            ...prev,
+            transactions:
+              toMaterialize.length > 0
+                ? [...updatedTransactions, ...toMaterialize]
+                : updatedTransactions,
+          },
+          actor,
+          'Edição em lote do mês',
+          auditDetail
+        ),
+        'tx',
+        `Edição em lote (${txs.length} itens · ${competencia})`
+      );
+    });
+
+    notify(
+      `${txs.length} lançamento(s) atualizado(s) em lote em ${formatCompetenciaLong(competencia)} (${changedFields.join(' · ')}).`
+    );
+  };
+
+  const handleBulkDeleteTransactions = (
+    txs: FinanceTransaction[],
+    scope: 'single' | 'future',
+    options?: {
+      transfers?: InterTransferEntry[];
+      downloadJson?: boolean;
+      downloadCsv?: boolean;
+      competencia?: string;
+      filterLabel?: string;
+    }
+  ) => {
+    const transfersToDelete = options?.transfers || [];
+    if (accessStatus.role !== 'master' || (txs.length === 0 && transfersToDelete.length === 0)) {
+      return;
+    }
+
+    const currentDb = dbRef.current;
+    const primaryCycle =
+      options?.competencia ||
+      txs[0]?.competencia ||
+      transfersToDelete[0]?.competencia ||
+      selectedCompetencia;
+
+    // Never allow deleting transactions/transfers from a locked cycle
+    const directLockedCycles = Array.from(
+      new Set(
+        [
+          primaryCycle,
+          ...txs.map((t) => t.competencia),
+          ...transfersToDelete.map((tr) => tr.competencia),
+        ].filter((c) => isCycleLocked(currentDb, c))
+      )
+    );
+    if (directLockedCycles.length > 0) {
+      notify(
+        `Ciclo travado (${directLockedCycles.map((c) => formatCompetenciaLong(c)).join(', ')}). Reabra o ciclo no perfil Master para alterar.`,
+        'warning'
+      );
+      return;
+    }
+
+    // Safety backup before mass deletion (local snapshot + optional JSON/CSV download)
+    savePreRefactorSnapshotLocal(
+      currentDb,
+      `Exclusão em lote (${primaryCycle} · ${txs.length + transfersToDelete.length} itens)`
+    );
+    if (options?.downloadJson) {
+      downloadSafetySnapshotJson(currentDb, `backup-pre-exclusao-${primaryCycle}`);
+    }
+    if (options?.downloadCsv) {
+      downloadSafetySnapshotCsv(currentDb, `backup-pre-exclusao-${primaryCycle}`);
+    }
+
     const deletedBy = session?.email || 'master';
     const deletedAt = new Date().toISOString();
-    const totalAmount = txs.reduce((acc, item) => acc + item.amount, 0);
+    const nowBr = new Date().toLocaleString('pt-BR');
 
     const removedMap = new Map<string, FinanceTransaction>();
     const deactivatedRuleIds = new Set<string>();
     const skippedByRuleId = new Map<string, Set<string>>();
+    const preservedLockedFutureCycles = new Set<string>();
 
     for (const tx of txs) {
       if (tx.isRecurring && tx.recurringRuleId) {
@@ -2969,7 +3180,11 @@ export default function App() {
               item.recurringRuleId === tx.recurringRuleId &&
               item.competencia >= tx.competencia
             ) {
-              removedMap.set(item.id, item);
+              if (isCycleLocked(currentDb, item.competencia)) {
+                preservedLockedFutureCycles.add(item.competencia);
+              } else {
+                removedMap.set(item.id, item);
+              }
             }
           }
         } else {
@@ -2979,20 +3194,44 @@ export default function App() {
           skippedByRuleId.get(tx.recurringRuleId)!.add(tx.competencia);
           if (!tx.id.startsWith('VIRTUAL-')) {
             const match = currentDb.transactions.find((item) => item.id === tx.id);
-            if (match) removedMap.set(match.id, match);
+            if (match && !isCycleLocked(currentDb, match.competencia)) {
+              removedMap.set(match.id, match);
+            }
           }
         }
-      } else if (scope === 'future' && tx.groupId) {
+      } else if (scope === 'future') {
+        const txDetGroup = getTransactionGrupoParcelamentoId(tx);
         for (const item of currentDb.transactions) {
-          if (item.groupId === tx.groupId && item.competencia >= tx.competencia) {
-            removedMap.set(item.id, item);
+          const sameSeries =
+            (txDetGroup && getTransactionGrupoParcelamentoId(item) === txDetGroup) ||
+            (Boolean(tx.groupId) && item.groupId === tx.groupId);
+          if (sameSeries && item.competencia >= tx.competencia) {
+            if (isCycleLocked(currentDb, item.competencia)) {
+              preservedLockedFutureCycles.add(item.competencia);
+            } else {
+              removedMap.set(item.id, item);
+            }
+          }
+        }
+        if (!tx.id.startsWith('VIRTUAL-')) {
+          const match = currentDb.transactions.find((item) => item.id === tx.id);
+          if (match && !isCycleLocked(currentDb, match.competencia)) {
+            removedMap.set(match.id, match);
           }
         }
       } else if (!tx.id.startsWith('VIRTUAL-')) {
         const match = currentDb.transactions.find((item) => item.id === tx.id);
-        if (match) removedMap.set(match.id, match);
+        if (match && !isCycleLocked(currentDb, match.competencia)) {
+          removedMap.set(match.id, match);
+        }
       }
     }
+
+    const transferIdsToRemove = new Set(
+      transfersToDelete
+        .filter((tr) => !isCycleLocked(currentDb, tr.competencia))
+        .map((tr) => tr.id)
+    );
 
     let rulesChanged = false;
     const nextRules = currentDb.recurringRules.map((rule) => {
@@ -3012,6 +3251,10 @@ export default function App() {
     });
 
     const nextTransactions = currentDb.transactions.filter((item) => !removedMap.has(item.id));
+    const nextTransfers =
+      transferIdsToRemove.size > 0
+        ? (currentDb.interTransfers || []).filter((tr) => !transferIdsToRemove.has(tr.id))
+        : currentDb.interTransfers;
     const newTrashItems: TrashItem[] = Array.from(removedMap.values()).map((original) => ({
       id: generateId('TRASH'),
       deletedAt,
@@ -3019,24 +3262,62 @@ export default function App() {
       original,
     }));
 
+    const removedTxTotal = Array.from(removedMap.values()).reduce(
+      (acc, item) => acc + (Number(item.amount) || 0),
+      0
+    );
+    const virtualSkippedTotal = txs
+      .filter((t) => t.id.startsWith('VIRTUAL-'))
+      .reduce((acc, item) => acc + (Number(item.amount) || 0), 0);
+    const removedTransferTotal = transfersToDelete
+      .filter((tr) => transferIdsToRemove.has(tr.id))
+      .reduce((acc, tr) => acc + (Number(tr.grossAmount) || 0), 0);
+    const totalValueAffected = Number(
+      (removedTxTotal + virtualSkippedTotal + removedTransferTotal).toFixed(2)
+    );
+    const totalAffectedCount =
+      removedMap.size +
+      txs.filter((t) => t.id.startsWith('VIRTUAL-')).length +
+      transferIdsToRemove.size;
+
+    // Historico_Fechamento is NEVER modified or deleted here
     let nextDb: LocalFinanceDB = {
       ...currentDb,
       transactions: nextTransactions,
+      interTransfers: nextTransfers,
       recurringRules: nextRules,
       trash: [...newTrashItems, ...currentDb.trash].slice(0, 300),
     };
+
+    const filterNote = options?.filterLabel ? ` | Filtro: ${options.filterLabel}` : '';
+    const lockedPreservedNote =
+      preservedLockedFutureCycles.size > 0
+        ? ` | Ciclos travados preservados: ${Array.from(preservedLockedFutureCycles).join(', ')}`
+        : '';
+    const auditDetail = `Usuário: ${deletedBy} | Ciclo: ${primaryCycle} | Itens: ${totalAffectedCount} | Valor afetado: R$ ${totalValueAffected.toFixed(2).replace('.', ',')} | Data/Hora: ${nowBr}${filterNote}${lockedPreservedNote}`;
 
     nextDb = appendAuditLog(
       nextDb,
       deletedBy,
       scope === 'future'
-        ? 'Exclusão em bloco (este e futuros)'
-        : 'Exclusão em bloco (Boletos/Pix)',
-      `${txs.length} item(ns) selecionado(s) — R$ ${totalAmount.toFixed(2)}`
+        ? 'Exclusão em lote (este e projeções futuras)'
+        : 'Exclusão em lote do mês',
+      auditDetail
     );
-    nextDb = enqueuePendingSync(nextDb, 'tx', `Lote excluído (${txs.length} itens)`);
+    nextDb = enqueuePendingSync(
+      nextDb,
+      'tx',
+      `Exclusão em lote (${totalAffectedCount} itens · ${primaryCycle})`
+    );
+    if (transferIdsToRemove.size > 0) {
+      nextDb = enqueuePendingSync(
+        nextDb,
+        'transfer',
+        `Entradas excluídas em lote (${transferIdsToRemove.size})`
+      );
+    }
     if (rulesChanged) {
-      nextDb = enqueuePendingSync(nextDb, 'other', `Recorrências atualizadas em bloco`);
+      nextDb = enqueuePendingSync(nextDb, 'other', `Recorrências atualizadas em lote`);
     }
 
     setDb(nextDb);
@@ -3046,8 +3327,8 @@ export default function App() {
 
     notify(
       scope === 'future'
-        ? `${txs.length} item(ns) e recorrências futuras excluído(s) em um único lote.`
-        : `${txs.length} item(ns) excluído(s) deste mês em um único lote.`
+        ? `${totalAffectedCount} lançamento(s) e projeções futuras abertas excluído(s) (R$ ${totalValueAffected.toFixed(2).replace('.', ',')}).`
+        : `${totalAffectedCount} lançamento(s) excluído(s) em ${formatCompetenciaLong(primaryCycle)} (R$ ${totalValueAffected.toFixed(2).replace('.', ',')}).`
     );
   };
 
@@ -3816,7 +4097,8 @@ export default function App() {
             onReconcileInvoice={effectiveRole === 'master' ? handleReconcileInvoice : undefined}
             onDeleteTransaction={handleDeleteTransaction}
             onBulkMarkPaid={handleBulkMarkBillsPaid}
-            onBulkDeleteTransactions={handleBulkDeleteBills}
+            onBulkEditTransactions={handleBulkEditTransactions}
+            onBulkDeleteTransactions={handleBulkDeleteTransactions}
             onPullRecurringFixedExpenses={handlePullRecurringFixedExpenses}
             onSaveRecurringRules={handleSaveRecurringRules}
             onBatchInsertRecurring={handleBatchInsertRecurring}
@@ -3840,6 +4122,12 @@ export default function App() {
             onToggleExcludedFromMonthCost={handleToggleExcludedFromMonthCost}
             onDeleteTransaction={handleDeleteTransaction}
             onDeleteInterTransfer={effectiveRole === 'master' ? handleDeleteInterTransfer : undefined}
+            onBulkEditTransactions={
+              effectiveRole === 'master' ? handleBulkEditTransactions : undefined
+            }
+            onBulkDeleteTransactions={
+              effectiveRole === 'master' ? handleBulkDeleteTransactions : undefined
+            }
             onNavigateToEdit={(targetTab, paymentFilter) => {
               if (paymentFilter) setSelectedPaymentFilter(paymentFilter);
               setActiveTab(targetTab);

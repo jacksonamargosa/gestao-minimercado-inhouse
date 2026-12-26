@@ -21,8 +21,10 @@ import {
 import {
   type BillEditScope,
   type BillOrPixEditPayload,
+  type BulkTransactionEditPayload,
   type ExpenseCategory,
   type FinanceTransaction,
+  type InterTransferEntry,
   type LocalFinanceDB,
   type PurchaseOriginFilter,
   type RecurringExpenseRule,
@@ -32,6 +34,7 @@ import {
   classifyTransactionFlow,
   computeCycleBillsBreakdown,
   createBillOrPixTransactions,
+  getActiveCards,
   getCategories,
   getLockedCyclesForBillEdit,
   getTransactionCategory,
@@ -51,6 +54,11 @@ import {
   getTodayISO,
   parseBRL,
 } from '../utils/format';
+
+import {
+  BulkDeleteTransactionsModal,
+  BulkEditTransactionsModal,
+} from './BulkMonthActionsModals';
 
 interface BoletosPixTabProps {
   db: LocalFinanceDB;
@@ -73,7 +81,23 @@ interface BoletosPixTabProps {
   ) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
-  onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
+  onBulkEditTransactions?: (
+    txs: FinanceTransaction[],
+    payload: BulkTransactionEditPayload,
+    competencia: string
+  ) => void;
+  onBulkDeleteTransactions: (
+    txs: FinanceTransaction[],
+    scope: 'single' | 'future',
+    options?: {
+      transfers?: InterTransferEntry[];
+      downloadJson?: boolean;
+      downloadCsv?: boolean;
+      competencia?: string;
+      filterLabel?: string;
+    }
+  ) => void;
+  bulkModeSignal?: number;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
   originFilter?: PurchaseOriginFilter;
   embedded?: boolean;
@@ -94,12 +118,15 @@ export function BoletosPixTab({
   onEditTransaction,
   onDeleteTransaction,
   onBulkMarkPaid,
+  onBulkEditTransactions,
   onBulkDeleteTransactions,
+  bulkModeSignal = 0,
   onNotify,
   originFilter = 'todos',
   embedded = false,
 }: BoletosPixTabProps) {
   const categories = useMemo(() => getCategories(db), [db]);
+  const activeCards = useMemo(() => getActiveCards(db), [db]);
   const cycleLocked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
     [db, selectedCompetencia]
@@ -172,11 +199,15 @@ export function BoletosPixTab({
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
   const [alertsExpanded, setAlertsExpanded] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkEditModalOpen, setBulkEditModalOpen] = useState(false);
   const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
+  const [bulkDeleteFilterLabel, setBulkDeleteFilterLabel] = useState<string | undefined>(undefined);
+  const handledBulkSignalRef = useRef<number>(bulkModeSignal);
 
   useEffect(() => {
     setAlertsExpanded(false);
     setSelectedIds(new Set());
+    setBulkEditModalOpen(false);
     setBulkDeleteModalOpen(false);
   }, [selectedCompetencia]);
 
@@ -354,12 +385,21 @@ export function BoletosPixTab({
     clearSelection();
   };
 
-  const handleConfirmBulkDelete = (scope: 'single' | 'future') => {
+  useEffect(() => {
+    if (bulkModeSignal > handledBulkSignalRef.current) {
+      handledBulkSignalRef.current = bulkModeSignal;
+      if (filteredBills.length > 0) {
+        setSelectedIds(new Set(filteredBills.map((tx) => tx.id)));
+      }
+    }
+  }, [bulkModeSignal, filteredBills]);
+
+  const handleConfirmBulkDelete = (
+    scope: 'single' | 'future',
+    options?: { downloadJson: boolean; downloadCsv: boolean }
+  ) => {
     if (cycleLocked) {
-      onNotify(
-        `O ciclo ${formatCompetenciaLong(selectedCompetencia)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo) antes de excluir.`,
-        'warning'
-      );
+      onNotify('Ciclo travado — Reabra o ciclo no perfil Master para alterar.', 'warning');
       setBulkDeleteModalOpen(false);
       return;
     }
@@ -367,7 +407,13 @@ export function BoletosPixTab({
       setBulkDeleteModalOpen(false);
       return;
     }
-    onBulkDeleteTransactions(selectedVisibleBills, scope);
+    onBulkDeleteTransactions(selectedVisibleBills, scope, {
+      downloadJson: options?.downloadJson,
+      downloadCsv: options?.downloadCsv,
+      competencia: selectedCompetencia,
+      filterLabel: bulkDeleteFilterLabel,
+    });
+    setBulkDeleteFilterLabel(undefined);
     clearSelection();
   };
 
@@ -1041,12 +1087,32 @@ export function BoletosPixTab({
                   {filteredBills.length === 1 ? '' : 'is'})
                 </span>
               </label>
-              {selectedSummary.count > 0 && (
-                <span className="text-[11px] font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
-                  {selectedSummary.count} selecionado(s) ·{' '}
-                  {formatMoney(selectedSummary.totalAmount, hideValues)}
-                </span>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedSummary.count > 0 && (
+                  <span className="text-[11px] font-bold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                    {selectedSummary.count} selecionado(s) ·{' '}
+                    {formatMoney(selectedSummary.totalAmount, hideValues)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={cycleLocked}
+                  title={
+                    cycleLocked
+                      ? 'Reabra o ciclo no perfil Master para alterar'
+                      : 'Limpar todos os lançamentos visíveis deste filtro/mês'
+                  }
+                  onClick={() => {
+                    setSelectedIds(new Set(filteredBills.map((tx) => tx.id)));
+                    setBulkDeleteFilterLabel(`Fixos/Pix · ${subFilter} · ${originFilter}`);
+                    setBulkDeleteModalOpen(true);
+                  }}
+                  className="min-h-[30px] px-2.5 rounded-lg border border-[#B91C1C]/35 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#B91C1C]/10 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {cycleLocked ? <Lock className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
+                  <span>Limpar este filtro/mês</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -1063,12 +1129,23 @@ export function BoletosPixTab({
                 {cycleLocked && (
                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B45309] dark:text-[#FBBF24]">
                     <Lock className="w-3.5 h-3.5" />
-                    Ciclo fechado (somente leitura)
+                    Reabra o ciclo no perfil Master para alterar
                   </span>
                 )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {onBulkEditTransactions && (
+                  <button
+                    type="button"
+                    disabled={cycleLocked}
+                    onClick={() => setBulkEditModalOpen(true)}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#0057B8] hover:bg-[#004696] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Editar em lote ({selectedSummary.count})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={cycleLocked || selectedSummary.unpaidCount === 0}
@@ -1084,11 +1161,14 @@ export function BoletosPixTab({
                 <button
                   type="button"
                   disabled={cycleLocked}
-                  onClick={() => setBulkDeleteModalOpen(true)}
+                  onClick={() => {
+                    setBulkDeleteFilterLabel(undefined);
+                    setBulkDeleteModalOpen(true);
+                  }}
                   className="min-h-[38px] px-3 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] dark:bg-[#EF4444] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Excluir ({selectedSummary.count})</span>
+                  <span>Excluir em lote ({selectedSummary.count})</span>
                 </button>
                 <button
                   type="button"
@@ -1296,109 +1376,40 @@ export function BoletosPixTab({
         </section>
       </div>
 
-      {/* Bulk Delete Confirmation Modal */}
-      {bulkDeleteModalOpen && selectedSummary.count > 0 && (
-        <div
-          className="fixed inset-0 z-[72] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirmar exclusão em bloco"
-          onClick={() => setBulkDeleteModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-md bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-5 space-y-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-                  <Trash2 className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444]" />
-                  <span>Excluir {selectedSummary.count} item(ns) em bloco?</span>
-                </h3>
-                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                  Ciclo {formatCompetenciaLong(selectedCompetencia)} · Soma total:{' '}
-                  <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                    {formatMoney(selectedSummary.totalAmount, hideValues)}
-                  </strong>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBulkDeleteModalOpen(false)}
-                aria-label="Fechar confirmação"
-                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#475569]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {/* Bulk Edit & Bulk Delete Modals (Boletos e Pix) */}
+      <BulkEditTransactionsModal
+        open={bulkEditModalOpen}
+        onClose={() => setBulkEditModalOpen(false)}
+        selectedTransactions={selectedVisibleBills}
+        competencia={selectedCompetencia}
+        categories={categories}
+        cards={activeCards}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={true}
+        onConfirm={(payload) => {
+          if (selectedVisibleBills.length > 0 && onBulkEditTransactions) {
+            onBulkEditTransactions(selectedVisibleBills, payload, selectedCompetencia);
+            clearSelection();
+          }
+        }}
+      />
 
-            {selectedSummary.recurringSeriesCount > 0 && (
-              <div className="p-3 rounded-xl bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15 border border-[#B45309]/35 dark:border-[#F59E0B]/35 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-1">
-                <p className="font-bold flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>
-                    Atenção: {selectedSummary.recurringSeriesCount} item(ns) recorrente(s) / em
-                    série na seleção
-                  </span>
-                </p>
-                <p className="opacity-95">
-                  Escolha <strong>"Excluir apenas neste mês"</strong> para manter a recorrência
-                  ativa nos meses futuros, ou{' '}
-                  <strong>"Excluir e encerrar recorrências futuras"</strong> para desativar também
-                  os próximos ciclos. Os registros salvos irão para a Lixeira em um único lote.
-                </p>
-              </div>
-            )}
-
-            <div className="max-h-40 overflow-y-auto rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] divide-y divide-[#E2E8F0] dark:divide-[#243044] text-xs">
-              {selectedVisibleBills.map((tx) => (
-                <div
-                  key={tx.id}
-                  className="px-3 py-2 flex items-center justify-between gap-2"
-                >
-                  <span className="truncate font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                    {tx.description}
-                    {tx.isRecurring ? ' (Recorrente)' : ''}
-                  </span>
-                  <span className="font-bold num-value text-[#475569] dark:text-[#94A3B8] shrink-0">
-                    {formatMoney(tx.amount, hideValues)}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="space-y-2">
-              <button
-                type="button"
-                disabled={cycleLocked}
-                onClick={() => handleConfirmBulkDelete('single')}
-                className="w-full min-h-[44px] rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-bold disabled:opacity-50"
-              >
-                {selectedSummary.recurringSeriesCount > 0
-                  ? `Excluir ${selectedSummary.count} item(ns) apenas neste mês`
-                  : `Confirmar exclusão de ${selectedSummary.count} item(ns)`}
-              </button>
-              {selectedSummary.recurringSeriesCount > 0 && (
-                <button
-                  type="button"
-                  disabled={cycleLocked}
-                  onClick={() => handleConfirmBulkDelete('future')}
-                  className="w-full min-h-[44px] rounded-xl border border-[#B91C1C]/45 text-[#B91C1C] dark:text-[#EF4444] text-xs font-bold hover:bg-[#B91C1C]/10 disabled:opacity-50"
-                >
-                  Excluir e encerrar recorrências (este e futuros)
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setBulkDeleteModalOpen(false)}
-                className="w-full min-h-[42px] rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8]"
-              >
-                Cancelar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <BulkDeleteTransactionsModal
+        open={bulkDeleteModalOpen}
+        onClose={() => {
+          setBulkDeleteModalOpen(false);
+          setBulkDeleteFilterLabel(undefined);
+        }}
+        db={db}
+        selectedTransactions={selectedVisibleBills}
+        competencia={selectedCompetencia}
+        filterLabel={bulkDeleteFilterLabel}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={true}
+        onConfirm={(scope, options) => handleConfirmBulkDelete(scope, options)}
+      />
 
       {/* Delete confirmation */}
       {confirmDeleteTx && (

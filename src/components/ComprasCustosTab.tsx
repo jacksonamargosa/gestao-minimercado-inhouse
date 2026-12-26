@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   CopyCheck,
@@ -11,8 +12,10 @@ import {
 import {
   type BillEditScope,
   type BillOrPixEditPayload,
+  type BulkTransactionEditPayload,
   type CardOrProjectionEditPayload,
   type FinanceTransaction,
+  type InterTransferEntry,
   type LocalFinanceDB,
   type MainTab,
   type OfficialPaymentFilter,
@@ -61,7 +64,8 @@ interface ComprasCustosTabProps {
   onRequestAddTransactions: (
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule,
-    successMessage?: string
+    successMessage?: string,
+    replaceTransactionIds?: string[]
   ) => void;
   onToggleChecked: (tx: FinanceTransaction) => void;
   onEditBillTransaction: (
@@ -77,7 +81,22 @@ interface ComprasCustosTabProps {
   onReconcileInvoice?: (invoiceId: string, itemIds: string[]) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
-  onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
+  onBulkEditTransactions?: (
+    txs: FinanceTransaction[],
+    payload: BulkTransactionEditPayload,
+    competencia: string
+  ) => void;
+  onBulkDeleteTransactions: (
+    txs: FinanceTransaction[],
+    scope: 'single' | 'future',
+    options?: {
+      transfers?: InterTransferEntry[];
+      downloadJson?: boolean;
+      downloadCsv?: boolean;
+      competencia?: string;
+      filterLabel?: string;
+    }
+  ) => void;
   onPullRecurringFixedExpenses?: (competencia: string) => void;
   onSaveRecurringRules?: (rules: RecurringExpenseRule[], logSummary?: string) => void;
   onBatchInsertRecurring?: (items: RecurringBatchItemPayload[]) => void;
@@ -119,6 +138,7 @@ export function ComprasCustosTab({
   onReconcileInvoice,
   onDeleteTransaction,
   onBulkMarkPaid,
+  onBulkEditTransactions,
   onBulkDeleteTransactions,
   onPullRecurringFixedExpenses,
   onSaveRecurringRules,
@@ -132,6 +152,7 @@ export function ComprasCustosTab({
   const isMaster = effectiveRole === 'master';
   const [originFilter, setOriginFilter] = useState<PurchaseOriginFilter>('todos');
   const [recurringLauncherOpen, setRecurringLauncherOpen] = useState(false);
+  const [bulkModeSignal, setBulkModeSignal] = useState(0);
   const categories = useMemo(() => getCategories(db), [db]);
   const effectiveFilter: OfficialPaymentFilter =
     !isMaster && selectedPaymentFilter === 'Boletos e Pix' ? 'Todos' : selectedPaymentFilter;
@@ -299,21 +320,51 @@ export function ComprasCustosTab({
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
                 <span>Importar fatura</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (cycleLocked) {
+                    onNotify('Ciclo travado — Reabra o ciclo no perfil Master para alterar.', 'warning');
+                    return;
+                  }
+                  setBulkModeSignal((n) => n + 1);
+                }}
+                title={
+                  cycleLocked
+                    ? 'Reabra o ciclo no perfil Master para alterar'
+                    : 'Selecionar, editar ou limpar lançamentos em lote neste mês'
+                }
+                className={`min-h-[40px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors ${
+                  cycleLocked
+                    ? 'bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#92400E] dark:text-[#FCD34D]'
+                    : 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/35 dark:border-[#3B82F6]/40 text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#0057B8]/18'
+                }`}
+              >
+                {cycleLocked ? (
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CheckSquare className="w-4 h-4 shrink-0" />
+                )}
+                <span>Ações em Lote do Mês</span>
+              </button>
             </div>
           )}
         </div>
 
-        {/* Quick Origin Filter Bar: Todos | Recorrentes | Parcelas k/N | Faturas Fechadas */}
+        {/* Quick Origin Filter Bar: Todos | Faturas Fechadas | Recorrentes | Manuais | Parcelas k/N | Saídas | Não saída */}
         <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex flex-wrap items-center gap-1.5">
           <span className="text-[11px] font-bold text-[#64748B] dark:text-[#94A3B8] mr-1">
-            Origem:
+            Filtro:
           </span>
           {(
             [
               { id: 'todos', label: 'Todos' },
-              ...(isMaster ? [{ id: 'recorrentes', label: 'Recorrentes' } as const] : []),
-              { id: 'parcelas', label: 'Parcelas k/N' },
               { id: 'faturas_fechadas', label: 'Faturas Fechadas' },
+              ...(isMaster ? [{ id: 'recorrentes', label: 'Recorrentes' } as const] : []),
+              { id: 'manuais', label: 'Manuais' },
+              { id: 'parcelas', label: 'Parcelas k/N' },
+              { id: 'saidas', label: 'Saídas' },
+              { id: 'nao_saida', label: 'Não saída' },
             ] as const
           ).map((opt) => {
             const active = originFilter === opt.id;
@@ -420,7 +471,9 @@ export function ComprasCustosTab({
           onEditTransaction={onEditBillTransaction}
           onDeleteTransaction={onDeleteTransaction}
           onBulkMarkPaid={onBulkMarkPaid}
+          onBulkEditTransactions={onBulkEditTransactions}
           onBulkDeleteTransactions={onBulkDeleteTransactions}
+          bulkModeSignal={bulkModeSignal}
           onNotify={onNotify}
         />
       ) : (
@@ -451,6 +504,9 @@ export function ComprasCustosTab({
             onLinkManualInvoiceMatches={onLinkManualInvoiceMatches}
             onBeforeBatchImportSnapshot={onBeforeBatchImportSnapshot}
             onDeleteTransaction={onDeleteTransaction}
+            onBulkEditTransactions={onBulkEditTransactions}
+            onBulkDeleteTransactions={onBulkDeleteTransactions}
+            bulkModeSignal={bulkModeSignal}
             onNavigateTab={onNavigateTab}
             onNotify={onNotify}
             openImportSignal={openImportSignal}
