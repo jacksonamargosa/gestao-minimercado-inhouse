@@ -750,12 +750,43 @@ export interface ExtractedInvoiceFilePayload {
   rawText: string;
   sourceFormat: 'pdf' | 'xlsx' | 'csv' | 'text';
   tableRows?: string[][];
+  resumoSheetTotalBRL?: number | null;
+  detectedSheets?: string[];
   isScannedPdfWarning?: boolean;
   rawLinesCount: number;
 }
 
+function extractTotalFromResumoSheet(rows: string[][]): number | null {
+  const flatLines: string[] = [];
+  for (const row of rows) {
+    const cleanCells = row.map((c) => String(c || '').trim()).filter(Boolean);
+    if (cleanCells.length === 0) continue;
+    flatLines.push(cleanCells.join(' ; '));
+    const joinedNorm = stripAccents(cleanCells.join(' ')).toLowerCase();
+    if (
+      /total\s*(?:da\s*)?fatura|total\s*impresso|valor\s*total|total\s*a\s*pagar|total\s*debitos|total\s*geral/.test(
+        joinedNorm
+      ) &&
+      !/pagamento\s*minimo|saldo\s*anterior/.test(joinedNorm)
+    ) {
+      for (let i = cleanCells.length - 1; i >= 0; i -= 1) {
+        const amt = extractAmountFromLine(cleanCells[i]);
+        if (amt && amt.amount > 0 && !amt.isNegative) {
+          return Number(amt.amount.toFixed(2));
+        }
+        const parsed = parseBRL(cleanCells[i]);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          return Number(parsed.toFixed(2));
+        }
+      }
+    }
+  }
+  return extractStatementTotalBRL(flatLines);
+}
+
 /**
  * Extracts structured rows (for XLSX/CSV) or visual text lines (for PDF/TXT),
+ * reading both Lancamentos and Resumo sheets when present in XLSX,
  * plus scanned-PDF detection when a PDF has no selectable text layer.
  */
 export async function extractInvoiceFilePayload(
@@ -786,27 +817,45 @@ export async function extractInvoiceFilePayload(
     const buffer = await file.arrayBuffer();
     const workbook = XLSX.read(buffer, { type: 'array' });
     const allLines: string[] = [];
-    const primaryTableRows: string[][] = [];
+    const sheetRowsMap = new Map<string, string[][]>();
 
-    for (let sIdx = 0; sIdx < workbook.SheetNames.length; sIdx += 1) {
-      const sheet = workbook.Sheets[workbook.SheetNames[sIdx]];
+    for (const sheetName of workbook.SheetNames) {
+      const sheet = workbook.Sheets[sheetName];
       const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false });
+      const parsedRows: string[][] = [];
       for (const row of rows) {
         if (!Array.isArray(row)) continue;
         const cells = row.map((cell) =>
           cell === null || cell === undefined ? '' : String(cell).trim()
         );
         if (cells.some(Boolean)) {
-          if (sIdx === 0) primaryTableRows.push(cells);
+          parsedRows.push(cells);
           allLines.push(cells.filter(Boolean).join(' ; '));
         }
       }
+      sheetRowsMap.set(sheetName, parsedRows);
     }
+
+    const normSheetNames = workbook.SheetNames.map((name) => ({
+      name,
+      norm: stripAccents(name).toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+    }));
+
+    const lancamentosSheet =
+      normSheetNames.find((s) => /lancament|itens|compras|despesas|extrato/.test(s.norm))?.name ||
+      workbook.SheetNames[0];
+    const resumoSheet = normSheetNames.find((s) => /resumo|totais|capa|fechamento/.test(s.norm))?.name;
+
+    const primaryTableRows = (lancamentosSheet ? sheetRowsMap.get(lancamentosSheet) : undefined) || [];
+    const resumoRows = resumoSheet ? sheetRowsMap.get(resumoSheet) || [] : [];
+    const resumoSheetTotalBRL = resumoRows.length > 0 ? extractTotalFromResumoSheet(resumoRows) : null;
 
     return {
       rawText: allLines.join('\n'),
       sourceFormat: 'xlsx',
       tableRows: primaryTableRows,
+      resumoSheetTotalBRL,
+      detectedSheets: workbook.SheetNames,
       rawLinesCount: allLines.length,
     };
   }
@@ -887,6 +936,8 @@ export function parseInvoiceStatement(
   options?: {
     sourceFormat?: 'pdf' | 'xlsx' | 'csv' | 'text';
     tableRows?: string[][];
+    resumoSheetTotalBRL?: number | null;
+    detectedSheets?: string[];
     isScannedPdfWarning?: boolean;
   }
 ): InvoiceParseResult {
@@ -896,7 +947,8 @@ export function parseInvoiceStatement(
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter((l) => l.length >= 2);
 
-  const statementTotalBRL = extractStatementTotalBRL(lines);
+  const resumoSheetTotalBRL = options?.resumoSheetTotalBRL ?? null;
+  const statementTotalBRL = resumoSheetTotalBRL ?? extractStatementTotalBRL(lines);
 
   let rawCurrentEntries: StructuredRowCandidate[] = [];
   const nextInvoiceReference: NextInvoiceReferenceItem[] = [];
@@ -1043,11 +1095,36 @@ export function parseInvoiceStatement(
     }
   }
 
+  const normalizeCardKey = (raw?: string) =>
+    stripAccents(raw || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+
+  const dateDiffDaysLocal = (isoA: string, isoB: string): number => {
+    const mA = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoA);
+    const mB = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoB);
+    if (!mA || !mB) return 999;
+    const tA = Date.UTC(Number(mA[1]), Number(mA[2]) - 1, Number(mA[3]));
+    const tB = Date.UTC(Number(mB[1]), Number(mB[2]) - 1, Number(mB[3]));
+    return Math.abs(Math.round((tA - tB) / 86400000));
+  };
+
+  // Manual card entries eligible for "Possível match manual" detection (never auto-overwritten)
+  const existingManualCardTxs = existingTransactions.filter(
+    (tx) =>
+      tx.kind === 'cartao' &&
+      (tx.source === 'manual' || tx.origemLancamento === 'manual') &&
+      tx.origemLancamento !== 'fatura_importada' &&
+      !tx.importOrigin
+  );
+  const usedManualMatchIds = new Set<string>();
+
   const batchSeenExactKeys = new Set<string>();
   const items: ParsedInvoiceItem[] = [];
 
   for (const entry of rawCurrentEntries) {
     const resolvedCard = entry.cardName || cardName;
+    const resolvedCardNorm = normalizeCardKey(resolvedCard);
     const antiDuplicateKey = buildExactAntiDuplicateKey({
       cardName: resolvedCard,
       purchaseDate: entry.purchaseDate,
@@ -1080,6 +1157,45 @@ export function parseInvoiceStatement(
       duplicateMatchSummary = 'Linha repetida com mesma chave (Cartão + Data + Valor + Parcela) nesta fatura';
     }
     batchSeenExactKeys.add(antiDuplicateKey);
+
+    // Check possible manual match on same card/cycle when not already an exact duplicate
+    let manualMatch: FinanceTransaction | undefined;
+    if (!isDuplicate && isDebitInvoiceCategory(entry.category)) {
+      const entryCents = Math.round(entry.amount * 100);
+      manualMatch = existingManualCardTxs.find((tx) => {
+        if (usedManualMatchIds.has(tx.id)) return false;
+        if (normalizeCardKey(tx.cardName) !== resolvedCardNorm) return false;
+        if (tx.competencia !== invoiceCompetencia) return false;
+        const txCents = Math.round(tx.amount * 100);
+        const centsDiff = Math.abs(txCents - entryCents);
+        if (centsDiff > 50) return false;
+        const dayDiff = dateDiffDaysLocal(entry.purchaseDate, tx.purchaseDate);
+        const txNormDesc = normalizeDescriptionForKey(tx.description);
+        const descSimilar =
+          txNormDesc === entry.normalizedDescription ||
+          (txNormDesc.length >= 5 &&
+            entry.normalizedDescription.length >= 5 &&
+            (txNormDesc.includes(entry.normalizedDescription) ||
+              entry.normalizedDescription.includes(txNormDesc)));
+        const sameInst =
+          tx.installmentNumber === entry.currentInstallment &&
+          tx.totalInstallments === entry.totalInstallments;
+        return dayDiff <= 3 || descSimilar || (centsDiff <= 5 && sameInst);
+      });
+      if (manualMatch) {
+        usedManualMatchIds.add(manualMatch.id);
+      }
+    }
+
+    const importClassification: ParsedInvoiceItem['importClassification'] = isDuplicate
+      ? 'ja_existe'
+      : manualMatch
+        ? 'possivel_match_manual'
+        : 'novo';
+
+    const manualMatchSummary = manualMatch
+      ? `Manual no app: ${manualMatch.description} · ${manualMatch.purchaseDate} · ${manualMatch.installmentNumber}/${manualMatch.totalInstallments} · R$ ${manualMatch.amount.toFixed(2).replace('.', ',')}`
+      : undefined;
 
     const isLastInstallment =
       entry.totalInstallments > 1 && entry.currentInstallment >= entry.totalInstallments;
@@ -1136,6 +1252,10 @@ export function parseInvoiceStatement(
       futureInstallmentsToCreate,
       existingFutureCount,
       nextInvoiceConfirmed,
+      importClassification,
+      manualMatchTxId: manualMatch?.id,
+      manualMatchSummary,
+      manualMatchResolution: manualMatch ? undefined : undefined,
       rawLine: entry.rawLine,
     });
   }
@@ -1152,13 +1272,24 @@ export function parseInvoiceStatement(
   } else {
     const debitCount = items.filter((i) => isDebitInvoiceCategory(i.category)).length;
     const sepCount = items.length - debitCount;
-    diagnosticsMessage = `${items.length} item(ns) lido(s) (${debitCount} débito(s), ${sepCount} separado(s) fora da soma) · Colunas: ${detectedColumns.join(', ') || 'Detecção automática'}`;
+    const manualMatchCount = items.filter(
+      (i) => i.importClassification === 'possivel_match_manual'
+    ).length;
+    const sheetInfo =
+      options?.detectedSheets && options.detectedSheets.length > 1
+        ? ` · Abas: ${options.detectedSheets.join(', ')}`
+        : '';
+    const matchInfo =
+      manualMatchCount > 0 ? ` · ${manualMatchCount} possível(is) match(es) manual(is)` : '';
+    diagnosticsMessage = `${items.length} item(ns) lido(s) (${debitCount} débito(s), ${sepCount} fora da soma${matchInfo})${sheetInfo}`;
   }
 
   return {
     items,
     nextInvoiceReference,
     statementTotalBRL,
+    resumoSheetTotalBRL,
+    detectedSheets: options?.detectedSheets,
     sectionUsed,
     discardedLinesCount,
     sourceFormat,

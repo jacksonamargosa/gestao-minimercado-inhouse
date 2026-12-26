@@ -195,7 +195,7 @@ export interface DuplicateConflictPair {
   invoiceOverlapSummary?: InvoiceOverlapSummary;
 }
 
-export type MainTab = 'balanco' | 'entradas' | 'compras_custos' | 'fechamento';
+export type MainTab = 'balanco' | 'entradas' | 'compras_custos' | 'extrato' | 'fechamento';
 export type DisplayMode = 'auto' | 'compact' | 'wide';
 
 export type ConferenceFilter = string;
@@ -261,6 +261,10 @@ export interface FinanceTransaction {
   totalInstallments: number; // 1..24
   isRecurring: boolean;
   recurringRuleId?: string;
+  serieRecorrenciaId?: string; // Vínculo explícito à série de recorrência (retrocompatível com recurringRuleId)
+  excecaoManual?: boolean; // Ajustado somente neste mês ("Ajustado neste mês")
+  excludedFromMonthCost?: boolean; // Toggle rápido "No custo do mês" (ativo/inativo)
+  origemLancamento?: 'manual' | 'fatura_importada' | 'recorrente';
   checked: boolean; // Pago / Conferido
   checkedAt?: string; // YYYY-MM-DD or ISO payment date
   urgentRestock?: boolean; // Reposição urgente / Ruptura
@@ -291,10 +295,13 @@ export interface RecurringExpenseRule {
   subcategory?: string;
   note?: string;
   amount: number;
+  valorPadrao?: number; // Valor de costume / padrão da série
   dayOfMonth: number; // 1..31
+  diaVencimentoPadrao?: number; // Dia habitual de vencimento
   startCompetencia: string; // YYYY-MM
   endCompetencia?: string; // YYYY-MM (inclusive, used when splitting future edits)
   active: boolean;
+  inMonthCostDefault?: boolean; // Toggle padrão "No custo do mês"
   skippedCompetencias?: string[];
 }
 
@@ -666,6 +673,10 @@ export interface ParsedInvoiceItem {
   duplicateReason?: DuplicateReason;
   duplicateMatchSummary?: string;
   forceImportDuplicate?: boolean; // "Importar mesmo assim" com registro na observação
+  importClassification?: 'novo' | 'ja_existe' | 'possivel_match_manual';
+  manualMatchTxId?: string;
+  manualMatchSummary?: string;
+  manualMatchResolution?: 'vincular' | 'manter_separado' | 'ignorar';
   futureInstallmentsToCreate: number; // New remaining installments (k+1..n) NOT already in DB
   existingFutureCount: number; // Future installments already present in DB
   nextInvoiceConfirmed: boolean; // Cross-checked against "Próxima fatura" section
@@ -676,6 +687,8 @@ export interface InvoiceParseResult {
   items: ParsedInvoiceItem[];
   nextInvoiceReference: NextInvoiceReferenceItem[];
   statementTotalBRL: number | null;
+  resumoSheetTotalBRL?: number | null;
+  detectedSheets?: string[];
   sectionUsed: string | null;
   discardedLinesCount: number;
   sourceFormat?: 'pdf' | 'xlsx' | 'csv' | 'text';

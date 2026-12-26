@@ -62,6 +62,8 @@ interface BoletosPixTabProps {
     successMessage?: string
   ) => void;
   onToggleChecked: (tx: FinanceTransaction) => void;
+  onToggleExcludedFromMonthCost?: (tx: FinanceTransaction) => void;
+  onOpenRecurringLauncher?: () => void;
   onEditTransaction: (
     tx: FinanceTransaction,
     updates: BillOrPixEditPayload,
@@ -85,6 +87,8 @@ export function BoletosPixTab({
   hideValues,
   onRequestAddTransactions,
   onToggleChecked,
+  onToggleExcludedFromMonthCost,
+  onOpenRecurringLauncher,
   onEditTransaction,
   onDeleteTransaction,
   onBulkMarkPaid,
@@ -441,11 +445,10 @@ export function BoletosPixTab({
     }
 
     const effectiveDate = editDueDate.trim() || editingTx.dueDate || editingTx.purchaseDate;
-    const locked = getLockedCyclesForBillEdit(db, editingTx, chosenScope, effectiveDate);
-    if (locked.length > 0) {
-      const formatted = locked.map((c) => formatCompetenciaLong(c)).join(', ');
+    const currentCycleIsLocked = isCycleLocked(db, editingTx.competencia);
+    if (currentCycleIsLocked) {
       onNotify(
-        `Ciclo(s) fechado(s) impedem esta alteração: ${formatted}. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
+        `O ciclo ${formatCompetenciaLong(editingTx.competencia)} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
         'warning'
       );
       return;
@@ -733,10 +736,22 @@ export function BoletosPixTab({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Form: Novo Boleto ou Pix */}
         <section className="lg:col-span-5 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
-          <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-            <Receipt className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-            <span>Novo Boleto ou Pix</span>
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+              <Receipt className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
+              <span>Novo Boleto ou Pix</span>
+            </h2>
+            {onOpenRecurringLauncher && (
+              <button
+                type="button"
+                onClick={onOpenRecurringLauncher}
+                className="min-h-[34px] px-3 rounded-xl bg-[#047857]/10 dark:bg-[#10B981]/15 border border-[#047857]/35 dark:border-[#10B981]/40 text-[11px] font-bold text-[#047857] dark:text-[#34D399] inline-flex items-center gap-1.5 hover:bg-[#047857]/20 transition-colors"
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>Lançar Recorrentes do Mês</span>
+              </button>
+            )}
+          </div>
 
           <form onSubmit={handleSubmitBillOrPix} className="space-y-3">
             {/* Type Selector: Boleto | Pix */}
@@ -1095,6 +1110,16 @@ export function BoletosPixTab({
                               Projetado
                             </span>
                           )}
+                          {tx.excecaoManual && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC]">
+                              Ajustado neste mês
+                            </span>
+                          )}
+                          {tx.excludedFromMonthCost && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#64748B] dark:text-[#94A3B8]">
+                              Fora do custo do mês
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                           {tx.boletoPixType || tx.paymentMethod}
@@ -1117,9 +1142,30 @@ export function BoletosPixTab({
                     </div>
 
                     <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap pl-8 sm:pl-0">
-                      <span className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      <span
+                        className={`text-sm font-extrabold num-value ${
+                          tx.excludedFromMonthCost
+                            ? 'line-through text-[#94A3B8]'
+                            : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                        }`}
+                      >
                         {formatMoney(tx.amount, hideValues)}
                       </span>
+                      {onToggleExcludedFromMonthCost && (
+                        <button
+                          type="button"
+                          disabled={cycleLocked}
+                          onClick={() => onToggleExcludedFromMonthCost(tx)}
+                          title="Define se este lançamento entra na soma do custo do mês"
+                          className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors disabled:opacity-45 ${
+                            tx.excludedFromMonthCost
+                              ? 'border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#64748B]'
+                              : 'border-[#047857]/30 bg-[#047857]/8 text-[#047857] dark:text-[#34D399]'
+                          }`}
+                        >
+                          {tx.excludedFromMonthCost ? 'Fora do custo' : 'No custo'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={cycleLocked}
@@ -1131,7 +1177,13 @@ export function BoletosPixTab({
                         }`}
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>{tx.checked ? 'Pago' : 'Marcar como Pago'}</span>
+                        <span>
+                          {tx.checked
+                            ? 'Pago'
+                            : tx.projectedStatus === 'Previsto'
+                              ? 'Confirmar / Pago'
+                              : 'Marcar Pago'}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -1584,23 +1636,38 @@ export function BoletosPixTab({
                 </div>
               )}
 
-              {/* Closed-Cycle Lock Warning */}
-              {lockedCyclesForEdit.length > 0 && (
-                <div className="p-3 rounded-xl border border-[#B91C1C]/35 bg-[#B91C1C]/8 flex items-start gap-2 text-xs text-[#B91C1C] dark:text-[#F87171]">
-                  <Lock className="w-4 h-4 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <p className="font-bold">Alteração bloqueada por ciclo fechado</p>
-                    <p>
-                      Ciclo(s) fechado(s):{' '}
-                      <strong>
-                        {lockedCyclesForEdit.map((c) => formatCompetenciaLong(c)).join(', ')}
-                      </strong>
-                      . Reabra o ciclo com motivo em <strong>Fechamento → Reabrir para ajuste</strong>{' '}
-                      antes de salvar.
-                    </p>
+              {/* Closed-Cycle Preservation Notice (blocks ONLY if current cycle itself is locked) */}
+              {lockedCyclesForEdit.length > 0 && (() => {
+                const currentIsLocked = isCycleLocked(db, editingTx.competencia);
+                return currentIsLocked ? (
+                  <div className="p-3 rounded-xl border border-[#B91C1C]/35 bg-[#B91C1C]/8 flex items-start gap-2 text-xs text-[#B91C1C] dark:text-[#F87171]">
+                    <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-bold">Alteração bloqueada por ciclo fechado</p>
+                      <p>
+                        O ciclo atual <strong>{formatCompetenciaLong(editingTx.competencia)}</strong>{' '}
+                        está travado. Reabra com motivo em{' '}
+                        <strong>Fechamento → Reabrir para ajuste</strong> antes de salvar.
+                      </p>
+                    </div>
                   </div>
-                </div>
-              )}
+                ) : (
+                  <div className="p-3 rounded-xl border border-[#B45309]/35 bg-[#FEF3C7]/60 dark:bg-[#F59E0B]/15 flex items-start gap-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                    <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-bold">Ciclos travados serão preservados automaticamente</p>
+                      <p>
+                        A alteração será aplicada apenas aos ciclos abertos/futuros. Ciclos travados
+                        intactos:{' '}
+                        <strong>
+                          {lockedCyclesForEdit.map((c) => formatCompetenciaLong(c)).join(', ')}
+                        </strong>
+                        .
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
                 <button
@@ -1612,7 +1679,10 @@ export function BoletosPixTab({
                 </button>
                 <button
                   type="submit"
-                  disabled={(editingIsSeries && !editScope) || lockedCyclesForEdit.length > 0}
+                  disabled={
+                    (editingIsSeries && !editScope) ||
+                    isCycleLocked(db, editingTx.competencia)
+                  }
                   className="min-h-[42px] px-5 rounded-xl bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   Salvar alterações

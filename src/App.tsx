@@ -14,6 +14,7 @@ import {
   Loader2,
   Menu,
   Moon,
+  ReceiptText,
   RefreshCw,
   Search,
   Settings,
@@ -103,11 +104,14 @@ import {
   normalizeReconciliationToleranceBRL,
   reconcileInvoiceWithInstallments,
   saveLocalDB,
+  type ManualInvoiceLinkPatch,
 } from './storage/localDb';
 import { SignedOutScreen } from './components/SignedOutScreen';
 import { FluxoCaixaTab } from './components/FluxoCaixaTab';
 import { ComprasCustosTab } from './components/ComprasCustosTab';
+import { ExtratoTab } from './components/ExtratoTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
+import type { RecurringBatchItemPayload } from './components/RecurringBatchLauncher';
 import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
 import { DuplicateConflictModal, TransferDuplicateModal } from './components/DuplicateConflictModal';
 import { GlobalFinanceSearch } from './components/GlobalFinanceSearch';
@@ -120,7 +124,10 @@ import { QuickActionFab, type QuickCaptureMode } from './components/QuickActionF
 import { QuickCaptureModal, type QuickCapturePreset } from './components/QuickCaptureModal';
 import { APP_BUILD_TIME_BR, APP_VERSION } from './utils/appVersion';
 import { loadDBFromIndexedDB } from './storage/indexedDbMirror';
-import { downloadDatedExcelBackup } from './utils/backupWorkbook';
+import {
+  downloadDatedExcelBackup,
+  savePreRefactorSnapshotLocal,
+} from './utils/backupWorkbook';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -157,10 +164,17 @@ const BASE_TABS: Array<{
   },
   {
     id: 'compras_custos',
-    label: 'Compras / Custos',
-    userLabel: 'Cartões',
-    shortLabel: 'Compras',
+    label: 'Saídas',
+    userLabel: 'Saídas',
+    shortLabel: 'Saídas',
     icon: CreditCard,
+  },
+  {
+    id: 'extrato',
+    label: 'Extrato',
+    userLabel: 'Extrato',
+    shortLabel: 'Extrato',
+    icon: ReceiptText,
   },
   {
     id: 'fechamento',
@@ -286,7 +300,7 @@ export default function App() {
     };
   }, []);
 
-  // Navigation & UI state (4 intuitive tabs: Balanço, Entradas, Compras / Custos, Fechamento)
+  // Navigation & UI state (5 tabs: Balanço, Entradas, Saídas, Extrato, Fechamento)
   const [activeTab, setActiveTab] = useState<MainTab>('balanco');
   const [selectedCompetencia, setSelectedCompetencia] = useState<string>(getCurrentCompetencia);
   const [selectedPaymentFilter, setSelectedPaymentFilter] = useState<OfficialPaymentFilter>('Todos');
@@ -430,6 +444,19 @@ export default function App() {
       }
     }
   }, [effectiveRole, activeTab, selectedPaymentFilter, auditDrawerOpen]);
+
+  // Global Ctrl+K / Cmd+K shortcut for Instant Global Search (Master)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (effectiveRole !== 'master') return;
+        e.preventDefault();
+        setGlobalSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [effectiveRole]);
 
   // Non-destructive auto-provision + initial read from Google Sheets when token is ready
   useEffect(() => {
@@ -1062,6 +1089,11 @@ export default function App() {
       }
       const info = await ensureDriveSpreadsheet(token, dbRef.current.sheetsMeta.spreadsheetId);
       const nowIso = new Date().toISOString();
+      // Safety snapshot before batch overwrite import
+      savePreRefactorSnapshotLocal(
+        dbRef.current,
+        'Pré-importação Google Sheets (Sobrescrever App)'
+      );
       const { mergedDb, importedCounts, preservedLockedConflicts } = await pullFromGoogleSheets(
         token,
         info.spreadsheetId,
@@ -2390,16 +2422,20 @@ export default function App() {
 
     const scopeLabel =
       scope === 'future'
-        ? 'Deste mês em diante'
+        ? 'Este e os próximos meses'
         : scope === 'all'
-          ? 'Todos os meses'
+          ? 'Todas as ocorrências'
           : 'Apenas este mês';
+    const preservedNote =
+      result.preservedLockedCycles.length > 0
+        ? ` · ${result.preservedLockedCycles.length} ciclo(s) travado(s) preservado(s): ${result.preservedLockedCycles.join(', ')}`
+        : '';
 
     let nextDb = appendAuditLog(
       result.nextDb,
       actor,
       `Editou Boleto/Pix (${scopeLabel})`,
-      `${updates.description} — R$ ${updates.amount.toFixed(2)}`
+      `${updates.description} — R$ ${updates.amount.toFixed(2)}${preservedNote}`
     );
     nextDb = enqueuePendingSync(nextDb, 'tx', `${updates.description} (${scopeLabel})`);
     if (result.ruleChanged) {
@@ -2413,11 +2449,186 @@ export default function App() {
 
     notify(
       scope === 'single'
-        ? `"${updates.description}" atualizado para este mês e enfileirado para sincronização.`
+        ? `"${updates.description}" atualizado apenas neste mês (ajustado manualmente).`
         : scope === 'future'
-          ? `"${updates.description}" atualizado deste mês em diante (${result.updatedCount} registro(s)) e enfileirado para sincronização.`
-          : `"${updates.description}" atualizado em todos os meses (${result.updatedCount} registro(s)) e enfileirado para sincronização.`
+          ? `"${updates.description}" atualizado deste mês em diante (${result.updatedCount} registro(s))${
+              result.preservedLockedCycles.length > 0
+                ? ` · ${result.preservedLockedCycles.length} ciclo(s) travado(s) preservado(s)`
+                : ''
+            }.`
+          : `"${updates.description}" atualizado em todas as ocorrências abertas (${result.updatedCount} registro(s))${
+              result.preservedLockedCycles.length > 0
+                ? ` · ${result.preservedLockedCycles.length} ciclo(s) travado(s) preservado(s)`
+                : ''
+            }.`
     );
+  };
+
+  const handleCaptureSafetySnapshot = useCallback(
+    (reason: string) => {
+      const actor = session?.email || 'master';
+      const meta = savePreRefactorSnapshotLocal(dbRef.current, reason);
+      setDb((prev) =>
+        appendAuditLog(
+          prev,
+          actor,
+          'Snapshot local de segurança salvo',
+          `${reason} · ${meta.transactionsCount} saídas, ${meta.transfersCount} entradas, ${meta.historicoCount} ciclos`
+        )
+      );
+    },
+    [session?.email]
+  );
+
+  const handleSaveRecurringRules = (rules: RecurringExpenseRule[], logSummary?: string) => {
+    if (accessStatus.role !== 'master') return;
+    const actor = session?.email || 'master';
+    let nextDb: LocalFinanceDB = {
+      ...dbRef.current,
+      recurringRules: rules,
+    };
+    if (logSummary) {
+      nextDb = appendAuditLog(nextDb, actor, 'Catálogo de Recorrentes atualizado', logSummary);
+    }
+    nextDb = enqueuePendingSync(nextDb, 'other', logSummary || 'Recorrentes atualizados');
+    setDb(nextDb);
+    if (isOnline) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
+  };
+
+  const handleBatchInsertRecurring = (items: RecurringBatchItemPayload[]) => {
+    if (accessStatus.role !== 'master' || items.length === 0) return;
+    if (isCycleLocked(dbRef.current, selectedCompetencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está travado. Reabra no Fechamento antes de lançar recorrentes.`,
+        'warning'
+      );
+      return;
+    }
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    const newTxs: FinanceTransaction[] = items.map((item) => ({
+      id: generateId('FIX'),
+      groupId: generateId('GRP'),
+      kind: 'fixo',
+      description: item.description,
+      purchaseDate: item.dueDate,
+      dueDate: item.dueDate,
+      competencia: selectedCompetencia,
+      paymentMethod: item.paymentMethod,
+      boletoPixType: item.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix',
+      category: item.category,
+      subcategory: item.subcategory,
+      amount: Number(item.amount.toFixed(2)),
+      totalPurchaseAmount: Number(item.amount.toFixed(2)),
+      paidAmount: 0,
+      installmentNumber: 1,
+      totalInstallments: 1,
+      isRecurring: true,
+      recurringRuleId: item.ruleId,
+      serieRecorrenciaId: item.ruleId,
+      origemLancamento: 'recorrente',
+      excludedFromMonthCost: item.excludedFromMonthCost,
+      projectedStatus: 'Previsto',
+      checked: false,
+      source: 'recurring',
+      createdAt: nowIso,
+      createdBy: actor,
+    }));
+
+    handleAddTransactions(newTxs);
+    const totalCounted = newTxs
+      .filter((t) => !t.excludedFromMonthCost)
+      .reduce((s, t) => s + t.amount, 0);
+    notify(
+      `${newTxs.length} conta(s) fixa(s) lançada(s) em ${formatCompetenciaLong(
+        selectedCompetencia
+      )} como "Em aberto" (${formatMoney(totalCounted, hideValues)} no custo do mês).`
+    );
+  };
+
+  const handleToggleExcludedFromMonthCost = (tx: FinanceTransaction) => {
+    if (isCycleLocked(dbRef.current, tx.competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(tx.competencia)} está travado. Reabra no Fechamento para alterar.`,
+        'warning'
+      );
+      return;
+    }
+    const actor = session?.email || 'master';
+    const nextExcluded = !tx.excludedFromMonthCost;
+    setDb((prev) => {
+      if (tx.id.startsWith('VIRTUAL-')) {
+        const materialized: FinanceTransaction = {
+          ...tx,
+          id: generateId('FIX'),
+          excludedFromMonthCost: nextExcluded,
+          excecaoManual: true,
+          createdBy: actor,
+        };
+        return enqueuePendingSync(
+          appendAuditLog(
+            { ...prev, transactions: [...prev.transactions, materialized] },
+            actor,
+            nextExcluded ? 'Removido do custo do mês' : 'Incluído no custo do mês',
+            tx.description
+          ),
+          'tx',
+          tx.description
+        );
+      }
+      return enqueuePendingSync(
+        appendAuditLog(
+          {
+            ...prev,
+            transactions: prev.transactions.map((item) =>
+              item.id === tx.id ? { ...item, excludedFromMonthCost: nextExcluded } : item
+            ),
+          },
+          actor,
+          nextExcluded ? 'Removido do custo do mês' : 'Incluído no custo do mês',
+          tx.description
+        ),
+        'tx',
+        tx.description
+      );
+    });
+    notify(
+      nextExcluded
+        ? `"${tx.description}" marcado como fora do custo do mês.`
+        : `"${tx.description}" incluído novamente no custo do mês.`
+    );
+  };
+
+  const handleLinkManualInvoiceMatches = (patches: ManualInvoiceLinkPatch[]) => {
+    if (accessStatus.role !== 'master' || patches.length === 0) return;
+    const actor = session?.email || 'master';
+    const patchMap = new Map(patches.map((p) => [p.txId, p]));
+    setDb((prev) => {
+      const nextTransactions = prev.transactions.map((tx) => {
+        const patch = patchMap.get(tx.id);
+        if (!patch) return tx;
+        return {
+          ...tx,
+          antiDuplicateKey: patch.antiDuplicateKey || tx.antiDuplicateKey,
+          invoiceDueDate: patch.invoiceDueDate || tx.invoiceDueDate,
+          importOrigin: patch.importOrigin || tx.importOrigin,
+          origemLancamento: 'fatura_importada' as const,
+          note: tx.note ? `${tx.note} · ${patch.noteAppend}` : patch.noteAppend,
+        };
+      });
+      return enqueuePendingSync(
+        appendAuditLog(
+          { ...prev, transactions: nextTransactions },
+          actor,
+          'Lançamentos manuais vinculados à fatura importada',
+          `${patches.length} lançamento(s) reconciliado(s) sem duplicidade`
+        ),
+        'tx',
+        `Vínculo fatura (${patches.length} itens)`
+      );
+    });
   };
 
   const handleEditCardOrProjection = (
@@ -3148,6 +3359,17 @@ export default function App() {
               variant="header-mobile"
               onInstalled={() => notify('App InHouse instalado com sucesso!')}
             />
+            {effectiveRole === 'master' && (
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+                title="Busca Global Instantânea (Ctrl+K)"
+                aria-label="Abrir Busca Global Instantânea"
+              >
+                <Search className="w-5 h-5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -3169,6 +3391,16 @@ export default function App() {
               aria-label="Abrir configurações"
             >
               <Settings className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+              title="Menu da conta"
+              aria-label="Abrir menu da conta"
+            >
+              <Menu className="w-5 h-5" />
             </button>
           </div>
         </div>
@@ -3274,8 +3506,8 @@ export default function App() {
                 type="button"
                 onClick={() => setGlobalSearchOpen(true)}
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] hover:text-[#0057B8] dark:hover:text-[#3B82F6] transition-colors shrink-0"
-                title="Buscador Global (entradas, faturas, parcelas e recorrentes)"
-                aria-label="Abrir Buscador Global"
+                title="Busca Global Instantânea (Ctrl+K)"
+                aria-label="Abrir Busca Global Instantânea"
               >
                 <Search className="w-[18px] h-[18px]" />
               </button>
@@ -3533,7 +3765,7 @@ export default function App() {
           />
         )}
 
-        {/* Aba 3 — Compras / Custos (Cartões 1/N + Fixos/Pix com filtros e importador PDF/XLSX/CSV) */}
+        {/* Aba 3 — Saídas (Cartões 1/N + Contas Fixas/Pix em lote com cascata 3 escopos e importador PDF/XLSX/CSV) */}
         {activeTab === 'compras_custos' && (
           <ComprasCustosTab
             db={db}
@@ -3558,12 +3790,37 @@ export default function App() {
             onBulkMarkPaid={handleBulkMarkBillsPaid}
             onBulkDeleteTransactions={handleBulkDeleteBills}
             onPullRecurringFixedExpenses={handlePullRecurringFixedExpenses}
+            onSaveRecurringRules={handleSaveRecurringRules}
+            onBatchInsertRecurring={handleBatchInsertRecurring}
+            onToggleExcludedFromMonthCost={handleToggleExcludedFromMonthCost}
+            onLinkManualInvoiceMatches={handleLinkManualInvoiceMatches}
+            onBeforeBatchImportSnapshot={handleCaptureSafetySnapshot}
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
         )}
 
-        {/* Aba 4 — Fechamento (Exclusivo Master: Conferência App vs Planilha, Trava, Backup e WhatsApp Evandro) */}
+        {/* Aba 4 — Extrato (Timeline diária consolidada de Entradas + Saídas) */}
+        {activeTab === 'extrato' && (
+          <ExtratoTab
+            db={db}
+            effectiveRole={effectiveRole}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={setSelectedCompetencia}
+            hideValues={hideValues}
+            onToggleChecked={handleToggleChecked}
+            onToggleExcludedFromMonthCost={handleToggleExcludedFromMonthCost}
+            onDeleteTransaction={handleDeleteTransaction}
+            onDeleteInterTransfer={effectiveRole === 'master' ? handleDeleteInterTransfer : undefined}
+            onNavigateToEdit={(targetTab, paymentFilter) => {
+              if (paymentFilter) setSelectedPaymentFilter(paymentFilter);
+              setActiveTab(targetTab);
+            }}
+            onNotify={notify}
+          />
+        )}
+
+        {/* Aba 5 — Fechamento (Exclusivo Master: Conferência App vs Planilha, Trava, Backup e WhatsApp Evandro) */}
         {activeTab === 'fechamento' && effectiveRole === 'master' && (
           <FechamentoConfigTab
             db={db}
@@ -3614,7 +3871,7 @@ export default function App() {
 
       {/* Floating "+" Quick Action FAB — Master: Manual/Foto/Áudio/Importar fatura; Evandro: Cartão e Comprovante */}
       <QuickActionFab
-        visible={activeTab === 'balanco' || activeTab === 'compras_custos'}
+        visible={activeTab === 'balanco' || activeTab === 'compras_custos' || activeTab === 'extrato'}
         disabled={isCycleLocked(db, selectedCompetencia)}
         effectiveRole={effectiveRole}
         onImportInvoice={effectiveRole === 'master' ? handleQuickImportInvoice : undefined}
@@ -3642,7 +3899,7 @@ export default function App() {
         onNotify={notify}
       />
 
-      {/* FIXED Mobile Bottom Bar — Thumb-zone navigation (Master: 5 slots; Usuário/Evandro: 3 slots) */}
+      {/* FIXED Mobile Bottom Bar — 5 symmetrical tabs (Master: Balanço | Entradas | Saídas | Extrato | Fechar; Usuário: Teto | Saídas | Extrato) */}
       <nav
         aria-label="Navegação inferior"
         className={`print:hidden ${
@@ -3697,7 +3954,22 @@ export default function App() {
           >
             <CreditCard className="w-5 h-5" />
             <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              {effectiveRole === 'master' ? 'Compras' : 'Cartões'}
+              Saídas
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('extrato')}
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              activeTab === 'extrato'
+                ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                : 'text-[#475569] dark:text-[#94A3B8]'
+            }`}
+          >
+            <ReceiptText className="w-5 h-5" />
+            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+              Extrato
             </span>
           </button>
 
@@ -3717,20 +3989,6 @@ export default function App() {
               </span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(true)}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              mobileMenuOpen
-                ? 'text-[#0057B8] dark:text-[#3B82F6]'
-                : 'text-[#475569] dark:text-[#94A3B8]'
-            }`}
-            aria-label="Abrir menu da conta e opções"
-          >
-            <Menu className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">Menu</span>
-          </button>
         </div>
       </nav>
 
@@ -3870,6 +4128,7 @@ export default function App() {
           onMigrateAndSaveCategories={handleMigrateAndSaveCategories}
           onSaveMonthlyTemplates={handleSaveMonthlyTemplates}
           onImportBackupJSON={handleImportBackupJSON}
+          onCaptureSafetySnapshot={handleCaptureSafetySnapshot}
           onLogout={handleLogout}
           onNotify={notify}
         />

@@ -486,3 +486,103 @@ export function exportCleanCardInvoiceCSV(
 
   return { filename };
 }
+
+export const SAFETY_SNAPSHOT_STORAGE_KEY = 'inhouse_safety_snapshot_v1';
+
+export interface SafetySnapshotMeta {
+  createdAt: string;
+  reason: string;
+  transactionsCount: number;
+  transfersCount: number;
+  historicoCount: number;
+}
+
+/**
+ * Captures a local safety snapshot before structural migrations or batch invoice imports.
+ */
+export function savePreRefactorSnapshotLocal(
+  db: LocalFinanceDB,
+  reason: string
+): SafetySnapshotMeta {
+  const meta: SafetySnapshotMeta = {
+    createdAt: new Date().toISOString(),
+    reason,
+    transactionsCount: db.transactions?.length || 0,
+    transfersCount: db.interTransfers?.length || 0,
+    historicoCount: Object.keys(db.historicoFechamento || {}).length,
+  };
+  try {
+    const payload = JSON.stringify({ meta, db });
+    window.localStorage.setItem(SAFETY_SNAPSHOT_STORAGE_KEY, payload);
+  } catch {
+    // Storage quota fallback: still return metadata so audit log records the event
+  }
+  return meta;
+}
+
+export function getLatestSafetySnapshotMeta(): SafetySnapshotMeta | null {
+  try {
+    const raw = window.localStorage.getItem(SAFETY_SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { meta?: SafetySnapshotMeta };
+    return parsed?.meta || null;
+  } catch {
+    return null;
+  }
+}
+
+export function downloadSafetySnapshotJson(
+  db: LocalFinanceDB,
+  label = 'snapshot-seguranca'
+): { filename: string } {
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  const filename = `inhouse-${label}-${stamp}.json`;
+  const payload = JSON.stringify(
+    {
+      exportedAt: new Date().toISOString(),
+      appVersion: APP_VERSION,
+      buildTime: APP_BUILD_TIME_BR,
+      reason: label,
+      db,
+    },
+    null,
+    2
+  );
+  const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return { filename };
+}
+
+export function downloadSafetySnapshotCsv(
+  db: LocalFinanceDB,
+  label = 'snapshot-lancamentos'
+): { filename: string } {
+  const structured = buildStructuredBackupTabsData(db);
+  const rows = [
+    ...structured.lancamentosSaidas.map((row) =>
+      row.map((cell) => escapeCsvField(String(cell ?? ''))).join(';')
+    ),
+  ];
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  const filename = `inhouse-${label}-${stamp}.csv`;
+  const blob = new Blob([`\uFEFF${rows.join('\n')}`], {
+    type: 'text/csv;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return { filename };
+}
+

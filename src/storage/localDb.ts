@@ -1561,19 +1561,32 @@ export function createBillOrPixTransactions(params: {
  * - Never duplicates future installments that already exist in Lancamentos_Contas or earlier in the same batch.
  * - Requires explicit forceDuplicateIds set to import items flagged as duplicate.
  */
+export interface ManualInvoiceLinkPatch {
+  txId: string;
+  antiDuplicateKey: string;
+  invoiceDueDate?: string;
+  importOrigin: 'PDF' | 'XLSX' | 'CSV' | 'Manual';
+  noteAppend: string;
+}
+
 export function buildTransactionsFromImportedInvoice(
   items: ParsedInvoiceItem[],
   existingTransactions: FinanceTransaction[],
   includeCurrentStatementLine: boolean,
   createdBy?: string,
   forceDuplicateIds?: Set<string>,
-  importOrigin: 'PDF' | 'XLSX' | 'CSV' | 'Manual' = 'PDF'
+  importOrigin: 'PDF' | 'XLSX' | 'CSV' | 'Manual' = 'PDF',
+  lockedCompetencias?: Set<string>
 ): {
   transactions: FinanceTransaction[];
   skippedDuplicates: number;
   projectedFutureCount: number;
+  manualLinksToApply: ManualInvoiceLinkPatch[];
+  skippedLockedFutureCycles: string[];
 } {
   const created: FinanceTransaction[] = [];
+  const manualLinksToApply: ManualInvoiceLinkPatch[] = [];
+  const skippedLockedSet = new Set<string>();
   const workingPool: FinanceTransaction[] = [...existingTransactions];
   const existingExactKeys = new Set(workingPool.map((tx) => getTransactionAntiDuplicateKey(tx)));
   let skippedDuplicates = 0;
@@ -1582,6 +1595,23 @@ export function buildTransactionsFromImportedInvoice(
 
   for (const item of items) {
     if (!item.selected) continue;
+
+    // Never auto-overwrite or silently duplicate manual matches — require explicit user resolution
+    if (item.importClassification === 'possivel_match_manual') {
+      if (!item.manualMatchResolution || item.manualMatchResolution === 'ignorar') {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (item.manualMatchResolution === 'vincular' && item.manualMatchTxId) {
+        manualLinksToApply.push({
+          txId: item.manualMatchTxId,
+          antiDuplicateKey: item.antiDuplicateKey,
+          invoiceDueDate: item.dueDate,
+          importOrigin,
+          noteAppend: `Vinculado à fatura (${importOrigin} · ${item.invoiceCompetencia})`,
+        });
+      }
+    }
 
     // Never import non-debit items (credits/discounts/saldo anterior) unless explicitly selected
     const isForced = Boolean(item.forceImportDuplicate || forceDuplicateIds?.has(item.tempId));
@@ -1595,9 +1625,15 @@ export function buildTransactionsFromImportedInvoice(
       (item.installmentAmount * item.totalInstallments).toFixed(2)
     );
 
-    const startIdx = includeCurrentStatementLine
-      ? item.currentInstallment
-      : item.currentInstallment + 1;
+    const linkedExistingCurrent =
+      item.importClassification === 'possivel_match_manual' &&
+      item.manualMatchResolution === 'vincular' &&
+      Boolean(item.manualMatchTxId);
+
+    const startIdx =
+      includeCurrentStatementLine && !linkedExistingCurrent
+        ? item.currentInstallment
+        : item.currentInstallment + 1;
 
     const statementType: FinanceTransaction['statementType'] =
       item.category === 'credito_pagamento' || item.category === 'desconto'
@@ -1608,11 +1644,16 @@ export function buildTransactionsFromImportedInvoice(
             ? 'Encargo'
             : 'Debito';
 
-    // If k === n (last installment) and includeCurrentStatementLine is false, loop runs 0 times
+    // If k === n (last installment) and includeCurrentStatementLine is false (or linked), loop runs 0 times
     for (let k = startIdx; k <= item.totalInstallments; k += 1) {
       const monthOffset = k - item.currentInstallment;
       const competencia = addMonthsToCompetencia(item.invoiceCompetencia, monthOffset);
       const isFuture = k > item.currentInstallment;
+
+      if (isFuture && lockedCompetencias?.has(competencia)) {
+        skippedLockedSet.add(competencia);
+        continue;
+      }
 
       const exactKey = buildExactAntiDuplicateKey({
         cardName: item.cardName,
@@ -1685,6 +1726,7 @@ export function buildTransactionsFromImportedInvoice(
         isRecurring: false,
         checked: false,
         projectedStatus: isFuture ? 'Previsto' : 'Realizado',
+        origemLancamento: 'fatura_importada',
         createdBy,
         source: 'import',
         importOrigin,
@@ -1701,7 +1743,13 @@ export function buildTransactionsFromImportedInvoice(
     }
   }
 
-  return { transactions: created, skippedDuplicates, projectedFutureCount };
+  return {
+    transactions: created,
+    skippedDuplicates,
+    projectedFutureCount,
+    manualLinksToApply,
+    skippedLockedFutureCycles: Array.from(skippedLockedSet).sort(),
+  };
 }
 
 export function buildRecurringDedupKey(
@@ -1771,6 +1819,9 @@ export function getEffectiveTransactionsForCompetencia(
       totalInstallments: 1,
       isRecurring: true,
       recurringRuleId: rule.id,
+      serieRecorrenciaId: rule.id,
+      origemLancamento: 'recorrente',
+      excludedFromMonthCost: rule.inMonthCostDefault === false ? true : undefined,
       projectedStatus: 'Previsto',
       checked: false,
       source: 'recurring',
@@ -1848,6 +1899,7 @@ export interface BillOrPixEditResult {
   updatedCount: number;
   ruleChanged: boolean;
   blockedCycles: string[];
+  preservedLockedCycles: string[];
 }
 
 export function applyBillOrPixEdit(
@@ -1861,15 +1913,33 @@ export function applyBillOrPixEdit(
     normalizeToISODate(updates.dueDate) ||
     normalizeToISODate(originalTx.dueDate || originalTx.purchaseDate) ||
     getTodayISO();
-  const blockedCycles = getLockedCyclesForBillEdit(db, originalTx, scope, normalizedDate);
-  if (blockedCycles.length > 0) {
+  const targetCompCheck = normalizedDate.slice(0, 7);
+
+  // Only hard-block if the currently edited cycle (or target cycle for 'single') is locked.
+  // For 'future' and 'all', locked cycles in the series are automatically preserved untouched and reported in preservedLockedCycles.
+  const directBlocked: string[] = [];
+  if (isCycleLocked(db, originalTx.competencia)) {
+    directBlocked.push(originalTx.competencia);
+  }
+  if (scope === 'single' && targetCompCheck !== originalTx.competencia && isCycleLocked(db, targetCompCheck)) {
+    directBlocked.push(targetCompCheck);
+  }
+  if (directBlocked.length > 0) {
     return {
       nextDb: db,
       updatedCount: 0,
       ruleChanged: false,
-      blockedCycles,
+      blockedCycles: directBlocked,
+      preservedLockedCycles: [],
     };
   }
+
+  const preservedLockedCycles =
+    scope === 'future' || scope === 'all'
+      ? getLockedCyclesForBillEdit(db, originalTx, scope, normalizedDate).filter(
+          (c) => c !== originalTx.competencia
+        )
+      : [];
 
   const cleanDescription = updates.description.trim();
   const safeAmount = Number(Math.max(0.01, updates.amount).toFixed(2));
@@ -1904,6 +1974,7 @@ export function applyBillOrPixEdit(
       recurringRuleId?: string;
       groupId?: string;
       source?: FinanceTransaction['source'];
+      excecaoManual?: boolean;
     }
   ): FinanceTransaction => {
     const nextGroupId = opts.groupId ?? base.groupId;
@@ -1913,6 +1984,7 @@ export function applyBillOrPixEdit(
       (base.totalInstallments || 1) > 1
         ? Number((safeAmount * base.totalInstallments).toFixed(2))
         : safeAmount;
+    const effectiveSeriesId = opts.recurringRuleId || base.serieRecorrenciaId;
     return {
       ...base,
       id: opts.id ?? base.id,
@@ -1942,6 +2014,9 @@ export function applyBillOrPixEdit(
       totalPurchaseAmount: nextTotalPurchase,
       isRecurring: opts.isRecurring,
       recurringRuleId: opts.recurringRuleId,
+      serieRecorrenciaId: effectiveSeriesId,
+      excecaoManual: opts.excecaoManual !== undefined ? opts.excecaoManual : base.excecaoManual,
+      origemLancamento: opts.isRecurring ? 'recorrente' : base.origemLancamento || 'manual',
       source: opts.source ?? base.source,
       createdBy: base.createdBy || actorEmail,
       fingerprint: buildCanonicalKey({
@@ -1988,6 +2063,7 @@ export function applyBillOrPixEdit(
         isRecurring: detachFromRule ? false : updates.isRecurring,
         recurringRuleId: detachFromRule ? undefined : hadRuleId,
         source: detachFromRule ? 'manual' : 'recurring',
+        excecaoManual: true,
       });
 
       if (isVirtual) {
@@ -2125,7 +2201,11 @@ export function applyBillOrPixEdit(
         }
 
         nextTransactions = nextTransactions.map((item) => {
-          if (item.recurringRuleId === originalTx.recurringRuleId && item.competencia >= anchorComp) {
+          if (
+            item.recurringRuleId === originalTx.recurringRuleId &&
+            item.competencia >= anchorComp &&
+            !isCycleLocked(db, item.competencia)
+          ) {
             updatedCount += 1;
             const d = clampDateInCompetencia(item.competencia, targetDay);
             return buildUpdatedTx(item, {
@@ -2135,6 +2215,7 @@ export function applyBillOrPixEdit(
               recurringRuleId: targetRuleId,
               groupId: targetRuleId,
               source: 'recurring',
+              excecaoManual: false,
             });
           }
           return item;
@@ -2275,7 +2356,10 @@ export function applyBillOrPixEdit(
         }
 
         nextTransactions = nextTransactions.map((item) => {
-          if (item.recurringRuleId === originalTx.recurringRuleId) {
+          if (
+            item.recurringRuleId === originalTx.recurringRuleId &&
+            !isCycleLocked(db, item.competencia)
+          ) {
             updatedCount += 1;
             const d = clampDateInCompetencia(item.competencia, targetDay);
             return buildUpdatedTx(item, {
@@ -2284,6 +2368,7 @@ export function applyBillOrPixEdit(
               isRecurring: true,
               recurringRuleId: originalTx.recurringRuleId,
               source: 'recurring',
+              excecaoManual: false,
             });
           }
           return item;
@@ -2368,7 +2453,7 @@ export function applyBillOrPixEdit(
       }
 
       nextTransactions = nextTransactions.map((item) => {
-        if (item.groupId === originalTx.groupId) {
+        if (item.groupId === originalTx.groupId && !isCycleLocked(db, item.competencia)) {
           updatedCount += 1;
           const d = clampDateInCompetencia(item.competencia, targetDay);
           return buildUpdatedTx(item, {
@@ -2397,6 +2482,7 @@ export function applyBillOrPixEdit(
     updatedCount: Math.max(1, updatedCount),
     ruleChanged,
     blockedCycles: [],
+    preservedLockedCycles,
   };
 }
 
@@ -2632,6 +2718,7 @@ export function computeCycleBillsBreakdown(
   let paid = 0;
 
   for (const tx of items) {
+    if (tx.excludedFromMonthCost) continue;
     const val = Number(tx.amount) || 0;
     if (tx.checked) {
       paid += tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val;
@@ -2747,6 +2834,7 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
   const cardsByName = new Map(getAllCards(db).map((c) => [c.name, c]));
 
   for (const tx of txs) {
+    if (tx.excludedFromMonthCost) continue;
     const val = Number(tx.amount) || 0;
     const paidVal = tx.checked ? (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val) : 0;
 
@@ -3766,6 +3854,11 @@ export function buildEvandroAccountabilitySnapshot(
     evandroAdvances?: number;
     includeEvolution3Cycles?: boolean;
     emittedBy?: string;
+    unifiedTotalEntradas?: number;
+    unifiedTotalCommitments?: number;
+    unifiedNetProfit?: number;
+    unifiedMasterShare70?: number;
+    unifiedEvandroShare30?: number;
   }
 ): EvandroReportSnapshot {
   const inter = computeInterCashSummary(db, competencia);
@@ -3816,18 +3909,32 @@ export function buildEvandroAccountabilitySnapshot(
   );
   const zeuSplit = computeZeuRecoverySplit(zeuGross);
 
-  const totalCommitments = totals.totalContasPagar;
+  const totalCommitments =
+    overrides?.unifiedTotalCommitments !== undefined
+      ? Number(overrides.unifiedTotalCommitments.toFixed(2))
+      : totals.totalContasPagar;
   const totalPaid = totals.totalPago;
   const totalPending = totals.faltaPagar;
 
-  // Company inflows: PWA InHouse + Shoppbud + PagBank + Zeu (50% Reposição + 30% Saldo)
-  const totalCompanyInflows = Number(
-    (interShoppbudPlusPagbank + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2)
-  );
-  const netProfit = Number((totalCompanyInflows - totalCommitments).toFixed(2));
+  // Company inflows: unified with Bloco 3 (or PWA InHouse + Shoppbud + PagBank + Zeu 80%)
+  const totalCompanyInflows =
+    overrides?.unifiedTotalEntradas !== undefined
+      ? Number(overrides.unifiedTotalEntradas.toFixed(2))
+      : Number((interShoppbudPlusPagbank + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
+  const netProfit =
+    overrides?.unifiedNetProfit !== undefined
+      ? Number(overrides.unifiedNetProfit.toFixed(2))
+      : Number((totalCompanyInflows - totalCommitments).toFixed(2));
   const hasProfit = netProfit > 0;
-  const masterShare70 = hasProfit ? Number((netProfit * 0.7).toFixed(2)) : 0;
-  const evandroShare30 = hasProfit ? Number((netProfit * 0.3).toFixed(2)) : 0;
+  const split = computePartnership7030Split(competencia, netProfit);
+  const masterShare70 =
+    overrides?.unifiedMasterShare70 !== undefined
+      ? Number(overrides.unifiedMasterShare70.toFixed(2))
+      : split.retidoLoja70;
+  const evandroShare30 =
+    overrides?.unifiedEvandroShare30 !== undefined
+      ? Number(overrides.unifiedEvandroShare30.toFixed(2))
+      : split.repasseEvandro30;
 
   const autoAdvances = computeEvandroAdvancesForCompetencia(db, competencia);
   const evandroAdvances = Number(
@@ -6076,6 +6183,7 @@ export interface FutureCycleCashRadarSummary {
   projectedInstallmentsTotal: number;
   projectedInstallmentsCount: number;
   otherProjectedTotal: number;
+  manualAvulsoCount: number;
   totalProjectedCommitments: number;
   breathingRoom: number; // Sobra / Fôlego para reposição e novas compras
   commitmentPct: number;
@@ -6085,7 +6193,7 @@ export interface FutureCycleCashRadarSummary {
 /**
  * Computes the "Sobra / Fôlego do Ciclo" (Radar de Caixa) for future/open projection cycles
  * (e.g., 2027-01+), comparing estimated inflow (from previous month's sales/inflows)
- * against already projected commitments (Recurring Fixed + Card Installments k/N).
+ * against Contas Fixas Recorrentes + Parcelas Projetadas (k/N) + Compras Manuais Avulsas.
  */
 export function computeFutureCycleCashRadar(
   db: LocalFinanceDB,
@@ -6094,14 +6202,13 @@ export function computeFutureCycleCashRadar(
   const prevCompetencia = addMonthsToCompetencia(competencia, -1);
   const currentComp = getCurrentCompetencia();
   const effectiveTxs = getEffectiveTransactionsForCompetencia(db, competencia).filter(
-    (tx) => !tx.linkedInvoiceId
+    (tx) => !tx.linkedInvoiceId && !tx.excludedFromMonthCost
   );
   const confirmedInflows = computeInterCashSummary(db, competencia).interTotalAvailable;
   const isFutureOrOpenProjection =
     !isCycleLocked(db, competencia) &&
     (competencia > currentComp || (confirmedInflows <= 0.01 && effectiveTxs.length > 0));
 
-  // Estimate inflow from previous month's gross sales / confirmed inflows
   const prevHist = db.historicoFechamento?.[prevCompetencia];
   const prevClosing = db.monthlyClosings?.[prevCompetencia];
   const prevInter = computeInterCashSummary(db, prevCompetencia);
@@ -6117,18 +6224,15 @@ export function computeFutureCycleCashRadar(
   let inflowBasisLabel = `Sem referência em ${formatCompetenciaShort(prevCompetencia)}`;
 
   if (prevGross > 0 && prevInflow > 0) {
-    // Use realized cash ratio or previous month's inflow when gross sales exist
     estimatedInflow = Number(prevInflow.toFixed(2));
     inflowBasisLabel = `Base: Venda Bruta ${formatBRL(prevGross)} / Caixa de ${formatCompetenciaShort(prevCompetencia)}`;
   } else if (prevGross > 0) {
-    // Standard ~88% net transfer estimate after Shoppbud retention
     estimatedInflow = Number((prevGross * 0.88).toFixed(2));
     inflowBasisLabel = `Estimado sobre Venda Bruta de ${formatCompetenciaShort(prevCompetencia)} (${formatBRL(prevGross)})`;
   } else if (prevInflow > 0) {
     estimatedInflow = Number(prevInflow.toFixed(2));
     inflowBasisLabel = `Base: Entradas de ${formatCompetenciaShort(prevCompetencia)}`;
   } else {
-    // Fallback to average of last 3 cycles with inflows
     const recent = getConsolidatedHistoricalSeries(db)
       .filter((p) => p.competencia < competencia && p.entradasInter > 0)
       .slice(-3);
@@ -6145,6 +6249,7 @@ export function computeFutureCycleCashRadar(
   let projectedInstallmentsTotal = 0;
   let projectedInstallmentsCount = 0;
   let otherProjectedTotal = 0;
+  let manualAvulsoCount = 0;
 
   for (const tx of effectiveTxs) {
     const badge = getTransactionOriginBadge(tx);
@@ -6156,6 +6261,7 @@ export function computeFutureCycleCashRadar(
       projectedInstallmentsCount += 1;
     } else {
       otherProjectedTotal += tx.amount;
+      manualAvulsoCount += 1;
     }
   }
 
@@ -6192,12 +6298,37 @@ export function computeFutureCycleCashRadar(
     projectedInstallmentsTotal,
     projectedInstallmentsCount,
     otherProjectedTotal,
+    manualAvulsoCount,
     totalProjectedCommitments,
     breathingRoom,
     commitmentPct,
     status,
   };
 }
+
+/**
+ * Finds the last paid (or most recent) amount for a recurring rule so the batch launcher
+ * pre-fills the "Valor de costume / último valor pago" automatically.
+ */
+export function getLastPaidAmountForRule(db: LocalFinanceDB, rule: RecurringExpenseRule): number {
+  const normDesc = normalizeDescriptionForKey(rule.description);
+  const matches = db.transactions
+    .filter(
+      (tx) =>
+        tx.recurringRuleId === rule.id ||
+        tx.serieRecorrenciaId === rule.id ||
+        (tx.kind !== 'cartao' && normalizeDescriptionForKey(tx.description) === normDesc)
+    )
+    .sort((a, b) => {
+      if (a.checked !== b.checked) return a.checked ? -1 : 1;
+      return b.competencia.localeCompare(a.competencia);
+    });
+  if (matches.length > 0 && matches[0].amount > 0) {
+    return Number(matches[0].amount.toFixed(2));
+  }
+  return Number((rule.valorPadrao ?? rule.amount ?? 0).toFixed(2));
+}
+
 
 
 

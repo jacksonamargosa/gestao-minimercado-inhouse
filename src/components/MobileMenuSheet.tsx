@@ -7,6 +7,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  ReceiptText,
   RefreshCw,
   Settings,
   Shield,
@@ -133,6 +134,22 @@ export function MobileMenuSheet({
 
         {/* Scrollable Sheet Content */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Quick jump to Extrato (5th tab) */}
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onNavigateTab('extrato');
+            }}
+            className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl border border-[#0057B8]/30 dark:border-[#3B82F6]/35 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0057B8] dark:text-[#60A5FA] font-semibold text-sm flex items-center justify-between gap-3 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <ReceiptText className="w-5 h-5 shrink-0" />
+              <span>Extrato Mensal (Timeline Diária)</span>
+            </span>
+            <span className="text-xs opacity-90">Abrir</span>
+          </button>
+
           {/* Master-ONLY: Quick jump to Fechamento & Categorias */}
           {isMasterView && (
             <button

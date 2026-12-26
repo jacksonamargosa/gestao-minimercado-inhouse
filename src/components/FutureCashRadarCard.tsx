@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { ArrowRight, Compass, Layers, Repeat } from 'lucide-react';
+import { ArrowRight, Compass, Layers, Repeat, ShoppingBag } from 'lucide-react';
 import type { LocalFinanceDB, MainTab } from '../types/finance';
 import { computeFutureCycleCashRadar } from '../storage/localDb';
 import { formatCompetenciaLong, formatMoney } from '../utils/format';
@@ -67,7 +67,7 @@ export function FutureCashRadarCard({
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
               <Compass className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
-              <span>Radar de Caixa · Fôlego de {formatCompetenciaLong(selectedCompetencia)}</span>
+              <span>Radar de Caixa · Previsão de {formatCompetenciaLong(selectedCompetencia)}</span>
             </h2>
             <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${tone.badgeBg}`}>
               {tone.badgeText}
@@ -90,63 +90,98 @@ export function FutureCashRadarCard({
         )}
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+      {/* Explicit 4-part Forecast Breakdown: Fixas + Parcelas k/N + Compras Manuais Avulsas + Total Previsto */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
         <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-          <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-            Estimativa de Recebimento
+          <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] flex items-center gap-1">
+            <Repeat className="w-3.5 h-3.5 text-[#6D28D9] dark:text-[#A78BFA] shrink-0" />
+            <span>Contas Fixas Recorrentes</span>
           </p>
-          <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
-            {formatMoney(radar.estimatedInflow, hideValues)}
+          <p className="text-base sm:text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+            {formatMoney(radar.projectedFixedTotal, hideValues)}
           </p>
-          <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-            Referência do mês anterior
+          <p className="text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+            {radar.projectedFixedCount} conta(s) fixa(s)
           </p>
         </div>
 
         <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-          <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-            Compromissos já Projetados
+          <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] flex items-center gap-1">
+            <Layers className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA] shrink-0" />
+            <span>Parcelas Projetadas (k/N)</span>
           </p>
-          <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+          <p className="text-base sm:text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+            {formatMoney(radar.projectedInstallmentsTotal, hideValues)}
+          </p>
+          <p className="text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+            {radar.projectedInstallmentsCount} parcela(s) de cartão
+          </p>
+        </div>
+
+        <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+          <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] flex items-center gap-1">
+            <ShoppingBag className="w-3.5 h-3.5 text-[#B45309] dark:text-[#F59E0B] shrink-0" />
+            <span>Compras Manuais Avulsas</span>
+          </p>
+          <p className="text-base sm:text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+            {formatMoney(radar.otherProjectedTotal, hideValues)}
+          </p>
+          <p className="text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+            {radar.manualAvulsoCount} item(ns) avulso(s)
+          </p>
+        </div>
+
+        <div className="rounded-xl bg-[#0F172A] dark:bg-[#1E293B] border border-[#0F172A] dark:border-[#334155] p-3 text-white">
+          <p className="text-[11px] font-semibold text-slate-300">Total Previsto</p>
+          <p className="text-base sm:text-lg font-extrabold num-value mt-0.5">
             {formatMoney(radar.totalProjectedCommitments, hideValues)}
           </p>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5 num-value">
-            <span className="inline-flex items-center gap-1">
-              <Repeat className="w-3 h-3 text-[#6D28D9] dark:text-[#A78BFA]" />
-              Fixas ({radar.projectedFixedCount}): {formatMoney(radar.projectedFixedTotal, hideValues)}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Layers className="w-3 h-3 text-[#0057B8] dark:text-[#3B82F6]" />
-              k/N ({radar.projectedInstallmentsCount}):{' '}
-              {formatMoney(radar.projectedInstallmentsTotal, hideValues)}
-            </span>
+          <p className="text-[10px] text-slate-300">
+            {radar.estimatedInflow > 0
+              ? `${hideValues ? '••%' : `${radar.commitmentPct}%`} da estimativa`
+              : 'Fixas + Parcelas + Avulsas'}
+          </p>
+        </div>
+      </div>
+
+      {/* Inflow Reference vs. Breathing Room Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div>
+            <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Estimativa de Recebimento
+            </p>
+            <p className="text-[10px] text-[#64748B]">Referência do ciclo anterior</p>
           </div>
+          <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+            {formatMoney(radar.estimatedInflow, hideValues)}
+          </p>
         </div>
 
-        <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-          <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-            Sobra / Fôlego para Reposição
-          </p>
-          <p className={`text-lg font-extrabold num-value mt-0.5 ${tone.valueColor}`}>
+        <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div>
+            <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+              Sobra / Fôlego para Reposição
+            </p>
+            <p className="text-[10px] text-[#64748B]">
+              {radar.estimatedInflow > 0
+                ? 'Estimativa − Total Previsto'
+                : 'Defina entradas do ciclo anterior'}
+            </p>
+          </div>
+          <p className={`text-base font-extrabold num-value ${tone.valueColor}`}>
             {radar.breathingRoom < 0 ? '− ' : ''}
             {formatMoney(Math.abs(radar.breathingRoom), hideValues)}
-          </p>
-          <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-            {radar.estimatedInflow > 0
-              ? `${hideValues ? '••%' : `${radar.commitmentPct}%`} já comprometido`
-              : 'Defina entradas do ciclo anterior para estimar'}
           </p>
         </div>
       </div>
 
       {radar.estimatedInflow > 0 && (
-        <div className="space-y-1">
-          <div className="h-2 rounded-full bg-[#E2E8F0] dark:bg-[#243044] overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${tone.barColor}`}
-              style={{ width: `${barWidth}%` }}
-            />
-          </div>
+        <div className="h-2 rounded-full bg-[#E2E8F0] dark:bg-[#243044] overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${tone.barColor}`}
+            style={{ width: `${barWidth}%` }}
+          />
         </div>
       )}
     </section>

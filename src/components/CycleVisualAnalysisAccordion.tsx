@@ -4,7 +4,7 @@ import {
   BarChart3,
   ChevronDown,
   ChevronUp,
-  PieChart as PieChartIcon,
+  Info,
   ShieldCheck,
   TrendingDown,
   TrendingUp,
@@ -15,10 +15,9 @@ import {
   CartesianGrid,
   Cell,
   ComposedChart,
+  LabelList,
   Legend,
   Line,
-  Pie,
-  PieChart,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -50,6 +49,9 @@ interface OutflowBreakdown {
   diversosReposicao: number;
 }
 
+type TemporalScope = 'mes' | 'ano' | 'historico' | 'yoy';
+type BenchmarkMode = 'mes_anterior' | 'media_3m' | 'yoy_anterior';
+
 interface CycleVisualAnalysisAccordionProps {
   db: LocalFinanceDB;
   selectedCompetencia: string;
@@ -80,7 +82,7 @@ function formatDeltaPair(
   hideValues: boolean
 ): { text: string; positive: boolean | null } {
   if (baseline === null || !Number.isFinite(baseline)) {
-    return { text: 'Sem base anterior', positive: null };
+    return { text: 'Sem base no período', positive: null };
   }
   const diff = Number((current - baseline).toFixed(2));
   const pct =
@@ -117,37 +119,92 @@ export function CycleVisualAnalysisAccordion({
   outflowBreakdown,
 }: CycleVisualAnalysisAccordionProps) {
   const [expanded, setExpanded] = useState(true);
+  const [temporalScope, setTemporalScope] = useState<TemporalScope>('mes');
+  const [benchmarkMode, setBenchmarkMode] = useState<BenchmarkMode>('mes_anterior');
   const colors = theme === 'dark' ? PALETTE.dark : PALETTE.light;
 
+  const [selectedYear, selectedMonth] = selectedCompetencia.split('-');
   const liquidoOperacional = Number((liquidoReal + retiradaCrystian).toFixed(2));
   const activeLiquido =
     cashViewMode === 'operacional_limpa' ? liquidoOperacional : liquidoReal;
 
+  const fullHistoricalSeries = useMemo(
+    () => getConsolidatedHistoricalSeries(db, cashViewMode),
+    [db, cashViewMode]
+  );
+
   const seriesMap = useMemo(() => {
-    const all = getConsolidatedHistoricalSeries(db, cashViewMode);
-    const map = new Map<string, (typeof all)[number]>();
-    for (const pt of all) {
+    const map = new Map<string, (typeof fullHistoricalSeries)[number]>();
+    for (const pt of fullHistoricalSeries) {
       map.set(pt.competencia, pt);
     }
     return map;
-  }, [db, cashViewMode]);
+  }, [fullHistoricalSeries]);
 
-  // Chart 1 — Fluxo do Ciclo (vertical bars)
+  // Period-aggregated metrics for Chart 1 & ratios according to selected TemporalScope
+  const scopeTotals = useMemo(() => {
+    if (temporalScope === 'mes' || temporalScope === 'yoy') {
+      return {
+        label: formatCompetenciaShort(selectedCompetencia),
+        vendaBruta: Number(vendaBruta.toFixed(2)),
+        entradas: Number(entradasInter.toFixed(2)),
+        saidas: Number(totalSaidas.toFixed(2)),
+        liquido: Number(activeLiquido.toFixed(2)),
+        monthsCount: 1,
+      };
+    }
+
+    const subset =
+      temporalScope === 'ano'
+        ? fullHistoricalSeries.filter((p) => p.competencia.startsWith(`${selectedYear}-`))
+        : fullHistoricalSeries;
+
+    let vb = 0;
+    let ent = 0;
+    let sai = 0;
+    let liq = 0;
+    for (const p of subset) {
+      vb += p.vendaBruta;
+      ent += p.entradasInter;
+      sai += p.debitos;
+      liq += p.saldoLiquido;
+    }
+
+    return {
+      label: temporalScope === 'ano' ? `Ano ${selectedYear}` : 'Todo o Histórico',
+      vendaBruta: Number(vb.toFixed(2)),
+      entradas: Number(ent.toFixed(2)),
+      saidas: Number(sai.toFixed(2)),
+      liquido: Number(liq.toFixed(2)),
+      monthsCount: subset.length,
+    };
+  }, [
+    temporalScope,
+    selectedCompetencia,
+    selectedYear,
+    fullHistoricalSeries,
+    vendaBruta,
+    entradasInter,
+    totalSaidas,
+    activeLiquido,
+  ]);
+
+  // Chart 1 — Fluxo do Período (Vertical Bars with numeric LabelList)
   const flowChartData = useMemo(
     () => [
-      { name: 'Venda Bruta', valor: Number(vendaBruta.toFixed(2)), fill: colors.evandro },
-      { name: 'Entradas Inter', valor: Number(entradasInter.toFixed(2)), fill: colors.accent },
-      { name: 'Compromissos', valor: Number(totalSaidas.toFixed(2)), fill: colors.fixos },
+      { name: 'Venda Bruta', valor: scopeTotals.vendaBruta, fill: colors.evandro },
+      { name: 'Entradas Inter', valor: scopeTotals.entradas, fill: colors.accent },
+      { name: 'Saídas', valor: scopeTotals.saidas, fill: colors.fixos },
       {
         name: cashViewMode === 'operacional_limpa' ? 'Líq. Oper.' : 'Líquido',
-        valor: Number(activeLiquido.toFixed(2)),
-        fill: activeLiquido >= 0 ? colors.positive : colors.negative,
+        valor: scopeTotals.liquido,
+        fill: scopeTotals.liquido >= 0 ? colors.positive : colors.negative,
       },
     ],
-    [vendaBruta, entradasInter, totalSaidas, activeLiquido, cashViewMode, colors]
+    [scopeTotals, cashViewMode, colors]
   );
 
-  // Chart 2 — Composição das Saídas (Donut + Legend)
+  // Chart 2 — Composição das Saídas (Sorted Horizontal Bars by Value & % — replaces generic donut)
   const compositionData = useMemo(() => {
     const slices: Array<{ name: string; value: number; fill: string }> = [];
     if (isHistoricalFallback) {
@@ -157,7 +214,7 @@ export function CycleVisualAnalysisAccordion({
           : Number(Math.max(0, totalSaidas).toFixed(2));
       if (baseConsolidado > 0.005) {
         slices.push({
-          name: 'Total Consolidado',
+          name: 'Compromissos Consolidados',
           value: baseConsolidado,
           fill: colors.accent,
         });
@@ -170,18 +227,18 @@ export function CycleVisualAnalysisAccordion({
         });
       }
     } else {
-      if (outflowBreakdown.fixas > 0.005) {
-        slices.push({
-          name: 'Contas Fixas',
-          value: Number(outflowBreakdown.fixas.toFixed(2)),
-          fill: colors.fixos,
-        });
-      }
       if (outflowBreakdown.cartoes > 0.005) {
         slices.push({
           name: 'Cartões / Faturas',
           value: Number(outflowBreakdown.cartoes.toFixed(2)),
           fill: colors.accent,
+        });
+      }
+      if (outflowBreakdown.fixas > 0.005) {
+        slices.push({
+          name: 'Contas Fixas / Boletos / Pix',
+          value: Number(outflowBreakdown.fixas.toFixed(2)),
+          fill: colors.fixos,
         });
       }
       if (outflowBreakdown.diversosReposicao > 0.005) {
@@ -199,7 +256,7 @@ export function CycleVisualAnalysisAccordion({
         });
       }
     }
-    return slices;
+    return slices.sort((a, b) => b.value - a.value);
   }, [isHistoricalFallback, totalSaidas, retiradaCrystian, outflowBreakdown, colors]);
 
   const compositionTotal = useMemo(
@@ -207,14 +264,13 @@ export function CycleVisualAnalysisAccordion({
     [compositionData]
   );
 
-  // Chart 3 — Contexto e Projeção: 3 previous cycles + current + next projected cycle (with 1/N installments)
-  const { contextData, prevMetrics, avg3Metrics, partnershipMarkerLabel } = useMemo(() => {
+  // Benchmarks: Previous Month, 3-Month Average, Same Month Last Year (YoY)
+  const { prevMetrics, avg3Metrics, yoyPrevMetrics } = useMemo(() => {
     const prev3Comps = [
       addMonthsToCompetencia(selectedCompetencia, -3),
       addMonthsToCompetencia(selectedCompetencia, -2),
       addMonthsToCompetencia(selectedCompetencia, -1),
     ];
-    const nextComp = addMonthsToCompetencia(selectedCompetencia, 1);
 
     const prevPoints = prev3Comps.map((comp) => {
       const pt = seriesMap.get(comp);
@@ -226,79 +282,26 @@ export function CycleVisualAnalysisAccordion({
       );
       return {
         competencia: comp,
-        label: formatCompetenciaShort(comp),
         entradas: pt ? pt.entradasInter : 0,
         saidas: pt ? pt.debitos : 0,
         liquido: pt ? pt.saldoLiquido : 0,
         hasData,
-        isCurrent: false,
-        isProjected: false,
       };
     });
 
     const validPrev = prevPoints.filter((p) => p.hasData);
-    const avg3Entradas =
-      validPrev.length > 0
-        ? Number((validPrev.reduce((a, p) => a + p.entradas, 0) / validPrev.length).toFixed(2))
-        : null;
-    const avg3Saidas =
-      validPrev.length > 0
-        ? Number((validPrev.reduce((a, p) => a + p.saidas, 0) / validPrev.length).toFixed(2))
-        : null;
-    const avg3Liquido =
-      validPrev.length > 0
-        ? Number((validPrev.reduce((a, p) => a + p.liquido, 0) / validPrev.length).toFixed(2))
-        : null;
-
-    // Next cycle projection (includes projected 1/N installments + recurring bills)
-    const nextHist = seriesMap.get(nextComp);
-    const nextTotals = computeMonthTotals(db, nextComp);
-    const nextInter = computeInterCashSummary(db, nextComp);
-    const projectedSaidas =
-      nextTotals.totalContasPagar > 0
-        ? Number(nextTotals.totalContasPagar.toFixed(2))
-        : nextHist
-          ? nextHist.debitos
-          : 0;
-    const projectedEntradas =
-      nextInter.interTotalAvailable > 0
-        ? Number(nextInter.interTotalAvailable.toFixed(2))
-        : nextHist && nextHist.entradasInter > 0
-          ? nextHist.entradasInter
-          : entradasInter > 0
-            ? Number(entradasInter.toFixed(2))
-            : avg3Entradas ?? 0;
-    const projectedLiquido = Number((projectedEntradas - projectedSaidas).toFixed(2));
-
-    const combined = [
-      ...prevPoints,
-      {
-        competencia: selectedCompetencia,
-        label: `${formatCompetenciaShort(selectedCompetencia)} (Atual)`,
-        entradas: Number(entradasInter.toFixed(2)),
-        saidas: Number(totalSaidas.toFixed(2)),
-        liquido: Number(activeLiquido.toFixed(2)),
-        hasData: true,
-        isCurrent: true,
-        isProjected: false,
-      },
-      {
-        competencia: nextComp,
-        label: `${formatCompetenciaShort(nextComp)} (Proj.)`,
-        entradas: projectedEntradas,
-        saidas: projectedSaidas,
-        liquido: projectedLiquido,
-        hasData: true,
-        isCurrent: false,
-        isProjected: true,
-      },
-    ];
-
-    const marker = combined.find((p) => p.competencia === PARTNERSHIP_START_COMPETENCIA)?.label ?? null;
     const immediatePrev = prevPoints[2];
 
+    const yoyComp = `${Number(selectedYear) - 1}-${selectedMonth}`;
+    const yoyPt = seriesMap.get(yoyComp);
+    const yoyHasData = Boolean(
+      yoyPt &&
+        (Math.abs(yoyPt.entradasInter) > 0.005 ||
+          Math.abs(yoyPt.debitos) > 0.005 ||
+          Math.abs(yoyPt.saldoLiquido) > 0.005)
+    );
+
     return {
-      contextData: combined,
       prevMetrics: immediatePrev.hasData
         ? {
             competencia: immediatePrev.competencia,
@@ -311,32 +314,221 @@ export function CycleVisualAnalysisAccordion({
         validPrev.length > 0
           ? {
               count: validPrev.length,
-              entradas: avg3Entradas,
-              saidas: avg3Saidas,
-              liquido: avg3Liquido,
+              entradas: Number(
+                (validPrev.reduce((a, p) => a + p.entradas, 0) / validPrev.length).toFixed(2)
+              ),
+              saidas: Number(
+                (validPrev.reduce((a, p) => a + p.saidas, 0) / validPrev.length).toFixed(2)
+              ),
+              liquido: Number(
+                (validPrev.reduce((a, p) => a + p.liquido, 0) / validPrev.length).toFixed(2)
+              ),
             }
           : null,
-      partnershipMarkerLabel: marker,
+      yoyPrevMetrics:
+        yoyHasData && yoyPt
+          ? {
+              competencia: yoyComp,
+              entradas: yoyPt.entradasInter,
+              saidas: yoyPt.debitos,
+              liquido: yoyPt.saldoLiquido,
+            }
+          : null,
     };
-  }, [db, selectedCompetencia, seriesMap, entradasInter, totalSaidas, activeLiquido]);
+  }, [selectedCompetencia, selectedYear, selectedMonth, seriesMap]);
+
+  // Chart 3 — Série & Projeção (dynamic per TemporalScope, with dashed projection line for 2027-01+ / next cycles)
+  const { seriesChartData, partnershipMarkerLabel, chart3Title } = useMemo(() => {
+    const buildProjectedPoint = (comp: string) => {
+      const nextHist = seriesMap.get(comp);
+      const nextTotals = computeMonthTotals(db, comp);
+      const nextInter = computeInterCashSummary(db, comp);
+      const projectedSaidas =
+        nextTotals.totalContasPagar > 0
+          ? Number(nextTotals.totalContasPagar.toFixed(2))
+          : nextHist
+            ? nextHist.debitos
+            : 0;
+      const projectedEntradas =
+        nextInter.interTotalAvailable > 0
+          ? Number(nextInter.interTotalAvailable.toFixed(2))
+          : nextHist && nextHist.entradasInter > 0
+            ? nextHist.entradasInter
+            : entradasInter > 0
+              ? Number(entradasInter.toFixed(2))
+              : avg3Metrics?.entradas ?? 0;
+      const projectedLiquido = Number((projectedEntradas - projectedSaidas).toFixed(2));
+      return {
+        competencia: comp,
+        label: `${formatCompetenciaShort(comp)} (Proj.)`,
+        entradas: projectedEntradas,
+        saidas: projectedSaidas,
+        liquidoRealizado: null as number | null,
+        liquidoProjetado: projectedLiquido,
+      };
+    };
+
+    if (temporalScope === 'yoy') {
+      const sameMonthPoints = fullHistoricalSeries
+        .filter((p) => p.competencia.endsWith(`-${selectedMonth}`))
+        .map((p) => ({
+          competencia: p.competencia,
+          label: `${formatCompetenciaShort(p.competencia)}`,
+          entradas: p.entradasInter,
+          saidas: p.debitos,
+          liquidoRealizado: p.saldoLiquido,
+          liquidoProjetado: null as number | null,
+        }));
+      return {
+        seriesChartData: sameMonthPoints,
+        partnershipMarkerLabel:
+          sameMonthPoints.find((p) => p.competencia === PARTNERSHIP_START_COMPETENCIA)?.label ??
+          null,
+        chart3Title: `Gráfico 3 — Comparativo Mesmo Mês Ano a Ano (YoY · Mês ${selectedMonth})`,
+      };
+    }
+
+    if (temporalScope === 'ano') {
+      const yearPoints = fullHistoricalSeries
+        .filter((p) => p.competencia.startsWith(`${selectedYear}-`))
+        .map((p) => ({
+          competencia: p.competencia,
+          label: formatCompetenciaShort(p.competencia),
+          entradas: p.entradasInter,
+          saidas: p.debitos,
+          liquidoRealizado: p.saldoLiquido,
+          liquidoProjetado: null as number | null,
+        }));
+      return {
+        seriesChartData: yearPoints,
+        partnershipMarkerLabel:
+          yearPoints.find((p) => p.competencia === PARTNERSHIP_START_COMPETENCIA)?.label ?? null,
+        chart3Title: `Gráfico 3 — Série Mensal do Ano ${selectedYear}`,
+      };
+    }
+
+    if (temporalScope === 'historico') {
+      const allPts = fullHistoricalSeries.map((p) => ({
+        competencia: p.competencia,
+        label: formatCompetenciaShort(p.competencia),
+        entradas: p.entradasInter,
+        saidas: p.debitos,
+        liquidoRealizado: p.saldoLiquido,
+        liquidoProjetado: null as number | null,
+      }));
+      const lastComp = allPts[allPts.length - 1]?.competencia || selectedCompetencia;
+      const proj1 = buildProjectedPoint(addMonthsToCompetencia(lastComp, 1));
+      if (allPts.length > 0) {
+        allPts[allPts.length - 1].liquidoProjetado = allPts[allPts.length - 1].liquidoRealizado;
+      }
+      const combined = [...allPts, proj1];
+      return {
+        seriesChartData: combined,
+        partnershipMarkerLabel:
+          combined.find((p) => p.competencia === PARTNERSHIP_START_COMPETENCIA)?.label ?? null,
+        chart3Title:
+          'Gráfico 3 — Série Histórica Completa (2022–2026+) + Projeção 1/N tracejada',
+      };
+    }
+
+    // Default: 'mes' (3 previous + current + next 2 projected with dashed line)
+    const prev3 = [
+      addMonthsToCompetencia(selectedCompetencia, -3),
+      addMonthsToCompetencia(selectedCompetencia, -2),
+      addMonthsToCompetencia(selectedCompetencia, -1),
+    ].map((comp) => {
+      const pt = seriesMap.get(comp);
+      return {
+        competencia: comp,
+        label: formatCompetenciaShort(comp),
+        entradas: pt ? pt.entradasInter : 0,
+        saidas: pt ? pt.debitos : 0,
+        liquidoRealizado: pt ? pt.saldoLiquido : 0,
+        liquidoProjetado: null as number | null,
+      };
+    });
+
+    const currentPt = {
+      competencia: selectedCompetencia,
+      label: `${formatCompetenciaShort(selectedCompetencia)} (Atual)`,
+      entradas: Number(entradasInter.toFixed(2)),
+      saidas: Number(totalSaidas.toFixed(2)),
+      liquidoRealizado: Number(activeLiquido.toFixed(2)),
+      liquidoProjetado: Number(activeLiquido.toFixed(2)), // bridges solid line to dashed projection
+    };
+
+    const proj1 = buildProjectedPoint(addMonthsToCompetencia(selectedCompetencia, 1));
+    const proj2 = buildProjectedPoint(addMonthsToCompetencia(selectedCompetencia, 2));
+
+    const combined = [...prev3, currentPt, proj1, proj2];
+    return {
+      seriesChartData: combined,
+      partnershipMarkerLabel:
+        combined.find((p) => p.competencia === PARTNERSHIP_START_COMPETENCIA)?.label ?? null,
+      chart3Title:
+        'Gráfico 3 — Contexto e Projeção 1/N (3 anteriores + Atual + 2 próximos tracejados)',
+    };
+  }, [
+    temporalScope,
+    fullHistoricalSeries,
+    selectedCompetencia,
+    selectedYear,
+    selectedMonth,
+    seriesMap,
+    db,
+    entradasInter,
+    totalSaidas,
+    activeLiquido,
+    avg3Metrics,
+  ]);
 
   // 100% Deterministic Statistical Summary (NO AI)
   const eficienciaCaixaPct =
-    vendaBruta > 0.01 ? Number(((entradasInter / vendaBruta) * 100).toFixed(1)) : null;
+    scopeTotals.vendaBruta > 0.01
+      ? Number(((scopeTotals.entradas / scopeTotals.vendaBruta) * 100).toFixed(1))
+      : null;
   const margemLiquidaPct =
-    entradasInter > 0.01 ? Number(((activeLiquido / entradasInter) * 100).toFixed(1)) : null;
+    scopeTotals.entradas > 0.01
+      ? Number(((scopeTotals.liquido / scopeTotals.entradas) * 100).toFixed(1))
+      : null;
   const pesoCompromissosPct =
-    entradasInter > 0.01 ? Number(((totalSaidas / entradasInter) * 100).toFixed(1)) : null;
+    scopeTotals.entradas > 0.01
+      ? Number(((scopeTotals.saidas / scopeTotals.entradas) * 100).toFixed(1))
+      : null;
 
-  const varPrevEntradas = formatDeltaPair(entradasInter, prevMetrics?.entradas ?? null, hideValues);
-  const varPrevSaidas = formatDeltaPair(totalSaidas, prevMetrics?.saidas ?? null, hideValues);
-  const varPrevLiquido = formatDeltaPair(activeLiquido, prevMetrics?.liquido ?? null, hideValues);
+  const activeBenchmark = useMemo(() => {
+    if (benchmarkMode === 'media_3m') {
+      return {
+        title: `vs. Média últimos ${avg3Metrics?.count || 3} meses`,
+        entradas: avg3Metrics?.entradas ?? null,
+        saidas: avg3Metrics?.saidas ?? null,
+        liquido: avg3Metrics?.liquido ?? null,
+      };
+    }
+    if (benchmarkMode === 'yoy_anterior') {
+      return {
+        title: yoyPrevMetrics
+          ? `vs. Mesmo mês ano passado (${formatCompetenciaShort(yoyPrevMetrics.competencia)})`
+          : `vs. Mesmo mês ano passado (${Number(selectedYear) - 1}-${selectedMonth})`,
+        entradas: yoyPrevMetrics?.entradas ?? null,
+        saidas: yoyPrevMetrics?.saidas ?? null,
+        liquido: yoyPrevMetrics?.liquido ?? null,
+      };
+    }
+    return {
+      title: prevMetrics
+        ? `vs. Mês anterior (${formatCompetenciaShort(prevMetrics.competencia)})`
+        : 'vs. Mês anterior',
+      entradas: prevMetrics?.entradas ?? null,
+      saidas: prevMetrics?.saidas ?? null,
+      liquido: prevMetrics?.liquido ?? null,
+    };
+  }, [benchmarkMode, prevMetrics, avg3Metrics, yoyPrevMetrics, selectedYear, selectedMonth]);
 
-  const varAvgEntradas = formatDeltaPair(entradasInter, avg3Metrics?.entradas ?? null, hideValues);
-  const varAvgSaidas = formatDeltaPair(totalSaidas, avg3Metrics?.saidas ?? null, hideValues);
-  const varAvgLiquido = formatDeltaPair(activeLiquido, avg3Metrics?.liquido ?? null, hideValues);
+  const varBenchEntradas = formatDeltaPair(entradasInter, activeBenchmark.entradas, hideValues);
+  const varBenchSaidas = formatDeltaPair(totalSaidas, activeBenchmark.saidas, hideValues);
+  const varBenchLiquido = formatDeltaPair(activeLiquido, activeBenchmark.liquido, hideValues);
 
-  // Automatic corporate / partnership note (deterministic)
   const isPartnershipCycle = selectedCompetencia >= PARTNERSHIP_START_COMPETENCIA;
   const partnershipNote = isPartnershipCycle
     ? liquidoReal > 0
@@ -384,7 +576,6 @@ export function CycleVisualAnalysisAccordion({
     )}), deixando o caixa real em ${formatMoney(liquidoReal, hideValues)}.`;
   }, [retiradaCrystian, liquidoReal, liquidoOperacional, hideValues]);
 
-  // Deterministic monthly anomalies (NO AI) — rendered ONLY when a metric deviates significantly from 3-cycle average
   const monthlyAnomalies = useMemo(() => {
     const items: string[] = [];
     if (avg3Metrics && avg3Metrics.count >= 2) {
@@ -403,7 +594,9 @@ export function CycleVisualAnalysisAccordion({
         avg3Metrics.entradas > 0.01 &&
         entradasInter < avg3Metrics.entradas * 0.8
       ) {
-        const pct = Math.round(((avg3Metrics.entradas - entradasInter) / avg3Metrics.entradas) * 100);
+        const pct = Math.round(
+          ((avg3Metrics.entradas - entradasInter) / avg3Metrics.entradas) * 100
+        );
         items.push(
           `Entradas ${hideValues ? '••%' : `−${pct}%`} abaixo da média dos últimos ${avg3Metrics.count} meses (${formatMoney(avg3Metrics.entradas, hideValues)})`
         );
@@ -413,7 +606,9 @@ export function CycleVisualAnalysisAccordion({
         avg3Metrics.liquido > 0.01 &&
         activeLiquido < avg3Metrics.liquido * 0.65
       ) {
-        const pct = Math.round(((avg3Metrics.liquido - activeLiquido) / avg3Metrics.liquido) * 100);
+        const pct = Math.round(
+          ((avg3Metrics.liquido - activeLiquido) / avg3Metrics.liquido) * 100
+        );
         items.push(
           `Saldo líquido ${hideValues ? '••%' : `−${pct}%`} abaixo da média recente (${formatMoney(avg3Metrics.liquido, hideValues)})`
         );
@@ -442,7 +637,7 @@ export function CycleVisualAnalysisAccordion({
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-2">
               <span>Análise Visual e Estatística (sem IA)</span>
               <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                ({formatCompetenciaShort(selectedCompetencia)})
+                ({scopeTotals.label})
               </span>
               {monthlyAnomalies.length > 0 && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
@@ -452,7 +647,7 @@ export function CycleVisualAnalysisAccordion({
               )}
             </h2>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate">
-              3 gráficos operacionais, projeção 1/N e resumo estatístico determinístico do ciclo
+              Recortes Mês / Ano / Histórico / YoY, barras horizontais ordenadas e projeção 1/N
             </p>
           </div>
           <span className="ml-auto sm:ml-2 p-1 rounded-lg text-[#475569] dark:text-[#94A3B8]">
@@ -497,21 +692,80 @@ export function CycleVisualAnalysisAccordion({
 
       {expanded && (
         <div className="p-4 space-y-4">
-          {/* 3-Chart Responsive Grid: 2 columns desktop, 1 mobile */}
+          {/* Temporal Scope + Benchmark Controls */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-[#64748B] dark:text-[#94A3B8] px-1">
+                Recorte:
+              </span>
+              {(
+                [
+                  { id: 'mes', label: 'Mês' },
+                  { id: 'ano', label: `Ano (${selectedYear})` },
+                  { id: 'historico', label: 'Todo o histórico' },
+                  { id: 'yoy', label: 'Mesmo mês (YoY)' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTemporalScope(opt.id)}
+                  className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                    temporalScope === opt.id
+                      ? 'bg-[#0F172A] dark:bg-[#F8FAFC] text-white dark:text-[#0F172A] border-transparent'
+                      : 'bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-[#64748B] dark:text-[#94A3B8] px-1">
+                Benchmark:
+              </span>
+              {(
+                [
+                  { id: 'mes_anterior', label: 'vs. Mês anterior' },
+                  { id: 'media_3m', label: 'vs. Média 3m' },
+                  { id: 'yoy_anterior', label: 'vs. Mesmo mês ano passado' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setBenchmarkMode(opt.id)}
+                  className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                    benchmarkMode === opt.id
+                      ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
+                      : 'bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 3-Chart Responsive Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Gráfico 1 — Fluxo do Ciclo */}
+            {/* Gráfico 1 — Fluxo do Período (Vertical Bars + Numeric LabelList) */}
             <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Gráfico 1 — Fluxo do Ciclo
+                  Gráfico 1 — Fluxo ({scopeTotals.label})
                 </h3>
                 <span className="text-[10px] font-semibold text-[#64748B]">
                   {cashViewMode === 'operacional_limpa' ? 'Operacional Limpa' : 'Caixa Real'}
                 </span>
               </div>
-              <div className="h-52 w-full">
+              <div className="h-56 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={flowChartData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+                  <BarChart
+                    data={flowChartData}
+                    margin={{ top: 22, right: 8, left: -12, bottom: 0 }}
+                  >
                     <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
                     <XAxis
                       dataKey="name"
@@ -535,113 +789,108 @@ export function CycleVisualAnalysisAccordion({
                         fontSize: '12px',
                       }}
                     />
-                    <Bar dataKey="valor" radius={[6, 6, 0, 0]} maxBarSize={42}>
+                    <Bar dataKey="valor" radius={[6, 6, 0, 0]} maxBarSize={46}>
                       {flowChartData.map((entry, idx) => (
                         <Cell key={`flow-${idx}`} fill={entry.fill} />
                       ))}
+                      <LabelList
+                        dataKey="valor"
+                        position="top"
+                        formatter={(v: unknown) =>
+                          hideValues ? '••' : formatCompactBRL(Number(v ?? 0))
+                        }
+                        style={{
+                          fontSize: '10px',
+                          fontWeight: 700,
+                          fill: colors.text,
+                        }}
+                      />
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
               </div>
             </div>
 
-            {/* Gráfico 2 — Composição das Saídas */}
-            <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2">
+            {/* Gráfico 2 — Composição das Saídas (Sorted Horizontal Bars by Value & %) */}
+            <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2.5 flex flex-col">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-                  <PieChartIcon className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6]" />
-                  <span>Gráfico 2 — Composição das Saídas</span>
+                <h3 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Gráfico 2 — Composição das Saídas (Barras Ordenadas)
                 </h3>
                 <span className="text-[10px] font-semibold text-[#64748B]">
                   {isHistoricalFallback ? 'Consolidado' : 'Detalhado'}
                 </span>
               </div>
 
+              {isHistoricalFallback && (
+                <div className="rounded-lg border border-[#0057B8]/25 bg-[#0057B8]/6 px-2.5 py-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8] flex items-center gap-1.5">
+                  <Info className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA] shrink-0" />
+                  <span>
+                    Ciclo em modo consolidado (Historico_Fechamento) — sem abertura itemizada por
+                    categoria.
+                  </span>
+                </div>
+              )}
+
               {compositionData.length === 0 ? (
-                <div className="h-52 flex items-center justify-center text-xs text-[#64748B]">
+                <div className="flex-1 min-h-[180px] flex items-center justify-center text-xs text-[#64748B]">
                   Sem saídas registradas neste ciclo.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center min-h-[208px]">
-                  <div className="h-44 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={compositionData}
-                          dataKey="value"
-                          nameKey="name"
-                          cx="50%"
-                          cy="50%"
-                          innerRadius={38}
-                          outerRadius={68}
-                          paddingAngle={2}
-                        >
-                          {compositionData.map((entry, idx) => (
-                            <Cell key={`comp-${idx}`} fill={entry.fill} />
-                          ))}
-                        </Pie>
-                        <Tooltip
-                          formatter={(val, name) => [
-                            formatMoney(Number(val ?? 0), hideValues),
-                            String(name ?? ''),
-                          ]}
-                          contentStyle={{
-                            backgroundColor: colors.card,
-                            borderColor: colors.border,
-                            borderRadius: '10px',
-                            fontSize: '12px',
-                          }}
-                        />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                  <div className="space-y-2 text-[11px]">
-                    {compositionData.map((slice) => {
-                      const pct =
-                        compositionTotal > 0 ? (slice.value / compositionTotal) * 100 : 0;
-                      return (
-                        <div
-                          key={slice.name}
-                          className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5"
-                        >
-                          <span className="inline-flex items-center gap-1.5 min-w-0">
-                            <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{ backgroundColor: slice.fill }}
-                            />
-                            <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                              {slice.name}
-                            </span>
+                <div className="space-y-3 flex-1 flex flex-col justify-center py-1">
+                  {compositionData.map((slice) => {
+                    const pct =
+                      compositionTotal > 0 ? (slice.value / compositionTotal) * 100 : 0;
+                    return (
+                      <div key={slice.name} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                            {slice.name}
                           </span>
-                          <span className="num-value font-bold text-[#475569] dark:text-[#CBD5E1] shrink-0">
+                          <span className="num-value font-bold text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
                             {formatMoney(slice.value, hideValues)}{' '}
-                            <span className="text-[10px] font-normal">
-                              ({hideValues ? '••%' : `${pct.toFixed(0)}%`})
+                            <span className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                              ({hideValues ? '••%' : `${pct.toFixed(1).replace('.', ',')}%`})
                             </span>
                           </span>
                         </div>
-                      );
-                    })}
+                        <div className="h-3 w-full rounded-md bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden">
+                          <div
+                            className="h-full rounded-md transition-all duration-300"
+                            style={{
+                              width: `${Math.max(2, Math.min(100, pct))}%`,
+                              backgroundColor: slice.fill,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                    <span>Total das saídas ({formatCompetenciaShort(selectedCompetencia)})</span>
+                    <span className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(compositionTotal, hideValues)}
+                    </span>
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Gráfico 3 — Contexto e Projeção (3 anteriores + Atual + Próximo projetado) */}
+            {/* Gráfico 3 — Série, Projeção 1/N tracejada & YoY */}
             <div className="lg:col-span-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                  Gráfico 3 — Contexto e Projeção (3 ciclos anteriores + Atual + Próximo projetado 1/N)
+                  {chart3Title}
                 </h3>
                 <span className="text-[10px] font-semibold text-[#64748B]">
-                  Corte Parceria 70/30: Mar/26
+                  Corte Parceria 70/30: Mar/26 · Tracejado = Projeção 1/N
                 </span>
               </div>
-              <div className="h-60 w-full">
+              <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart
-                    data={contextData}
-                    margin={{ top: 10, right: 12, left: -8, bottom: 0 }}
+                    data={seriesChartData}
+                    margin={{ top: 14, right: 12, left: -8, bottom: 0 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
                     <XAxis
@@ -689,18 +938,18 @@ export function CycleVisualAnalysisAccordion({
                       name="Entradas Inter"
                       fill={colors.accent}
                       radius={[4, 4, 0, 0]}
-                      maxBarSize={28}
+                      maxBarSize={26}
                     />
                     <Bar
                       dataKey="saidas"
                       name="Saídas / Compromissos"
                       fill={colors.fixos}
                       radius={[4, 4, 0, 0]}
-                      maxBarSize={28}
+                      maxBarSize={26}
                     />
                     <Line
                       type="monotone"
-                      dataKey="liquido"
+                      dataKey="liquidoRealizado"
                       name={
                         cashViewMode === 'operacional_limpa'
                           ? 'Líquido Operacional'
@@ -708,7 +957,18 @@ export function CycleVisualAnalysisAccordion({
                       }
                       stroke={colors.positive}
                       strokeWidth={2.5}
-                      dot={{ r: 4 }}
+                      dot={{ r: 3.5 }}
+                      connectNulls={false}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="liquidoProjetado"
+                      name="Projeção 1/N (Previsto)"
+                      stroke="#7C3AED"
+                      strokeWidth={2.5}
+                      strokeDasharray="5 5"
+                      dot={{ r: 4, strokeDasharray: '' }}
+                      connectNulls={false}
                     />
                   </ComposedChart>
                 </ResponsiveContainer>
@@ -716,12 +976,12 @@ export function CycleVisualAnalysisAccordion({
             </div>
           </div>
 
-          {/* Caixinha "Resumo Estatístico do Período" (100% determinístico em TS — sem IA) */}
+          {/* Resumo Estatístico do Período (100% determinístico — sem IA) */}
           <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs sm:text-sm font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-                <span>Resumo Estatístico do Período</span>
+                <span>Resumo Estatístico — {scopeTotals.label}</span>
               </h3>
               <span className="text-[10px] font-semibold text-[#64748B]">
                 Cálculo determinístico ·{' '}
@@ -731,7 +991,6 @@ export function CycleVisualAnalysisAccordion({
               </span>
             </div>
 
-            {/* Primary 3 ratios */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
               <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3">
                 <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] block">
@@ -747,7 +1006,7 @@ export function CycleVisualAnalysisAccordion({
 
               <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3">
                 <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] block">
-                  Margem Líquida do Ciclo
+                  Margem Líquida
                 </span>
                 <strong
                   className={`text-base font-extrabold num-value mt-0.5 block ${
@@ -783,93 +1042,49 @@ export function CycleVisualAnalysisAccordion({
               </div>
             </div>
 
-            {/* Variations Table: vs. Previous Month & vs. 3-Cycle Average */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-              <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1.5">
-                <p className="text-[11px] font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-                  {varPrevLiquido.positive === false ? (
-                    <TrendingDown className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
-                  ) : (
-                    <TrendingUp className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981]" />
-                  )}
-                  <span>
-                    Variação vs. Mês Anterior{' '}
-                    {prevMetrics ? `(${formatCompetenciaShort(prevMetrics.competencia)})` : ''}
-                  </span>
-                </p>
-                <div className="space-y-1 text-[11px] num-value">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#475569] dark:text-[#94A3B8]">Entradas</span>
-                    <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                      {varPrevEntradas.text}
-                    </strong>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#475569] dark:text-[#94A3B8]">Saídas</span>
-                    <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                      {varPrevSaidas.text}
-                    </strong>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#475569] dark:text-[#94A3B8]">Líquido</span>
-                    <strong
-                      className={
-                        varPrevLiquido.positive === null
-                          ? 'text-[#64748B]'
-                          : varPrevLiquido.positive
-                            ? 'text-[#047857] dark:text-[#10B981]'
-                            : 'text-[#B91C1C] dark:text-[#EF4444]'
-                      }
-                    >
-                      {varPrevLiquido.text}
-                    </strong>
-                  </div>
+            {/* Active Benchmark Comparison Card */}
+            <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2 text-xs">
+              <p className="text-[11px] font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                {varBenchLiquido.positive === false ? (
+                  <TrendingDown className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
+                ) : (
+                  <TrendingUp className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981]" />
+                )}
+                <span>
+                  Benchmark do Ciclo ({formatCompetenciaShort(selectedCompetencia)}){' '}
+                  {activeBenchmark.title}
+                </span>
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] num-value">
+                <div className="rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] px-3 py-2 flex items-center justify-between">
+                  <span className="text-[#475569] dark:text-[#94A3B8]">Entradas</span>
+                  <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                    {varBenchEntradas.text}
+                  </strong>
                 </div>
-              </div>
-
-              <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1.5">
-                <p className="text-[11px] font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-                  {varAvgLiquido.positive === false ? (
-                    <TrendingDown className="w-3.5 h-3.5 text-[#B91C1C] dark:text-[#EF4444]" />
-                  ) : (
-                    <TrendingUp className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981]" />
-                  )}
-                  <span>
-                    Variação vs. Média últimos {avg3Metrics?.count || 3} ciclos
-                  </span>
-                </p>
-                <div className="space-y-1 text-[11px] num-value">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#475569] dark:text-[#94A3B8]">Entradas</span>
-                    <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                      {varAvgEntradas.text}
-                    </strong>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#475569] dark:text-[#94A3B8]">Saídas</span>
-                    <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                      {varAvgSaidas.text}
-                    </strong>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#475569] dark:text-[#94A3B8]">Líquido</span>
-                    <strong
-                      className={
-                        varAvgLiquido.positive === null
-                          ? 'text-[#64748B]'
-                          : varAvgLiquido.positive
-                            ? 'text-[#047857] dark:text-[#10B981]'
-                            : 'text-[#B91C1C] dark:text-[#EF4444]'
-                      }
-                    >
-                      {varAvgLiquido.text}
-                    </strong>
-                  </div>
+                <div className="rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] px-3 py-2 flex items-center justify-between">
+                  <span className="text-[#475569] dark:text-[#94A3B8]">Saídas</span>
+                  <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                    {varBenchSaidas.text}
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] px-3 py-2 flex items-center justify-between">
+                  <span className="text-[#475569] dark:text-[#94A3B8]">Líquido</span>
+                  <strong
+                    className={
+                      varBenchLiquido.positive === null
+                        ? 'text-[#64748B]'
+                        : varBenchLiquido.positive
+                          ? 'text-[#047857] dark:text-[#10B981]'
+                          : 'text-[#B91C1C] dark:text-[#EF4444]'
+                    }
+                  >
+                    {varBenchLiquido.text}
+                  </strong>
                 </div>
               </div>
             </div>
 
-            {/* Faixa discreta: Anomalias do Mês (renderiza SOMENTE quando há desvio relevante da média) */}
             {monthlyAnomalies.length > 0 && (
               <div className="rounded-xl bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/12 border border-[#B45309]/35 dark:border-[#F59E0B]/35 px-3 py-2.5 space-y-1 text-xs">
                 <p className="font-bold text-[#92400E] dark:text-[#FCD34D] flex items-center gap-1.5">
@@ -884,7 +1099,6 @@ export function CycleVisualAnalysisAccordion({
               </div>
             )}
 
-            {/* Nota societária automática */}
             <div className="rounded-xl bg-white dark:bg-[#141B29] border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3 space-y-1.5 text-xs leading-relaxed">
               <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
                 Nota societária automática

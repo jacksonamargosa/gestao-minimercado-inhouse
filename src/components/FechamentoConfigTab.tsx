@@ -288,6 +288,12 @@ export function FechamentoConfigTab({
   const [showLagTooltip, setShowLagTooltip] = useState(false);
   const [activeTooltipKey, setActiveTooltipKey] = useState<string | null>(null);
   const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
+  const [showRawConsolidatedBreakdown, setShowRawConsolidatedBreakdown] = useState(false);
+  const [categoriesDrawerOpen, setCategoriesDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    setShowRawConsolidatedBreakdown(false);
+  }, [selectedCompetencia]);
   const [techDrawerOpen, setTechDrawerOpen] = useState(false);
   const [lockedDupDetailsOpen, setLockedDupDetailsOpen] = useState(false);
   const [copiedWhatsapp7030, setCopiedWhatsapp7030] = useState(false);
@@ -557,6 +563,11 @@ export function FechamentoConfigTab({
         evandroAdvances,
         includeEvolution3Cycles,
         emittedBy: currentUserEmail,
+        unifiedTotalEntradas: totalEntradasLiquidas,
+        unifiedTotalCommitments: totalDespesasCiclo,
+        unifiedNetProfit: netProfit,
+        unifiedMasterShare70: masterShare70,
+        unifiedEvandroShare30: evandroShare30,
       }),
     [
       db,
@@ -569,6 +580,11 @@ export function FechamentoConfigTab({
       evandroAdvances,
       includeEvolution3Cycles,
       currentUserEmail,
+      totalEntradasLiquidas,
+      totalDespesasCiclo,
+      netProfit,
+      masterShare70,
+      evandroShare30,
     ]
   );
 
@@ -1231,7 +1247,61 @@ export function FechamentoConfigTab({
             )}
           </div>
 
-          {/* Resumo compacto de Entradas Inter */}
+          {/* Resumo compacto de Entradas Inter (ou Consolidado travado com toggle "Ver detalhamento bruto") */}
+          {isHistoricalFallback && cycleLocked && !showRawConsolidatedBreakdown ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Venda Bruta (Ref.)
+                  </p>
+                  <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                    {formatMoney(grossSales, hideValues)}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Total Entradas Inter
+                  </p>
+                  <p className="text-base font-extrabold num-value text-[#047857] dark:text-[#10B981] mt-0.5">
+                    {formatMoney(totalEntradasLiquidas, hideValues)}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Total Compromissos
+                  </p>
+                  <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                    {formatMoney(totalDespesasCiclo, hideValues)}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-dashed border-[#CBD5E1] dark:border-[#334155] px-3.5 py-2 text-xs">
+                <span className="text-[#475569] dark:text-[#94A3B8]">
+                  Campos zerados ocultos no modo histórico consolidado para leitura limpa.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowRawConsolidatedBreakdown(true)}
+                  className="text-xs font-bold text-[#0057B8] dark:text-[#60A5FA] hover:underline shrink-0"
+                >
+                  Ver detalhamento bruto
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+          {isHistoricalFallback && cycleLocked && showRawConsolidatedBreakdown && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowRawConsolidatedBreakdown(false)}
+                className="text-xs font-bold text-[#0057B8] dark:text-[#60A5FA] hover:underline"
+              >
+                Ocultar detalhamento bruto
+              </button>
+            </div>
+          )}
           <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-[#475569] dark:text-[#94A3B8]">
               Confirmadas no Inter ({interSummary.confirmedTransfers.length})
@@ -1672,6 +1742,8 @@ export function FechamentoConfigTab({
               </span>
             </div>
           </div>
+            </>
+          )}
         </section>
 
         {/* BLOCO 3: Sobra / Resultado Líquido & Divisão 70/30 + Comparativo App vs Planilha + Trava */}
@@ -2312,15 +2384,42 @@ export function FechamentoConfigTab({
         onNotify={onNotify}
       />
 
-      {/* Inline Categorias & Migração Segura (Master-only) */}
-      <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5">
-        <CategoryManagerSection
-          db={db}
-          hideValues={hideValues}
-          onSaveCategories={onSaveCategories}
-          onMigrateAndSaveCategories={onMigrateAndSaveCategories}
-          onNotify={onNotify}
-        />
+      {/* Collapsed-by-default Accordion Drawer: Categorias e Subcategorias (Master-only) */}
+      <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setCategoriesDrawerOpen((v) => !v)}
+          aria-expanded={categoriesDrawerOpen}
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left bg-[#F8FAFC] dark:bg-[#0B0F17]/70 hover:bg-[#F1F5F9] dark:hover:bg-[#141B29] transition-colors"
+        >
+          <div>
+            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+              Categorias e Subcategorias (Configuração)
+            </h2>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Gerenciar taxonomia de despesas e migração segura entre categorias
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0057B8] dark:text-[#60A5FA] shrink-0">
+            <span>{categoriesDrawerOpen ? 'Recolher' : 'Abrir'}</span>
+            {categoriesDrawerOpen ? (
+              <ChevronUp className="w-4 h-4" />
+            ) : (
+              <ChevronDown className="w-4 h-4" />
+            )}
+          </span>
+        </button>
+        {categoriesDrawerOpen && (
+          <div className="p-4 sm:p-5 border-t border-[#E2E8F0] dark:border-[#243044]">
+            <CategoryManagerSection
+              db={db}
+              hideValues={hideValues}
+              onSaveCategories={onSaveCategories}
+              onMigrateAndSaveCategories={onMigrateAndSaveCategories}
+              onNotify={onNotify}
+            />
+          </div>
+        )}
       </section>
 
       {/* Modal: Reabrir Ciclo para Ajuste (com registro obrigatório de motivo) */}

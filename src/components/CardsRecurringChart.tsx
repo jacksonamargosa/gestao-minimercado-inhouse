@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { BarChart3, ChevronLeft, ChevronRight } from 'lucide-react';
+import { BarChart3, ChevronLeft, ChevronRight, Info } from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -14,6 +14,7 @@ import { PALETTE, type LocalFinanceDB } from '../types/finance';
 import type { ThemeMode } from '../hooks/useTheme';
 import {
   computeCardsAndRecurringComparison,
+  getCycleHistoricalFallback,
   type CardsAndRecurringComparisonRow,
 } from '../storage/localDb';
 import {
@@ -105,9 +106,19 @@ export function CardsRecurringChart({
     () => computeCardsAndRecurringComparison(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
+  const historicalSummary = useMemo(
+    () => getCycleHistoricalFallback(db, selectedCompetencia).record,
+    [db, selectedCompetencia]
+  );
 
   const curLabel = formatCompetenciaShort(comparison.currentCompetencia);
   const nextLabel = formatCompetenciaShort(comparison.nextCompetencia);
+  const hasCurrentItemized =
+    comparison.currentCardsTotal > 0.005 || comparison.currentRecurringTotal > 0.005;
+  const hasAnyChartData =
+    hasCurrentItemized ||
+    comparison.nextCardsTotal > 0.005 ||
+    comparison.nextRecurringTotal > 0.005;
 
   return (
     <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
@@ -207,48 +218,69 @@ export function CardsRecurringChart({
         </div>
       </div>
 
+      {/* Notice when current cycle has no itemized breakdown (e.g. Historico_Fechamento consolidated) */}
+      {!hasCurrentItemized && (
+        <div className="rounded-xl border border-[#0057B8]/25 bg-[#0057B8]/6 px-3.5 py-2.5 text-xs text-[#475569] dark:text-[#94A3B8] flex items-start gap-2">
+          <Info className="w-4 h-4 text-[#0057B8] dark:text-[#60A5FA] shrink-0 mt-0.5" />
+          <span>
+            {historicalSummary
+              ? `O ciclo ${curLabel} está em Modo Histórico/Consolidado (total de compromissos: ${formatMoney(
+                  historicalSummary.totalCompromissos,
+                  hideValues
+                )}), sem detalhamento por cartão/recorrente.`
+              : `Ainda não há lançamentos detalhados de cartões ou contas recorrentes registrados em ${curLabel}.`}
+          </span>
+        </div>
+      )}
+
       {/* Grouped Bar Chart */}
-      <div className={compact ? 'h-48 w-full' : 'h-56 w-full'}>
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={comparison.rows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
-            <XAxis
-              dataKey="shortLabel"
-              tick={{ fill: colors.muted, fontSize: 11 }}
-              axisLine={false}
-              tickLine={false}
-            />
-            <YAxis
-              tick={{ fill: colors.muted, fontSize: 11 }}
-              axisLine={false}
-              tickLine={false}
-              tickFormatter={(v: number) => (hideValues ? '•••' : formatCompactBRL(v))}
-            />
-            <Tooltip
-              content={<ComparisonTooltip hideValues={hideValues} colors={colors} />}
-            />
-            <Legend wrapperStyle={{ fontSize: 11 }} />
-            {(cycleFilter === 'ambos' || cycleFilter === 'atual') && (
-              <Bar
-                dataKey="currentAmount"
-                name={`Ciclo atual (${curLabel})`}
-                fill={colors.accent}
-                radius={[6, 6, 0, 0]}
-                maxBarSize={36}
+      {hasAnyChartData ? (
+        <div className={compact ? 'h-48 w-full' : 'h-56 w-full'}>
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={comparison.rows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke={colors.border} vertical={false} />
+              <XAxis
+                dataKey="shortLabel"
+                tick={{ fill: colors.muted, fontSize: 11 }}
+                axisLine={false}
+                tickLine={false}
               />
-            )}
-            {(cycleFilter === 'ambos' || cycleFilter === 'proximo') && (
-              <Bar
-                dataKey="nextAmount"
-                name={`Próximo ciclo (${nextLabel})`}
-                fill={colors.evandro}
-                radius={[6, 6, 0, 0]}
-                maxBarSize={36}
+              <YAxis
+                tick={{ fill: colors.muted, fontSize: 11 }}
+                axisLine={false}
+                tickLine={false}
+                tickFormatter={(v: number) => (hideValues ? '•••' : formatCompactBRL(v))}
               />
-            )}
-          </BarChart>
-        </ResponsiveContainer>
-      </div>
+              <Tooltip
+                content={<ComparisonTooltip hideValues={hideValues} colors={colors} />}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              {(cycleFilter === 'ambos' || cycleFilter === 'atual') && (
+                <Bar
+                  dataKey="currentAmount"
+                  name={`Ciclo atual (${curLabel})`}
+                  fill={colors.accent}
+                  radius={[6, 6, 0, 0]}
+                  maxBarSize={36}
+                />
+              )}
+              {(cycleFilter === 'ambos' || cycleFilter === 'proximo') && (
+                <Bar
+                  dataKey="nextAmount"
+                  name={`Próximo ciclo (${nextLabel})`}
+                  fill={colors.evandro}
+                  radius={[6, 6, 0, 0]}
+                  maxBarSize={36}
+                />
+              )}
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      ) : (
+        <div className="rounded-xl border border-dashed border-[#CBD5E1] dark:border-[#334155] py-8 text-center text-xs text-[#64748B] dark:text-[#94A3B8]">
+          Sem dados itemizados em {curLabel} ou {nextLabel} para plotar o comparativo por cartão.
+        </div>
+      )}
     </section>
   );
 }

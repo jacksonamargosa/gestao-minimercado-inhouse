@@ -24,8 +24,10 @@ import {
   computeCycleBillsBreakdown,
   computeMonthTotals,
   computeRestockCeilingSummary,
+  getCategories,
   getTransactionOriginBadge,
   isCycleLocked,
+  type ManualInvoiceLinkPatch,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -38,6 +40,10 @@ import { FaturasCartoesTab } from './FaturasCartoesTab';
 import { BoletosPixTab } from './BoletosPixTab';
 import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
 import { FutureCashRadarCard } from './FutureCashRadarCard';
+import {
+  RecurringBatchLauncher,
+  type RecurringBatchItemPayload,
+} from './RecurringBatchLauncher';
 
 interface ComprasCustosTabProps {
   db: LocalFinanceDB;
@@ -72,6 +78,11 @@ interface ComprasCustosTabProps {
   onBulkMarkPaid: (txs: FinanceTransaction[]) => void;
   onBulkDeleteTransactions: (txs: FinanceTransaction[], scope: 'single' | 'future') => void;
   onPullRecurringFixedExpenses?: (competencia: string) => void;
+  onSaveRecurringRules?: (rules: RecurringExpenseRule[], logSummary?: string) => void;
+  onBatchInsertRecurring?: (items: RecurringBatchItemPayload[]) => void;
+  onToggleExcludedFromMonthCost?: (tx: FinanceTransaction) => void;
+  onLinkManualInvoiceMatches?: (patches: ManualInvoiceLinkPatch[]) => void;
+  onBeforeBatchImportSnapshot?: (reason: string) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -109,11 +120,18 @@ export function ComprasCustosTab({
   onBulkMarkPaid,
   onBulkDeleteTransactions,
   onPullRecurringFixedExpenses,
+  onSaveRecurringRules,
+  onBatchInsertRecurring,
+  onToggleExcludedFromMonthCost,
+  onLinkManualInvoiceMatches,
+  onBeforeBatchImportSnapshot,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
   const isMaster = effectiveRole === 'master';
   const [originFilter, setOriginFilter] = useState<PurchaseOriginFilter>('todos');
+  const [recurringLauncherOpen, setRecurringLauncherOpen] = useState(false);
+  const categories = useMemo(() => getCategories(db), [db]);
   const effectiveFilter: OfficialPaymentFilter =
     !isMaster && selectedPaymentFilter === 'Boletos e Pix' ? 'Todos' : selectedPaymentFilter;
 
@@ -178,7 +196,7 @@ export function ComprasCustosTab({
           <div className="text-center min-w-0">
             <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
               <span className="truncate">
-                {isMaster ? 'Compras / Custos' : 'Compras / Cartões'} ·{' '}
+                {isMaster ? 'Saídas' : 'Saídas / Cartões'} ·{' '}
                 {formatCompetenciaLong(selectedCompetencia)}
               </span>
               {cycleLocked && <Lock className="w-4 h-4 text-[#047857] dark:text-[#10B981] shrink-0" />}
@@ -219,12 +237,12 @@ export function ComprasCustosTab({
           </button>
         </div>
 
-        {/* Unified Filter Bar + Master Quick Importar Fatura */}
+        {/* Unified Filter Bar + Master Quick Actions */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div
             className="flex items-center gap-1.5 overflow-x-auto scroll-strip pb-0.5 min-w-0"
             role="tablist"
-            aria-label="Filtros de Compras e Custos"
+            aria-label="Filtros de Saídas"
           >
             {visibleFilters.map((opt) => {
               const active = effectiveFilter === opt.id;
@@ -249,15 +267,27 @@ export function ComprasCustosTab({
 
           {isMaster && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {onPullRecurringFixedExpenses && !cycleLocked && (
+              {onBatchInsertRecurring ? (
                 <button
                   type="button"
-                  onClick={() => onPullRecurringFixedExpenses(selectedCompetencia)}
+                  onClick={() => setRecurringLauncherOpen(true)}
                   className="min-h-[40px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors bg-[#047857]/10 dark:bg-[#10B981]/15 border-[#047857]/35 dark:border-[#10B981]/40 text-[#047857] dark:text-[#34D399] hover:bg-[#047857]/18"
                 >
                   <CopyCheck className="w-4 h-4 shrink-0" />
-                  <span>Puxar contas fixas recorrentes</span>
+                  <span>Lançar Recorrentes do Mês</span>
                 </button>
+              ) : (
+                onPullRecurringFixedExpenses &&
+                !cycleLocked && (
+                  <button
+                    type="button"
+                    onClick={() => onPullRecurringFixedExpenses(selectedCompetencia)}
+                    className="min-h-[40px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors bg-[#047857]/10 dark:bg-[#10B981]/15 border-[#047857]/35 dark:border-[#10B981]/40 text-[#047857] dark:text-[#34D399] hover:bg-[#047857]/18"
+                  >
+                    <CopyCheck className="w-4 h-4 shrink-0" />
+                    <span>Lançar Recorrentes do Mês</span>
+                  </button>
+                )
               )}
               <button
                 type="button"
@@ -318,7 +348,7 @@ export function ComprasCustosTab({
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5">
             <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-              Total Compras / Custos
+              Total de Saídas
             </p>
             <p className="text-lg sm:text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
               {formatMoney(monthTotals.totalContasPagar, hideValues)}
@@ -382,6 +412,10 @@ export function ComprasCustosTab({
           originFilter={originFilter}
           onRequestAddTransactions={onRequestAddTransactions}
           onToggleChecked={onToggleChecked}
+          onToggleExcludedFromMonthCost={onToggleExcludedFromMonthCost}
+          onOpenRecurringLauncher={
+            onBatchInsertRecurring ? () => setRecurringLauncherOpen(true) : undefined
+          }
           onEditTransaction={onEditBillTransaction}
           onDeleteTransaction={onDeleteTransaction}
           onBulkMarkPaid={onBulkMarkPaid}
@@ -413,6 +447,8 @@ export function ComprasCustosTab({
             onToggleChecked={onToggleChecked}
             onEditCardTransaction={onEditCardTransaction}
             onReconcileInvoice={onReconcileInvoice}
+            onLinkManualInvoiceMatches={onLinkManualInvoiceMatches}
+            onBeforeBatchImportSnapshot={onBeforeBatchImportSnapshot}
             onDeleteTransaction={onDeleteTransaction}
             onNavigateTab={onNavigateTab}
             onNotify={onNotify}
@@ -516,6 +552,20 @@ export function ComprasCustosTab({
             </section>
           )}
         </>
+      )}
+
+      {isMaster && onBatchInsertRecurring && onSaveRecurringRules && (
+        <RecurringBatchLauncher
+          isOpen={recurringLauncherOpen}
+          onClose={() => setRecurringLauncherOpen(false)}
+          db={db}
+          competencia={selectedCompetencia}
+          categories={categories}
+          isMonthLocked={cycleLocked}
+          canEditCatalog={isMaster}
+          onBatchInsert={onBatchInsertRecurring}
+          onSaveRecurringRules={onSaveRecurringRules}
+        />
       )}
     </div>
   );

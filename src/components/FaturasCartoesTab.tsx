@@ -53,6 +53,7 @@ import {
   isCycleLocked,
   looksLikeConsolidatedInvoiceTx,
   matchesPurchaseOriginFilter,
+  type ManualInvoiceLinkPatch,
 } from '../storage/localDb';
 import type { ThemeMode } from '../hooks/useTheme';
 import { CardsRecurringChart } from './CardsRecurringChart';
@@ -95,6 +96,8 @@ interface FaturasCartoesTabProps {
     scope: 'single' | 'future'
   ) => void;
   onReconcileInvoice?: (invoiceId: string, itemIds: string[]) => void;
+  onLinkManualInvoiceMatches?: (patches: ManualInvoiceLinkPatch[]) => void;
+  onBeforeBatchImportSnapshot?: (reason: string) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
@@ -117,6 +120,8 @@ export function FaturasCartoesTab({
   onToggleChecked,
   onEditCardTransaction,
   onReconcileInvoice,
+  onLinkManualInvoiceMatches,
+  onBeforeBatchImportSnapshot,
   onDeleteTransaction,
   onNavigateTab,
   onNotify,
@@ -504,6 +509,8 @@ export function FaturasCartoesTab({
         {
           sourceFormat: payload.sourceFormat,
           tableRows: payload.tableRows,
+          resumoSheetTotalBRL: payload.resumoSheetTotalBRL,
+          detectedSheets: payload.detectedSheets,
           isScannedPdfWarning: payload.isScannedPdfWarning,
         }
       );
@@ -535,6 +542,21 @@ export function FaturasCartoesTab({
 
   const handleConfirmImport = () => {
     if (parsedItems.length === 0) return;
+
+    const unresolvedManualMatches = parsedItems.filter(
+      (i) =>
+        i.selected &&
+        i.importClassification === 'possivel_match_manual' &&
+        !i.manualMatchResolution
+    );
+    if (unresolvedManualMatches.length > 0) {
+      onNotify(
+        `Decida o destino de ${unresolvedManualMatches.length} possível(is) match(es) manual(is) (Vincular, Manter separado ou Ignorar) antes de confirmar.`,
+        'warning'
+      );
+      return;
+    }
+
     const originTag =
       parseResult?.sourceFormat === 'xlsx'
         ? 'XLSX'
@@ -546,31 +568,68 @@ export function FaturasCartoesTab({
     const forcedDupIds = new Set(
       parsedItems.filter((i) => i.forceImportDuplicate).map((i) => i.tempId)
     );
+    const lockedSet = new Set(
+      [
+        ...Object.keys(db.monthlyClosings || {}),
+        ...Object.keys(db.lockedCycles || {}),
+        ...Object.keys(db.historicoFechamento || {}),
+      ].filter((comp) => isCycleLocked(db, comp))
+    );
     const built = buildTransactionsFromImportedInvoice(
       parsedItems,
       db.transactions,
       includeCurrentLine,
       currentUserEmail,
       forcedDupIds,
-      originTag
+      originTag,
+      lockedSet
     );
-    if (built.transactions.length === 0) {
-      onNotify('Nenhum lançamento novo selecionado para importar.', 'warning');
+    if (built.transactions.length === 0 && built.manualLinksToApply.length === 0) {
+      onNotify('Nenhum lançamento novo ou vínculo selecionado para importar.', 'warning');
       return;
     }
-    const enriched = built.transactions.map((tx) => {
-      const inf = inferCategoryAndSubcategory(tx.description, 'cartao', undefined, categories);
-      return {
-        ...tx,
-        category: inf.category,
-        subcategory: inf.subcategory,
-      };
-    });
-    onRequestAddTransactions(
-      enriched,
-      undefined,
-      `${enriched.length} lançamento(s) da fatura ${importCard} importado(s) (${originTag}).`
+
+    // Automatic pre-import safety snapshot logged to audit trail
+    onBeforeBatchImportSnapshot?.(
+      `Snapshot pré-importação de fatura ${importCard} (${selectedCompetencia}, ${originTag})`
     );
+
+    if (built.manualLinksToApply.length > 0) {
+      onLinkManualInvoiceMatches?.(built.manualLinksToApply);
+    }
+
+    if (built.transactions.length > 0) {
+      const enriched = built.transactions.map((tx) => {
+        const inf = inferCategoryAndSubcategory(tx.description, 'cartao', undefined, categories);
+        return {
+          ...tx,
+          category: inf.category,
+          subcategory: inf.subcategory,
+        };
+      });
+      const lockedNote =
+        built.skippedLockedFutureCycles.length > 0
+          ? ` · Ciclos travados preservados: ${built.skippedLockedFutureCycles.join(', ')}`
+          : '';
+      const linkNote =
+        built.manualLinksToApply.length > 0
+          ? ` · ${built.manualLinksToApply.length} vínculo(s) manual(is)`
+          : '';
+      const futureNote =
+        built.projectedFutureCount > 0
+          ? ` · +${built.projectedFutureCount} parcela(s) futura(s) k/N projetada(s)`
+          : '';
+      onRequestAddTransactions(
+        enriched,
+        undefined,
+        `${enriched.length} lançamento(s) da fatura ${importCard} importado(s) (${originTag})${linkNote}${futureNote}${lockedNote}.`
+      );
+    } else if (built.manualLinksToApply.length > 0) {
+      onNotify(
+        `${built.manualLinksToApply.length} lançamento(s) manual(is) vinculado(s) à fatura ${importCard} sem duplicar.`
+      );
+    }
+
     setParsedItems([]);
     setParseResult(null);
     setImportText('');
@@ -590,7 +649,14 @@ export function FaturasCartoesTab({
   const importSummary = useMemo(() => {
     const debitItems = parsedItems.filter((i) => isDebitInvoiceCategory(i.category));
     const separatedItems = parsedItems.filter((i) => !isDebitInvoiceCategory(i.category));
-    const selectedDebits = debitItems.filter((i) => i.selected);
+    const selectedDebits = debitItems.filter(
+      (i) =>
+        i.selected &&
+        !(
+          i.importClassification === 'possivel_match_manual' &&
+          i.manualMatchResolution === 'ignorar'
+        )
+    );
     const selectedDebitsTotal = Number(
       selectedDebits.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
     );
@@ -613,6 +679,18 @@ export function FaturasCartoesTab({
     const pdfDiff =
       pdfTotal !== null ? Number((selectedDebitsTotal - pdfTotal).toFixed(2)) : null;
 
+    const newCount = debitItems.filter((i) => i.importClassification === 'novo').length;
+    const duplicateCount = debitItems.filter((i) => i.importClassification === 'ja_existe').length;
+    const manualMatchItems = debitItems.filter(
+      (i) => i.importClassification === 'possivel_match_manual'
+    );
+    const unresolvedManualCount = manualMatchItems.filter(
+      (i) => i.selected && !i.manualMatchResolution
+    ).length;
+    const linkedCount = manualMatchItems.filter(
+      (i) => i.selected && i.manualMatchResolution === 'vincular'
+    ).length;
+
     return {
       debitItems,
       separatedItems,
@@ -623,6 +701,11 @@ export function FaturasCartoesTab({
       saldoAnteriorTotal,
       pdfTotal,
       pdfDiff,
+      newCount,
+      duplicateCount,
+      manualMatchCount: manualMatchItems.length,
+      unresolvedManualCount,
+      linkedCount,
     };
   }, [parsedItems, parseResult]);
 
@@ -1066,202 +1149,399 @@ export function FaturasCartoesTab({
               )}
 
               {parsedItems.length > 0 && (
-                <div className="space-y-2.5 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
-                  {/* Reconciliation Card: Total Calculado vs. Total do PDF + Separados */}
-                  <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3 space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                        Conferência da Fatura
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleExportCleanCsv}
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline"
+                <div
+                  className="fixed inset-0 z-[78] flex items-center justify-center bg-slate-950/60 p-3 sm:p-5 backdrop-blur-xs"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Prévia de Importação da Fatura"
+                >
+                  <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] shadow-2xl">
+                    {/* Modal Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0F172A] px-5 py-4">
+                      <div>
+                        <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                          <FileSpreadsheet className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
+                          <span>
+                            Conferência da Fatura — {importCard} ({formatCompetenciaLong(selectedCompetencia)})
+                          </span>
+                        </h3>
+                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                          Origem: {(parseResult?.sourceFormat || 'text').toUpperCase()}
+                          {parseResult?.detectedSheets && parseResult.detectedSheets.length > 0
+                            ? ` · Abas lidas: ${parseResult.detectedSheets.join(', ')}`
+                            : ''}
+                          {' · '}Backup de segurança automático antes de gravar
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleExportCleanCsv}
+                          className="min-h-[34px] px-3 rounded-lg border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] inline-flex items-center gap-1.5 text-xs font-semibold text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#F4F6F8]"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>CSV limpo</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setParsedItems([]);
+                            setParseResult(null);
+                          }}
+                          aria-label="Fechar prévia"
+                          className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-[#475569] hover:bg-[#E2E8F0]/60 dark:hover:bg-[#1E293B]"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Top Reconciliation KPIs */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 border-b border-[#E2E8F0] dark:border-[#243044] px-5 py-3.5 bg-white dark:bg-[#141B29]">
+                      <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3">
+                        <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                          Total Calculado ({importSummary.selectedDebitsCount} débito(s))
+                        </p>
+                        <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                          {formatMoney(importSummary.selectedDebitsTotal, hideValues)}
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3">
+                        <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                          {parseResult?.resumoSheetTotalBRL !== null &&
+                          parseResult?.resumoSheetTotalBRL !== undefined
+                            ? 'Total Impresso (aba Resumo)'
+                            : 'Total Impresso na Fatura'}
+                        </p>
+                        <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
+                          {importSummary.pdfTotal !== null
+                            ? formatMoney(importSummary.pdfTotal, hideValues)
+                            : 'Não informado'}
+                        </p>
+                      </div>
+                      <div
+                        className={`rounded-xl border p-3 ${
+                          importSummary.pdfDiff === null
+                            ? 'border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17]'
+                            : Math.abs(importSummary.pdfDiff) <= 0.05
+                              ? 'border-[#047857]/35 bg-[#ECFDF5] dark:bg-[#10B981]/12'
+                              : 'border-[#B45309]/45 bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15'
+                        }`}
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Exportar CSV limpo</span>
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#475569] dark:text-[#94A3B8]">
-                        Total Calculado ({importSummary.selectedDebitsCount} débito(s))
-                      </span>
-                      <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatMoney(importSummary.selectedDebitsTotal, hideValues)}
-                      </strong>
-                    </div>
-                    {importSummary.pdfTotal !== null && (
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[#475569] dark:text-[#94A3B8]">
-                          Total informado no PDF
-                        </span>
-                        <strong
-                          className={`num-value ${
-                            importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) <= 0.05
-                              ? 'text-[#047857] dark:text-[#10B981]'
-                              : 'text-[#B45309] dark:text-[#F59E0B]'
+                        <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                          Diferença de Conferência
+                        </p>
+                        <p
+                          className={`text-lg font-extrabold num-value mt-0.5 ${
+                            importSummary.pdfDiff === null
+                              ? 'text-[#64748B]'
+                              : Math.abs(importSummary.pdfDiff) <= 0.05
+                                ? 'text-[#047857] dark:text-[#10B981]'
+                                : 'text-[#B45309] dark:text-[#F59E0B]'
                           }`}
                         >
-                          {formatMoney(importSummary.pdfTotal, hideValues)}
-                          {importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.05
-                            ? ` (dif. ${importSummary.pdfDiff > 0 ? '+' : ''}${formatMoney(importSummary.pdfDiff, hideValues)})`
-                            : ' · Bate'}
-                        </strong>
+                          {importSummary.pdfDiff === null
+                            ? '—'
+                            : Math.abs(importSummary.pdfDiff) <= 0.05
+                              ? 'R$ 0,00 · Bate'
+                              : `${importSummary.pdfDiff > 0 ? '+' : ''}${formatMoney(importSummary.pdfDiff, hideValues)}`}
+                        </p>
                       </div>
-                    )}
-                    {(importSummary.creditsAndDiscountsTotal > 0 ||
-                      importSummary.saldoAnteriorTotal > 0) && (
-                      <div className="pt-1 border-t border-[#0057B8]/20 dark:border-[#3B82F6]/20 text-[11px] text-[#475569] dark:text-[#94A3B8] space-y-0.5">
-                        {importSummary.creditsAndDiscountsTotal > 0 && (
-                          <div className="flex items-center justify-between">
-                            <span>Créditos / Pagamentos / Descontos (fora da soma)</span>
-                            <span className="num-value font-semibold text-[#047857] dark:text-[#10B981]">
-                              {formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}
-                            </span>
-                          </div>
-                        )}
-                        {importSummary.saldoAnteriorTotal > 0 && (
-                          <div className="flex items-center justify-between">
-                            <span>Saldo Anterior / Pendente (fora da soma)</span>
-                            <span className="num-value font-semibold">
-                              {formatMoney(importSummary.saldoAnteriorTotal, hideValues)}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                    </div>
 
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                      Débitos do Mês ({importSummary.selectedDebitsCount}/
-                      {importSummary.debitItems.length})
-                    </span>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                      <input
-                        type="checkbox"
-                        checked={includeCurrentLine}
-                        onChange={(e) => setIncludeCurrentLine(e.target.checked)}
-                      />
-                      <span>Incluir parcela atual</span>
-                    </label>
-                  </div>
+                    {/* Divergence / Manual-Match Warnings */}
+                    <div className="px-5 pt-3 space-y-2">
+                      {importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.05 && (
+                        <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>
+                            <strong>Atenção à divergência:</strong> a soma selecionada difere em{' '}
+                            <strong className="num-value">
+                              {formatMoney(Math.abs(importSummary.pdfDiff), hideValues)}
+                            </strong>{' '}
+                            do total impresso da fatura. Verifique se há créditos, saldo anterior ou
+                            itens desmarcados antes de confirmar.
+                          </span>
+                        </div>
+                      )}
+                      {importSummary.unresolvedManualCount > 0 && (
+                        <div className="rounded-xl border border-[#7C3AED]/40 bg-[#7C3AED]/8 dark:bg-[#8B5CF6]/15 px-3.5 py-2.5 text-xs text-[#5B21B6] dark:text-[#DDD6FE] flex items-start gap-2">
+                          <Link2 className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>
+                            <strong>
+                              {importSummary.unresolvedManualCount} possível(is) match(es) manual(is)
+                            </strong>{' '}
+                            encontrado(s): escolha abaixo se deseja <strong>Vincular à fatura</strong>,{' '}
+                            <strong>Manter separado</strong> ou <strong>Ignorar</strong>. Nenhum
+                            lançamento manual é sobrescrito automaticamente.
+                          </span>
+                        </div>
+                      )}
 
-                  <div className="max-h-60 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl">
-                    {importSummary.debitItems.map((item) => (
-                      <div
-                        key={item.tempId}
-                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-[#F4F6F8] dark:hover:bg-[#0B0F17]"
-                      >
-                        <label className="flex items-start gap-2 min-w-0 flex-1 cursor-pointer">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-md bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] font-bold text-[11px]">
+                            Novos: {importSummary.newCount}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1] font-bold text-[11px]">
+                            Já existem: {importSummary.duplicateCount}
+                          </span>
+                          {importSummary.manualMatchCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-[#EDE9FE] dark:bg-[#8B5CF6]/20 text-[#6D28D9] dark:text-[#C4B5FD] font-bold text-[11px]">
+                              Possível match manual: {importSummary.manualMatchCount}
+                            </span>
+                          )}
+                        </div>
+                        <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#475569] dark:text-[#94A3B8] cursor-pointer">
                           <input
                             type="checkbox"
-                            className="mt-0.5"
-                            checked={item.selected}
-                            onChange={(e) =>
-                              setParsedItems((prev) =>
-                                prev.map((p) =>
-                                  p.tempId === item.tempId
-                                    ? {
-                                        ...p,
-                                        selected: e.target.checked,
-                                        forceImportDuplicate:
-                                          p.isDuplicate && e.target.checked ? true : p.forceImportDuplicate,
-                                      }
-                                    : p
-                                )
-                              )
-                            }
+                            checked={includeCurrentLine}
+                            onChange={(e) => setIncludeCurrentLine(e.target.checked)}
+                            className="accent-[#0057B8]"
                           />
-                          <div className="min-w-0">
-                            <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                              {item.description}
-                            </p>
-                            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                              {formatISOToBR(item.purchaseDate)} · {item.currentInstallment}/
-                              {item.totalInstallments}
-                              {item.category === 'tarifa_anuidade' ? ' · Anuidade/Tarifa' : ''}
-                              {item.category === 'encargo' ? ' · Encargo' : ''}
-                              {item.futureInstallmentsToCreate > 0
-                                ? ` · +${item.futureInstallmentsToCreate} futura(s)`
-                                : ''}
-                            </p>
-                            {item.isDuplicate && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] font-bold text-[#B45309] dark:text-[#F59E0B]">
-                                  {item.forceImportDuplicate
-                                    ? 'Duplicata liberada (será registrada na observação)'
-                                    : 'Já existe (mesmo Cartão+Data+Valor+Parcela)'}
-                                </span>
-                                {!item.forceImportDuplicate && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
+                          <span>Incluir parcela atual do ciclo (além das futuras k+1..N)</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    {/* Scrollable Items List */}
+                    <div className="flex-1 overflow-y-auto px-5 py-3 space-y-3">
+                      <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl overflow-hidden">
+                        {importSummary.debitItems.map((item) => {
+                          const isManualMatch =
+                            item.importClassification === 'possivel_match_manual';
+                          return (
+                            <div
+                              key={item.tempId}
+                              className={`px-3.5 py-2.5 flex flex-col gap-2 text-xs ${
+                                isManualMatch
+                                  ? 'bg-[#7C3AED]/5 dark:bg-[#8B5CF6]/10'
+                                  : item.isDuplicate
+                                    ? 'bg-[#F8FAFC] dark:bg-[#0B0F17]/70 opacity-80'
+                                    : 'bg-white dark:bg-[#141B29]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    className="mt-0.5 accent-[#0057B8]"
+                                    checked={item.selected}
+                                    onChange={(e) =>
                                       setParsedItems((prev) =>
                                         prev.map((p) =>
                                           p.tempId === item.tempId
-                                            ? { ...p, selected: true, forceImportDuplicate: true }
+                                            ? {
+                                                ...p,
+                                                selected: e.target.checked,
+                                                forceImportDuplicate:
+                                                  p.isDuplicate && e.target.checked
+                                                    ? true
+                                                    : p.forceImportDuplicate,
+                                              }
                                             : p
                                         )
                                       )
                                     }
-                                    className="px-2 py-0.5 rounded-md border border-[#B45309]/40 bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/15 text-[10px] font-bold text-[#92400E] dark:text-[#FCD34D] hover:bg-[#FEF3C7]"
-                                  >
-                                    Importar mesmo assim
-                                  </button>
-                                )}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                                        {item.description}
+                                      </p>
+                                      {item.importClassification === 'novo' && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] text-[10px] font-bold">
+                                          Novo (adicionar)
+                                        </span>
+                                      )}
+                                      {item.importClassification === 'ja_existe' && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
+                                          Já existe (não duplicar)
+                                        </span>
+                                      )}
+                                      {isManualMatch && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#EDE9FE] dark:bg-[#8B5CF6]/25 text-[#6D28D9] dark:text-[#DDD6FE] text-[10px] font-bold">
+                                          Possível match manual
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                                      {formatISOToBR(item.purchaseDate)} · Parcela{' '}
+                                      {item.currentInstallment}/{item.totalInstallments}
+                                      {item.category === 'tarifa_anuidade' ? ' · Anuidade/Tarifa' : ''}
+                                      {item.category === 'encargo' ? ' · Encargo' : ''}
+                                      {item.futureInstallmentsToCreate > 0
+                                        ? ` · +${item.futureInstallmentsToCreate} parcela(s) futura(s) em 2027-01+`
+                                        : ''}
+                                    </p>
+                                    {item.isDuplicate && (
+                                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                        <span className="text-[10px] font-semibold text-[#B45309] dark:text-[#F59E0B]">
+                                          {item.forceImportDuplicate
+                                            ? 'Duplicata liberada (será registrada na observação)'
+                                            : item.duplicateMatchSummary ||
+                                              'Mesma chave Cartão+Data+Valor+Parcela'}
+                                        </span>
+                                        {!item.forceImportDuplicate && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setParsedItems((prev) =>
+                                                prev.map((p) =>
+                                                  p.tempId === item.tempId
+                                                    ? {
+                                                        ...p,
+                                                        selected: true,
+                                                        forceImportDuplicate: true,
+                                                      }
+                                                    : p
+                                                )
+                                              )
+                                            }
+                                            className="px-2 py-0.5 rounded-md border border-[#B45309]/40 bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/15 text-[10px] font-bold text-[#92400E] dark:text-[#FCD34D]"
+                                          >
+                                            Importar mesmo assim
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                </label>
+                                <span className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+                                  {formatMoney(item.installmentAmount, hideValues)}
+                                </span>
                               </div>
-                            )}
-                          </div>
-                        </label>
-                        <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
-                          {formatMoney(item.installmentAmount, hideValues)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
 
-                  {/* Explicitly Separated Non-Purchase Items (Credits / Payments / Discounts / Saldo Anterior) */}
-                  {importSummary.separatedItems.length > 0 && (
-                    <div className="space-y-1">
-                      <p className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
-                        Separados automaticamente fora da soma de compras (
-                        {importSummary.separatedItems.length})
-                      </p>
-                      <div className="max-h-32 overflow-y-auto divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-dashed border-[#CBD5E1] dark:border-[#334155] rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17]/70">
-                        {importSummary.separatedItems.map((item) => (
-                          <div
-                            key={item.tempId}
-                            className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]"
-                          >
-                            <div className="min-w-0">
-                              <p className="font-semibold truncate">{item.description}</p>
-                              <p className="text-[10px]">
-                                {formatISOToBR(item.purchaseDate)} ·{' '}
-                                {item.category === 'saldo_anterior'
-                                  ? 'Saldo Anterior/Pendente'
-                                  : item.category === 'desconto'
-                                    ? 'Desconto'
-                                    : 'Crédito / Pagamento / Estorno'}
-                              </p>
+                              {/* Explicit resolution buttons for Possível match manual */}
+                              {isManualMatch && item.selected && (
+                                <div className="pl-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1.5 border-t border-[#7C3AED]/20">
+                                  <span className="text-[11px] font-medium text-[#5B21B6] dark:text-[#DDD6FE]">
+                                    {item.manualMatchSummary}
+                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    {(
+                                      [
+                                        { id: 'vincular', label: 'Vincular à fatura' },
+                                        { id: 'manter_separado', label: 'Manter separado' },
+                                        { id: 'ignorar', label: 'Ignorar' },
+                                      ] as const
+                                    ).map((opt) => {
+                                      const active = item.manualMatchResolution === opt.id;
+                                      return (
+                                        <button
+                                          key={opt.id}
+                                          type="button"
+                                          onClick={() =>
+                                            setParsedItems((prev) =>
+                                              prev.map((p) =>
+                                                p.tempId === item.tempId
+                                                  ? { ...p, manualMatchResolution: opt.id }
+                                                  : p
+                                              )
+                                            )
+                                          }
+                                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                                            active
+                                              ? opt.id === 'vincular'
+                                                ? 'bg-[#047857] text-white border-transparent'
+                                                : opt.id === 'manter_separado'
+                                                  ? 'bg-[#0057B8] text-white border-transparent'
+                                                  : 'bg-[#475569] text-white border-transparent'
+                                              : 'bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#CBD5E1] border-[#CBD5E1] dark:border-[#334155] hover:border-[#0057B8]'
+                                          }`}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
                             </div>
-                            <span className="font-bold num-value shrink-0">
-                              {formatMoney(item.installmentAmount, hideValues)}
-                            </span>
+                          );
+                        })}
+                      </div>
+
+                      {/* Explicitly Separated Non-Purchase Items */}
+                      {importSummary.separatedItems.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
+                            Separados automaticamente fora da soma de compras (
+                            {importSummary.separatedItems.length})
+                          </p>
+                          <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-dashed border-[#CBD5E1] dark:border-[#334155] rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17]/70">
+                            {importSummary.separatedItems.map((item) => (
+                              <div
+                                key={item.tempId}
+                                className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]"
+                              >
+                                <div className="min-w-0">
+                                  <p className="font-semibold truncate">{item.description}</p>
+                                  <p className="text-[10px]">
+                                    {formatISOToBR(item.purchaseDate)} ·{' '}
+                                    {item.category === 'saldo_anterior'
+                                      ? 'Saldo Anterior/Pendente'
+                                      : item.category === 'desconto'
+                                        ? 'Desconto'
+                                        : 'Crédito / Pagamento / Estorno'}
+                                  </p>
+                                </div>
+                                <span className="font-bold num-value shrink-0">
+                                  {formatMoney(item.installmentAmount, hideValues)}
+                                </span>
+                              </div>
+                            ))}
                           </div>
-                        ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Modal Footer */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0F172A] px-5 py-3.5">
+                      <div className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                        {importSummary.creditsAndDiscountsTotal > 0 && (
+                          <span className="mr-3">
+                            Créditos/Desc.:{' '}
+                            <strong className="num-value text-[#047857] dark:text-[#10B981]">
+                              {formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}
+                            </strong>
+                          </span>
+                        )}
+                        {importSummary.saldoAnteriorTotal > 0 && (
+                          <span>
+                            Saldo Anterior:{' '}
+                            <strong className="num-value">
+                              {formatMoney(importSummary.saldoAnteriorTotal, hideValues)}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setParsedItems([]);
+                            setParseResult(null);
+                          }}
+                          className="min-h-[42px] px-4 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1]"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={importSummary.unresolvedManualCount > 0}
+                          onClick={handleConfirmImport}
+                          className="min-h-[42px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                          Confirmar importação ({importSummary.selectedDebitsCount} item(ns) ·{' '}
+                          {formatMoney(importSummary.selectedDebitsTotal, hideValues)})
+                          {importSummary.linkedCount > 0
+                            ? ` · ${importSummary.linkedCount} vínculo(s)`
+                            : ''}
+                        </button>
                       </div>
                     </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={handleConfirmImport}
-                    className="w-full min-h-[46px] rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white text-sm font-semibold"
-                  >
-                    Confirmar e importar {importSummary.selectedDebitsCount} débito(s) (
-                    {formatMoney(importSummary.selectedDebitsTotal, hideValues)})
-                  </button>
+                  </div>
                 </div>
               )}
             </div>

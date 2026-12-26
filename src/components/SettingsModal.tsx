@@ -62,7 +62,12 @@ import {
   getAllCards,
   getCardActiveFutureInstallmentsCount,
 } from '../storage/localDb';
-import { downloadDatedExcelBackup } from '../utils/backupWorkbook';
+import {
+  downloadDatedExcelBackup,
+  downloadSafetySnapshotCsv,
+  downloadSafetySnapshotJson,
+  getLatestSafetySnapshotMeta,
+} from '../utils/backupWorkbook';
 import {
   formatCompetenciaShort,
   formatISOToBR,
@@ -124,6 +129,7 @@ interface SettingsModalProps {
   }) => void;
   onSaveMonthlyTemplates: (templates: MonthlyPaymentTemplateItem[]) => void;
   onImportBackupJSON: (jsonText: string) => void;
+  onCaptureSafetySnapshot?: (reason: string) => void;
   onLogout: () => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -178,12 +184,14 @@ export function SettingsModal({
   onMigrateAndSaveCategories,
   onSaveMonthlyTemplates,
   onImportBackupJSON,
+  onCaptureSafetySnapshot,
   onLogout,
   onNotify,
 }: SettingsModalProps) {
   const isMasterView = realRole === 'master' && effectiveRole === 'master';
   const isSecundarioView = effectiveRole === 'secundario';
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [snapshotMeta, setSnapshotMeta] = useState(() => getLatestSafetySnapshotMeta());
 
   // App vs Google Sheets divergence checker state
   const [isComparing, setIsComparing] = useState(false);
@@ -1648,6 +1656,63 @@ export function SettingsModal({
               <Upload className="w-4 h-4" />
               <span>Importar / restaurar backup (.json)</span>
             </button>
+
+            {/* Snapshot de Segurança Pré-Refatoração / Pré-Importação */}
+            <div className="p-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#243044] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Snapshot Local de Segurança (Pré-Importação / Migração)
+                  </p>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    {snapshotMeta
+                      ? `Último snapshot: ${new Date(snapshotMeta.createdAt).toLocaleString('pt-BR')} · ${snapshotMeta.reason} (${snapshotMeta.transactionsCount} saídas, ${snapshotMeta.transfersCount} entradas, ${snapshotMeta.historicoCount} ciclos históricos)`
+                      : 'Gere uma cópia local instantânea antes de importações em lote ou ajustes estruturais.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {onCaptureSafetySnapshot && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCaptureSafetySnapshot('Snapshot manual via Configurações');
+                      setSnapshotMeta(getLatestSafetySnapshotMeta());
+                    }}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>Salvar Snapshot Local</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCaptureSafetySnapshot?.('Download Snapshot JSON');
+                    setSnapshotMeta(getLatestSafetySnapshotMeta());
+                    const { filename } = downloadSafetySnapshotJson(db);
+                    onNotify(`Snapshot JSON "${filename}" baixado e registrado na auditoria.`);
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg border border-[#047857]/40 text-[#047857] dark:text-[#10B981] bg-white dark:bg-[#141B29] text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Baixar Snapshot JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCaptureSafetySnapshot?.('Download Snapshot CSV');
+                    setSnapshotMeta(getLatestSafetySnapshotMeta());
+                    const { filename } = downloadSafetySnapshotCsv(db);
+                    onNotify(`Snapshot CSV "${filename}" baixado e registrado na auditoria.`);
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg border border-[#E2E8F0] dark:border-[#243044] text-[#0F172A] dark:text-[#F8FAFC] bg-white dark:bg-[#141B29] text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Baixar Snapshot CSV</span>
+                </button>
+              </div>
+            </div>
           </section>
           )}
 

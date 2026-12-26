@@ -1599,11 +1599,11 @@ export function FluxoCaixaTab({
               </div>
             </section>
 
-            {/* KPI 2: Compras / Custos */}
+            {/* KPI 2: Saídas */}
             <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
               <div>
                 <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                  Compras / Custos
+                  Saídas
                 </p>
                 <p className="text-2xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
                   {formatMoney(displayCompromissos, hideValues)}
