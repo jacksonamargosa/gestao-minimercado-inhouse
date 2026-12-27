@@ -118,6 +118,7 @@ import { FluxoCaixaTab } from './components/FluxoCaixaTab';
 import { ComprasCustosTab } from './components/ComprasCustosTab';
 import { ExtratoTab } from './components/ExtratoTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
+import { InvoiceConferenceDrawer } from './components/InvoiceConferenceDrawer';
 import type { RecurringBatchItemPayload } from './components/RecurringBatchLauncher';
 import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
 import { DuplicateConflictModal, TransferDuplicateModal } from './components/DuplicateConflictModal';
@@ -331,6 +332,8 @@ export default function App() {
   const [quickCapturePreset, setQuickCapturePreset] = useState<QuickCapturePreset>('default');
   const [invoiceImportSignal, setInvoiceImportSignal] = useState(0);
   const [fechamentoProjectionSignal, setFechamentoProjectionSignal] = useState(0);
+  const [invoiceConferenceOpen, setInvoiceConferenceOpen] = useState(false);
+  const [invoiceConferenceCard, setInvoiceConferenceCard] = useState<string | null>(null);
   const [justResetCache, setJustResetCache] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [toastTone, setToastTone] = useState<'success' | 'warning'>('success');
@@ -4135,6 +4138,11 @@ export default function App() {
               if (paymentFilter) setSelectedPaymentFilter(paymentFilter);
               setActiveTab(tab);
             }}
+            onOpenInvoiceConference={() => {
+              setActiveTab('compras_custos');
+              setInvoiceConferenceCard(null);
+              setInvoiceConferenceOpen(true);
+            }}
           />
         )}
 
@@ -4301,6 +4309,10 @@ export default function App() {
                   }
                 : undefined
             }
+            onOpenInvoiceConference={(cardName) => {
+              setInvoiceConferenceCard(cardName || null);
+              setInvoiceConferenceOpen(true);
+            }}
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -4720,6 +4732,24 @@ export default function App() {
           onNotify={notify}
         />
       )}
+
+      {/* Slide-over Conferência de Faturas (acessível via banner "Conferir Faturas ->" e faixa de cartões) */}
+      <InvoiceConferenceDrawer
+        open={invoiceConferenceOpen}
+        onClose={() => setInvoiceConferenceOpen(false)}
+        db={db}
+        selectedCompetencia={selectedCompetencia}
+        hideValues={hideValues}
+        isMaster={effectiveRole === 'master'}
+        initialCardFilter={invoiceConferenceCard}
+        onToggleChecked={handleToggleChecked}
+        onBulkMarkPaid={handleBulkMarkBillsPaid}
+        onTriggerImportInvoice={() => {
+          setActiveTab('compras_custos');
+          handleQuickImportInvoice();
+        }}
+        onBeforeBatchSnapshot={handleCaptureSafetySnapshot}
+      />
 
       {/* Conflict / Comparison Modal when locked local cycles (e.g. Dezembro 2026) are protected during overwrite import */}
       {importLockedConflicts.length > 0 && effectiveRole === 'master' && (

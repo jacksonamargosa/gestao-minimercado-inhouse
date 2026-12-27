@@ -31,6 +31,7 @@ interface MonthlyPendingInboxProps {
   hideValues: boolean;
   onConfirmInterTransfer: (transferId: string) => void;
   onNavigate: (tab: MainTab, paymentFilter?: OfficialPaymentFilter) => void;
+  onOpenInvoiceConference?: () => void;
 }
 
 export function MonthlyPendingInbox({
@@ -39,6 +40,7 @@ export function MonthlyPendingInbox({
   hideValues,
   onConfirmInterTransfer,
   onNavigate,
+  onOpenInvoiceConference,
 }: MonthlyPendingInboxProps) {
   const locked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
@@ -133,7 +135,7 @@ export function MonthlyPendingInbox({
   return (
     <section
       aria-label="Inbox de pendências do mês"
-      className="print:hidden mb-4 rounded-2xl border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
+      className="print:hidden relative z-20 pointer-events-auto mb-4 rounded-2xl border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0 text-xs">
         <span className="inline-flex items-center gap-1.5 font-extrabold text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
@@ -222,8 +224,14 @@ export function MonthlyPendingInbox({
         {summary.unverifiedCardItemsCount > 0 && (
           <button
             type="button"
-            onClick={() => onNavigate('compras_custos', 'Todos')}
-            className="min-h-[32px] px-2.5 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#0057B8] dark:text-[#60A5FA] hover:border-[#0057B8] text-[11px] font-semibold inline-flex items-center gap-1 transition-colors"
+            onClick={() => {
+              if (onOpenInvoiceConference) {
+                onOpenInvoiceConference();
+              } else {
+                onNavigate('compras_custos', 'Todos');
+              }
+            }}
+            className="min-h-[32px] px-2.5 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#0057B8] dark:text-[#60A5FA] hover:border-[#0057B8] text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
           >
             <span>Conferir Faturas</span>
             <ArrowRight className="w-3 h-3" />

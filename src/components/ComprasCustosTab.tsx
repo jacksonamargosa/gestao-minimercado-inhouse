@@ -60,6 +60,7 @@ import {
   CyclePayableStackedChart,
   type PayableSliceKey,
 } from './CyclePayableStackedChart';
+import { CycleCardsStrip } from './CycleCardsStrip';
 import {
   RecurringBatchLauncher,
   type RecurringBatchItemPayload,
@@ -124,6 +125,7 @@ interface ComprasCustosTabProps {
   onRecordInvoiceReconciliation?: (rec: InvoiceReconciliationRecord) => void;
   onOpenAuditDrawer?: () => void;
   onOpenProjectionInFechamento?: () => void;
+  onOpenInvoiceConference?: (cardName?: string) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -203,6 +205,7 @@ export function ComprasCustosTab({
   onRecordInvoiceReconciliation,
   onOpenAuditDrawer,
   onOpenProjectionInFechamento,
+  onOpenInvoiceConference,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -637,6 +640,22 @@ export function ComprasCustosTab({
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
                 <span>Importar fatura</span>
               </button>
+              {onOpenInvoiceConference && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenInvoiceConference(
+                      effectiveFilter !== 'Todos' && effectiveFilter !== 'Boletos e Pix'
+                        ? effectiveFilter
+                        : undefined
+                    )
+                  }
+                  className="min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors bg-[#EFF6FF] dark:bg-[#1E3A5F]/60 border-[#2563EB]/35 dark:border-[#60A5FA]/40 text-[#1D4ED8] dark:text-[#93C5FD] hover:bg-[#DBEAFE] dark:hover:bg-[#1E3A5F]"
+                >
+                  <span>Conferir Faturas</span>
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -668,7 +687,7 @@ export function ComprasCustosTab({
                 ) : (
                   <CheckSquare className="w-4 h-4 shrink-0" />
                 )}
-                <span>Ações em Lote</span>
+                <span>Ações em Lote do Mês</span>
               </button>
             </div>
           )}
@@ -771,7 +790,27 @@ export function ComprasCustosTab({
         </div>
       )}
 
-      {/* Single Compact Horizontal Stacked Chart: "Total a Pagar no Ciclo" (Cartões + Recorrentes + Avulsos / Pix) */}
+      {/* 2. Faixa de Cartões: Atacadão, Inter, Evandro + Total Cartões (acima do gráfico) */}
+      <CycleCardsStrip
+        db={db}
+        selectedCompetencia={selectedCompetencia}
+        selectedPaymentFilter={effectiveFilter}
+        onSelectCardFilter={(nextFilter) => {
+          onChangePaymentFilter(nextFilter);
+          if (nextFilter === 'Todos') {
+            setCostForm('todos');
+            setOriginFilter('todos');
+          } else if (nextFilter !== 'Boletos e Pix') {
+            setCostForm('cartoes');
+            setOriginFilter('todos');
+          }
+        }}
+        hideValues={hideValues}
+        isMaster={isMaster}
+        onOpenInvoiceConference={onOpenInvoiceConference}
+      />
+
+      {/* 3. Gráfico único "Total a Pagar no Ciclo" (Cartões + Recorrentes + Avulsos / Pix) */}
       {isMaster && (
         <CyclePayableStackedChart
           db={db}
@@ -848,8 +887,11 @@ export function ComprasCustosTab({
             onBeforeBatchImportSnapshot={onBeforeBatchImportSnapshot}
             onRecordInvoiceReconciliation={onRecordInvoiceReconciliation}
             onDeleteTransaction={onDeleteTransaction}
+            onBulkMarkPaid={onBulkMarkPaid}
             onBulkEditTransactions={onBulkEditTransactions}
             onBulkDeleteTransactions={onBulkDeleteTransactions}
+            onOpenBillForEdit={isMaster ? handleOpenExistingBillForEdit : undefined}
+            includeAllTypesInTodos={isMaster && costForm === 'todos' && effectiveFilter === 'Todos'}
             bulkModeSignal={bulkModeSignal}
             onNavigateTab={onNavigateTab}
             onNotify={onNotify}

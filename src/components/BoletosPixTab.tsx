@@ -69,6 +69,7 @@ import {
 import {
   BulkDeleteTransactionsModal,
   BulkEditTransactionsModal,
+  BulkMarkPaidConfirmModal,
 } from './BulkMonthActionsModals';
 import {
   CategoryFilterControl,
@@ -178,6 +179,7 @@ export function BoletosPixTab({
   const [categoryOverride, setCategoryOverride] = useState('');
   const [subcategoryOverride, setSubcategoryOverride] = useState('');
   const [note, setNote] = useState('');
+  const [dateClampWarning, setDateClampWarning] = useState<string | null>(null);
   const descriptionInputRef = useRef<HTMLInputElement | null>(null);
   const userPickedTypeRef = useRef(false);
 
@@ -201,6 +203,7 @@ export function BoletosPixTab({
   // Re-clamp dueDate whenever active cycle changes (prevents posting into 27/12/2026 by mistake)
   useEffect(() => {
     setDueDate((prev) => clampRawDateToActiveCompetencia(prev, selectedCompetencia, 10));
+    setDateClampWarning(null);
     setBlockFeedback(null);
   }, [selectedCompetencia]);
 
@@ -304,6 +307,7 @@ export function BoletosPixTab({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkEditModalOpen, setBulkEditModalOpen] = useState(false);
   const [bulkDeleteModalOpen, setBulkDeleteModalOpen] = useState(false);
+  const [bulkMarkPaidModalOpen, setBulkMarkPaidModalOpen] = useState(false);
   const [bulkDeleteFilterLabel, setBulkDeleteFilterLabel] = useState<string | undefined>(undefined);
   const handledBulkSignalRef = useRef<number>(bulkModeSignal);
 
@@ -312,6 +316,7 @@ export function BoletosPixTab({
     setSelectedIds(new Set());
     setBulkEditModalOpen(false);
     setBulkDeleteModalOpen(false);
+    setBulkMarkPaidModalOpen(false);
   }, [selectedCompetencia]);
 
   useEffect(() => {
@@ -505,8 +510,7 @@ export function BoletosPixTab({
       onNotify('Todos os itens selecionados já estão marcados como pagos.', 'warning');
       return;
     }
-    onBulkMarkPaid(unpaid);
-    clearSelection();
+    setBulkMarkPaidModalOpen(true);
   };
 
   useEffect(() => {
@@ -1323,15 +1327,39 @@ export function BoletosPixTab({
                   max={monthMaxDate}
                   required={boletoPixType === 'Boleto'}
                   value={dueDate}
-                  onChange={(e) =>
-                    setDueDate(
-                      clampRawDateToActiveCompetencia(e.target.value, selectedCompetencia, 10)
-                    )
-                  }
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const clamped = clampRawDateToActiveCompetencia(raw, selectedCompetencia, 10);
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && raw.slice(0, 7) !== selectedCompetencia) {
+                      setDateClampWarning(
+                        `Data ${formatISOToBR(raw)} está fora do ciclo ativo (${formatCompetenciaShort(selectedCompetencia)}) — ajustada para ${formatISOToBR(clamped)}.`
+                      );
+                    } else {
+                      setDateClampWarning(null);
+                    }
+                    setDueDate(clamped);
+                  }}
                   className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
                 />
               </label>
             </div>
+
+            {dateClampWarning && (
+              <div
+                role="status"
+                className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15 px-3 py-2 text-[11px] font-semibold text-[#92400E] dark:text-[#FCD34D] flex items-center justify-between gap-2"
+              >
+                <span>{dateClampWarning}</span>
+                <button
+                  type="button"
+                  onClick={() => setDateClampWarning(null)}
+                  aria-label="Fechar aviso de data"
+                  className="p-0.5 hover:opacity-75"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             {/* Checkbox Recorrente Mensal */}
             <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] cursor-pointer">
@@ -1752,23 +1780,15 @@ export function BoletosPixTab({
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        {/* Compact Line 2: single scannable metadata line */}
+                        <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] truncate">
                           {tx.boletoPixType || tx.paymentMethod}
-                          {tx.isRecurring ? ' · Recorrente mensal' : ''} · Venc.{' '}
+                          {tx.isRecurring ? ' · Recorrente' : ''} ·{' '}
                           {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
-                          <span className={`font-bold ${statusClass}`}>{statusText}</span>
-                        </p>
-                        <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          <span className={`font-bold ${statusClass}`}>{statusText}</span> ·{' '}
                           {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
                           {tx.note ? ` · ${tx.note}` : ''}
                         </p>
-                        {tx.originalAmount !== undefined &&
-                          Math.abs(tx.originalAmount - tx.amount) > 0.005 && (
-                            <p className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] num-value">
-                              Original: {formatMoney(tx.originalAmount, hideValues)} → Ajustado:{' '}
-                              {formatMoney(tx.amount, hideValues)}
-                            </p>
-                          )}
                       </div>
                     </div>
 
@@ -1885,6 +1905,25 @@ export function BoletosPixTab({
         </section>
       </div>
 
+      {/* Bulk Mark Paid Modal (mandatory Backups snapshot confirmation) */}
+      <BulkMarkPaidConfirmModal
+        open={bulkMarkPaidModalOpen}
+        onClose={() => setBulkMarkPaidModalOpen(false)}
+        db={db}
+        selectedTransactions={selectedVisibleBills.filter((tx) => !tx.checked)}
+        competencia={selectedCompetencia}
+        hideValues={hideValues}
+        isCycleLocked={cycleLocked}
+        isMaster={true}
+        onConfirm={() => {
+          const unpaid = selectedVisibleBills.filter((tx) => !tx.checked);
+          if (unpaid.length > 0) {
+            onBulkMarkPaid(unpaid);
+            clearSelection();
+          }
+        }}
+      />
+
       {/* Bulk Edit & Bulk Delete Modals (Boletos e Pix) */}
       <BulkEditTransactionsModal
         open={bulkEditModalOpen}
@@ -1983,17 +2022,17 @@ export function BoletosPixTab({
         </div>
       )}
 
-      {/* Edit Modal (Boletos e Pix) */}
+      {/* Fast Individual Edit Lateral Slide-Over Drawer (Boletos e Pix) */}
       {editingTx && (
         <div
-          className="fixed inset-0 z-[75] flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs overflow-y-auto"
+          className="fixed inset-0 z-[75] flex justify-end bg-slate-950/60 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
           aria-label="Editar Boleto ou Pix"
           onClick={closeEditModal}
         >
           <div
-            className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-lg h-full overflow-y-auto bg-white dark:bg-[#1E293B] border-l border-[#E2E8F0] dark:border-[#2A384C] p-5 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-2">

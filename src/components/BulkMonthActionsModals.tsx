@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   CheckSquare,
   Download,
   FileSpreadsheet,
@@ -56,6 +57,7 @@ export function BulkEditTransactionsModal({
   const [classificationValue, setClassificationValue] = useState<
     '__keep__' | 'saida' | 'nao_saida' | 'adiantamento_socio'
   >('__keep__');
+  const [backupConfirmed, setBackupConfirmed] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -64,6 +66,7 @@ export function BulkEditTransactionsModal({
       setPaymentValue('__keep__');
       setStatusValue('__keep__');
       setClassificationValue('__keep__');
+      setBackupConfirmed(false);
     }
   }, [open]);
 
@@ -101,7 +104,11 @@ export function BulkEditTransactionsModal({
     classificationValue !== '__keep__';
 
   const canSubmit =
-    isMaster && !isCycleLocked && selectedTransactions.length > 0 && hasAnyChange;
+    isMaster &&
+    !isCycleLocked &&
+    selectedTransactions.length > 0 &&
+    hasAnyChange &&
+    backupConfirmed;
 
   const handleApply = () => {
     if (!canSubmit) return;
@@ -308,11 +315,22 @@ export function BulkEditTransactionsModal({
           </div>
         </div>
 
-        <div className="rounded-xl p-2.5 bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] flex items-center gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
-          <ShieldCheck className="w-4 h-4 text-[#047857] dark:text-[#34D399] shrink-0" />
-          <span>
-            A alteração será gravada no <strong>Log de Auditoria</strong> com usuário, ciclo, quantidade e valor total afetado.
-          </span>
+        <div className="rounded-xl p-3 bg-[#EFF6FF] dark:bg-[#1E3A5F]/35 border border-[#BFDBFE] dark:border-[#3B82F6]/35 space-y-2 text-[11px]">
+          <div className="flex items-center gap-2 font-bold text-[#1E40AF] dark:text-[#93C5FD]">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>Confirmação de snapshot na pasta Backups (obrigatório em lote)</span>
+          </div>
+          <label className="flex items-start gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={backupConfirmed}
+              onChange={(e) => setBackupConfirmed(e.target.checked)}
+              className="mt-0.5 rounded accent-[#0057B8]"
+            />
+            <span>
+              Confirmo o snapshot/backup na pasta <strong>Backups</strong> antes de aplicar esta edição em massa (registrada no Log de Auditoria).
+            </span>
+          </label>
         </div>
 
         <div className="flex flex-wrap justify-end gap-2 pt-1">
@@ -371,14 +389,16 @@ export function BulkDeleteTransactionsModal({
   const [scope, setScope] = useState<'single' | 'future'>('single');
   const [downloadJson, setDownloadJson] = useState<boolean>(true);
   const [downloadCsv, setDownloadCsv] = useState<boolean>(false);
+  const [backupConfirmed, setBackupConfirmed] = useState<boolean>(false);
 
   const totalCount = selectedTransactions.length + selectedTransfers.length;
 
   useEffect(() => {
     if (open) {
       setScope('single');
-      setDownloadJson(totalCount >= 3 || Boolean(filterLabel));
+      setDownloadJson(true);
       setDownloadCsv(false);
+      setBackupConfirmed(false);
     }
   }, [open, totalCount, filterLabel]);
 
@@ -413,7 +433,7 @@ export function BulkDeleteTransactionsModal({
 
   if (!open) return null;
 
-  const canConfirm = isMaster && !isCycleLocked && totalCount > 0;
+  const canConfirm = isMaster && !isCycleLocked && totalCount > 0 && backupConfirmed;
 
   return (
     <div
@@ -553,22 +573,39 @@ export function BulkDeleteTransactionsModal({
             />
             <span>Baixar planilha de saídas em <strong>CSV</strong> ao confirmar</span>
           </label>
+          <label className="flex items-start gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer pt-1 border-t border-[#BFDBFE]/60 dark:border-[#3B82F6]/25">
+            <input
+              type="checkbox"
+              checked={backupConfirmed}
+              onChange={(e) => setBackupConfirmed(e.target.checked)}
+              className="mt-0.5 rounded accent-[#0057B8]"
+            />
+            <span>
+              Confirmo que gerei ou baixarei o snapshot/backup na pasta <strong>Backups</strong> antes de excluir em lote.
+            </span>
+          </label>
           <div className="flex flex-wrap gap-2 pt-0.5">
             <button
               type="button"
-              onClick={() => downloadSafetySnapshotJson(db, `pre-exclusao-${competencia}`)}
+              onClick={() => {
+                downloadSafetySnapshotJson(db, `Backups-pre-exclusao-${competencia}`);
+                setBackupConfirmed(true);
+              }}
               className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#BFDBFE] dark:border-[#3B82F6]/40 text-[11px] font-bold text-[#0057B8] dark:text-[#93C5FD] inline-flex items-center gap-1"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Baixar JSON agora</span>
+              <span>Baixar JSON (Backups)</span>
             </button>
             <button
               type="button"
-              onClick={() => downloadSafetySnapshotCsv(db, `pre-exclusao-${competencia}`)}
+              onClick={() => {
+                downloadSafetySnapshotCsv(db, `Backups-pre-exclusao-${competencia}`);
+                setBackupConfirmed(true);
+              }}
               className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#BFDBFE] dark:border-[#3B82F6]/40 text-[11px] font-bold text-[#0057B8] dark:text-[#93C5FD] inline-flex items-center gap-1"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>Baixar CSV agora</span>
+              <span>Baixar CSV (Backups)</span>
             </button>
           </div>
         </div>
@@ -608,3 +645,172 @@ export function BulkDeleteTransactionsModal({
     </div>
   );
 }
+
+interface BulkMarkPaidConfirmModalProps {
+  open: boolean;
+  onClose: () => void;
+  db: LocalFinanceDB;
+  selectedTransactions: FinanceTransaction[];
+  competencia: string;
+  hideValues: boolean;
+  isCycleLocked: boolean;
+  isMaster: boolean;
+  onConfirm: (options: { downloadJson: boolean; downloadCsv: boolean }) => void;
+}
+
+export function BulkMarkPaidConfirmModal({
+  open,
+  onClose,
+  db,
+  selectedTransactions,
+  competencia,
+  hideValues,
+  isCycleLocked,
+  isMaster,
+  onConfirm,
+}: BulkMarkPaidConfirmModalProps) {
+  const [backupConfirmed, setBackupConfirmed] = useState(false);
+  const [downloadJson, setDownloadJson] = useState(true);
+  const [downloadCsv, setDownloadCsv] = useState(false);
+
+  const unpaidTxs = useMemo(
+    () => selectedTransactions.filter((t) => !t.checked && !t.linkedInvoiceId),
+    [selectedTransactions]
+  );
+
+  const unpaidSum = useMemo(
+    () => Number(unpaidTxs.reduce((acc, t) => acc + (Number(t.amount) || 0), 0).toFixed(2)),
+    [unpaidTxs]
+  );
+
+  useEffect(() => {
+    if (open) {
+      setBackupConfirmed(false);
+      setDownloadJson(true);
+      setDownloadCsv(false);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const canConfirm = isMaster && !isCycleLocked && unpaidTxs.length > 0 && backupConfirmed;
+
+  return (
+    <div
+      className="fixed inset-0 z-[85] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Marcar selecionados como Pago"
+    >
+      <div className="bg-white dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-[#2A384C] rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#047857] dark:text-[#34D399]" />
+              <span>Marcar selecionados como Pago · {formatCompetenciaLong(competencia)}</span>
+            </h3>
+            <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-1">
+              <strong>{unpaidTxs.length}</strong> item(ns) em aberto · Soma:{' '}
+              <strong className="num-value text-[#047857] dark:text-[#34D399]">
+                {formatMoney(unpaidSum, hideValues)}
+              </strong>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#2A384C]"
+            aria-label="Fechar"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {isCycleLocked && (
+          <div className="rounded-xl p-3 bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#F59E0B]/40 flex items-start gap-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>Ciclo com Status = Travado — reabra no Fechamento para alterar.</span>
+          </div>
+        )}
+
+        <div className="rounded-xl p-3.5 bg-[#EFF6FF] dark:bg-[#1E3A5F]/35 border border-[#BFDBFE] dark:border-[#3B82F6]/35 space-y-2.5">
+          <p className="text-xs font-extrabold text-[#1E40AF] dark:text-[#93C5FD] flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>Snapshot obrigatório na pasta Backups antes da baixa em massa</span>
+          </p>
+          <label className="flex items-start gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={backupConfirmed}
+              onChange={(e) => setBackupConfirmed(e.target.checked)}
+              className="mt-0.5 rounded accent-[#0057B8]"
+            />
+            <span>
+              Confirmo o snapshot/backup na pasta <strong>Backups</strong> antes de marcar {unpaidTxs.length} item(ns) como Pago.
+            </span>
+          </label>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#334155] dark:text-[#CBD5E1]">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={downloadJson}
+                onChange={(e) => setDownloadJson(e.target.checked)}
+                className="rounded accent-[#0057B8]"
+              />
+              <span>Baixar JSON</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={downloadCsv}
+                onChange={(e) => setDownloadCsv(e.target.checked)}
+                className="rounded accent-[#0057B8]"
+              />
+              <span>Baixar CSV</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                downloadSafetySnapshotJson(db, `Backups-pre-baixa-${competencia}`);
+                setBackupConfirmed(true);
+              }}
+              className="ml-auto px-2.5 py-1 rounded-lg bg-white dark:bg-[#1E293B] border border-[#BFDBFE] dark:border-[#3B82F6]/40 text-[11px] font-bold text-[#0057B8] dark:text-[#93C5FD] inline-flex items-center gap-1"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Salvar JSON agora</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[40px] px-4 rounded-xl border border-[#E2E8F0] dark:border-[#2A384C] text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            disabled={!canConfirm}
+            onClick={() => {
+              if (downloadJson) {
+                downloadSafetySnapshotJson(db, `Backups-pre-baixa-${competencia}`);
+              }
+              if (downloadCsv) {
+                downloadSafetySnapshotCsv(db, `Backups-pre-baixa-${competencia}`);
+              }
+              onConfirm({ downloadJson, downloadCsv });
+              onClose();
+            }}
+            className="min-h-[40px] px-4 rounded-xl bg-[#047857] hover:bg-[#065F46] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            <span>Confirmar baixa ({unpaidTxs.length})</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
