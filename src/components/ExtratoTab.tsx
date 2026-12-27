@@ -37,6 +37,7 @@ import {
   getTransactionOriginBadge,
   getTransactionSubcategory,
   isCycleLocked,
+  isPartnerAdvanceTransaction,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -56,6 +57,7 @@ type ExtratoFilter =
   | 'entradas'
   | 'saidas'
   | 'nao_saida'
+  | 'adiantamento_socio'
   | 'cartoes'
   | 'parcelas'
   | 'recorrentes';
@@ -71,6 +73,7 @@ interface UnifiedLedgerRow {
   amount: number;
   countedInMonth: boolean;
   isNaoSaida?: boolean;
+  isPartnerAdvance?: boolean;
   naoSaidaReason?: string;
   checked?: boolean;
   isRecurring?: boolean;
@@ -281,6 +284,7 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
             ? 'Recorrente'
             : getTransactionOriginBadge(tx);
       const flowClass = classifyTransactionFlow(tx, selectedCompetencia);
+      const isAdvance = isPartnerAdvanceTransaction(tx);
 
       rows.push({
         id: `TX-${tx.id}`,
@@ -291,8 +295,9 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
         subcategory: getTransactionSubcategory(tx),
         channel,
         amount: tx.amount,
-        countedInMonth: !flowClass.isNaoSaida,
+        countedInMonth: !flowClass.isNaoSaida && !isAdvance,
         isNaoSaida: flowClass.isNaoSaida,
+        isPartnerAdvance: isAdvance,
         naoSaidaReason: flowClass.reason,
         checked: tx.checked,
         isRecurring: tx.isRecurring,
@@ -325,8 +330,16 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
     const q = searchQuery.trim().toLowerCase();
     const list = allMonthRows.filter((row) => {
       if (filterType === 'entradas' && row.direction !== 'entrada') return false;
-      if (filterType === 'saidas' && (row.direction !== 'saida' || row.isNaoSaida)) return false;
+      if (
+        filterType === 'saidas' &&
+        (row.direction !== 'saida' || row.isNaoSaida || row.isPartnerAdvance)
+      ) {
+        return false;
+      }
       if (filterType === 'nao_saida' && !row.isNaoSaida) return false;
+      if (filterType === 'adiantamento_socio' && (!row.isPartnerAdvance || row.isNaoSaida)) {
+        return false;
+      }
       if (
         filterType === 'cartoes' &&
         !(row.rawTx && (row.rawTx.kind === 'cartao' || Boolean(row.rawTx.cardName)))
@@ -619,6 +632,9 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                 ...(isMaster ? [{ id: 'entradas', label: 'Entradas' } as const] : []),
                 { id: 'saidas', label: 'Saídas' },
                 { id: 'nao_saida', label: 'Não saída' },
+                ...(isMaster
+                  ? [{ id: 'adiantamento_socio', label: 'Adiantamento Sócio' } as const]
+                  : []),
                 { id: 'cartoes', label: 'Cartões / Faturas' },
                 { id: 'parcelas', label: 'Parcelas k/N' },
                 ...(isMaster ? [{ id: 'recorrentes', label: 'Recorrentes' } as const] : []),
@@ -977,6 +993,14 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                             {row.excecaoManual && (
                               <span className="px-1.5 py-0.5 rounded bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC] text-[10px] font-bold">
                                 Ajustado neste mês
+                              </span>
+                            )}
+                            {row.isPartnerAdvance && !row.isNaoSaida && (
+                              <span
+                                className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#B45309]/30 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold"
+                                title="Descontado apenas dos 30% do Evandro (fora do custo operacional)"
+                              >
+                                Adiantamento Sócio
                               </span>
                             )}
                             {row.isNaoSaida && (

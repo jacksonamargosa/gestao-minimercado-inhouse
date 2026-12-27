@@ -135,6 +135,7 @@ interface FechamentoConfigTabProps {
   onRequestAddInterTransfer?: (entry: InterTransferEntry) => void;
   onPullRecurringFixedExpenses?: (competencia: string) => void;
   onConfirmInvoiceAdjustment?: (competencia: string, cardName: string) => void;
+  onAddInvoiceAdjustmentLine?: (competencia: string, cardName: string, diffBRL: number) => void;
   onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
   onOpenGlobalSearch?: () => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
@@ -171,6 +172,7 @@ export function FechamentoConfigTab({
   onRequestAddInterTransfer,
   onPullRecurringFixedExpenses,
   onConfirmInvoiceAdjustment,
+  onAddInvoiceAdjustmentLine,
   onOpenQuickCapture,
   onOpenGlobalSearch,
   onNotify,
@@ -445,6 +447,38 @@ export function FechamentoConfigTab({
     () => getUnresolvedInvoiceReconciliationsForCycle(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
+
+  // All Resumo × Lancamentos records for the cycle (for the Invoice Conference Card)
+  const cycleInvoiceReconciliations = useMemo(() => {
+    const list = db.invoiceReconciliationByCycle?.[selectedCompetencia];
+    if (!Array.isArray(list) || list.length === 0) return [];
+    return [...list].sort((a, b) => a.cardName.localeCompare(b.cardName, 'pt-BR'));
+  }, [db.invoiceReconciliationByCycle, selectedCompetencia]);
+
+  // Projected vs Realized split in Saídas (for solid vs dashed visual distinction)
+  const projectedSaidasSummary = useMemo(() => {
+    let projectedCount = 0;
+    let projectedTotal = 0;
+    let realizedCount = 0;
+    let realizedTotal = 0;
+    for (const tx of cycleTxs) {
+      const flow = classifyTransactionFlow(tx, selectedCompetencia);
+      if (flow.isNaoSaida) continue;
+      if (tx.projectedStatus === 'Previsto' && !tx.checked) {
+        projectedCount += 1;
+        projectedTotal += tx.amount;
+      } else {
+        realizedCount += 1;
+        realizedTotal += tx.amount;
+      }
+    }
+    return {
+      projectedCount,
+      projectedTotal: Number(projectedTotal.toFixed(2)),
+      realizedCount,
+      realizedTotal: Number(realizedTotal.toFixed(2)),
+    };
+  }, [cycleTxs, selectedCompetencia]);
 
   // Bloco 2: Explicit 4-part commitments breakdown (Fixas + Atacadão + Inter + Evandro)
   const commitmentBreakdown = useMemo(() => {
@@ -1201,6 +1235,137 @@ export function FechamentoConfigTab({
             </div>
           </section>
 
+          {/* Inbox de Pendências do Ciclo (consolidado acionável em 1 clique) */}
+          {(() => {
+            const inboxItems: Array<{
+              id: string;
+              severity: 'error' | 'warn' | 'info';
+              title: string;
+              detail: string;
+              actionLabel: string;
+              onAction: () => void;
+            }> = [];
+
+            if (balanceAudit.isBlocked) {
+              inboxItems.push({
+                id: 'balance-audit',
+                severity: 'error',
+                title: `Auditoria de Saldo bloqueou o 70/30 (dif. ${formatMoney(balanceAudit.divergenciaBRL, hideValues)})`,
+                detail: 'Concilie o Líquido calculado com a referência antes de fechar o ciclo.',
+                actionLabel: 'Abrir Conciliação',
+                onAction: () => setTechDrawerOpen(true),
+              });
+            }
+            if (unresolvedInvoiceDiffs.length > 0) {
+              inboxItems.push({
+                id: 'invoice-diffs',
+                severity: 'warn',
+                title: `${unresolvedInvoiceDiffs.length} fatura(s) com diferença Resumo × Lançamentos (> R$ 0,01)`,
+                detail: unresolvedInvoiceDiffs
+                  .map((r) => `${r.cardName}: dif. ${formatMoney(r.diffBRL, hideValues)}`)
+                  .join(' · '),
+                actionLabel: 'Conferir Faturas',
+                onAction: () => {
+                  const el = document.getElementById('card-conferencia-faturas');
+                  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                },
+              });
+            }
+            if (pendingInterCount > 0) {
+              inboxItems.push({
+                id: 'pending-inter',
+                severity: 'warn',
+                title: `${pendingInterCount} transferência(s) pendente(s) no Inter`,
+                detail: 'Confirme no extrato da aba Entradas para contabilizar no caixa real.',
+                actionLabel: 'Ir para Entradas',
+                onAction: () => onNavigateTab('entradas'),
+              });
+            }
+            if (openRealSaidasCount > 0) {
+              inboxItems.push({
+                id: 'open-saidas',
+                severity: 'info',
+                title: `${openRealSaidasCount} saída(s) real(is) em aberto (${formatMoney(totals.faltaPagar, hideValues)})`,
+                detail: 'Marque como pagas na aba Saídas conforme quitar no Banco Inter.',
+                actionLabel: 'Ver Saídas',
+                onAction: () => onNavigateTab('compras_custos'),
+              });
+            }
+            if (cycleDuplicatePairs.length > 0) {
+              inboxItems.push({
+                id: 'dup-pairs',
+                severity: 'warn',
+                title: `${cycleDuplicatePairs.length} possível(is) duplicidade(s) detectada(s)`,
+                detail: 'Revise os pares pela chave Cartão + Data + Valor + Parcela abaixo.',
+                actionLabel: 'Revisar',
+                onAction: () => onNavigateTab('compras_custos'),
+              });
+            }
+            if (zeuReconciliation.hasManualOverrideDivergence) {
+              inboxItems.push({
+                id: 'zeu-override',
+                severity: 'info',
+                title: `Comissão Zeu em Saídas difere dos 20% sugeridos (overrideManual)`,
+                detail: `Realizado ${formatMoney(zeuReconciliation.confirmedCommissionAmount, hideValues)} vs. sugerido ${formatMoney(zeuReconciliation.suggestedCommission20, hideValues)} — realizado preservado.`,
+                actionLabel: 'Ver Entradas',
+                onAction: () => onNavigateTab('entradas'),
+              });
+            }
+
+            return (
+              <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                    {inboxItems.length > 0 ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-[#B45309] dark:text-[#F59E0B]" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981]" />
+                    )}
+                    <span>Inbox de Pendências ({inboxItems.length})</span>
+                  </h2>
+                  <span className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                    {inboxItems.length === 0
+                      ? 'Nenhuma pendência bloqueante neste ciclo'
+                      : 'Resolva em 1 clique antes de travar'}
+                  </span>
+                </div>
+
+                {inboxItems.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+                    {inboxItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2.5 ${
+                          item.severity === 'error'
+                            ? 'bg-[#FEE2E2]/60 dark:bg-[#EF4444]/10 border-[#DC2626]/35'
+                            : item.severity === 'warn'
+                              ? 'bg-[#FEF3C7]/55 dark:bg-[#F59E0B]/10 border-[#B45309]/30'
+                              : 'bg-[#F8FAFC] dark:bg-[#0B0F17] border-[#E2E8F0] dark:border-[#243044]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                            {item.title}
+                          </p>
+                          <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate">
+                            {item.detail}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={item.onAction}
+                          className="min-h-[30px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#0057B8] dark:text-[#60A5FA] hover:border-[#0057B8] shrink-0"
+                        >
+                          {item.actionLabel}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
           {/* Barra de Atalhos Rápidos + Puxar Contas Fixas Recorrentes */}
           <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1414,19 +1579,39 @@ export function FechamentoConfigTab({
             )}
           </div>
 
-          {/* Resumo compacto de Entradas Inter (ou Consolidado travado com toggle "Ver detalhamento bruto") */}
-          {isHistoricalFallback && cycleLocked && !showRawConsolidatedBreakdown ? (
+          {/* Legenda visual: Realizado (sólido) vs. Projetado (tracejado) vs. Ref. M-1 */}
+          <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#0F172A]/25 dark:border-[#94A3B8]/35 text-[#0F172A] dark:text-[#F8FAFC]">
+              <span className="w-2 h-2 rounded-full bg-[#047857] dark:bg-[#10B981]" />
+              Realizado (sólido)
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 border border-dashed border-[#B45309]/55 dark:border-[#F59E0B]/55 text-[#92400E] dark:text-[#FCD34D]">
+              <span className="w-2 h-2 rounded-full bg-[#D97706] dark:bg-[#F59E0B]" />
+              Projetado ({projectedSaidasSummary.projectedCount})
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1]">
+              Ref. M-1 (fora do 70/30)
+            </span>
+          </div>
+
+          {/* Resumo compacto de Entradas Inter em ciclo Travado (oculta inputs zerados atrás de "Ver detalhamento bruto") */}
+          {cycleLocked && !showRawConsolidatedBreakdown ? (
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
-                  <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                    Venda Bruta (Ref.)
-                  </p>
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] p-3">
+                  <div className="flex items-center justify-between gap-1">
+                    <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                      Venda Bruta
+                    </p>
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-[#E2E8F0] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]">
+                      Ref. M-1
+                    </span>
+                  </div>
                   <p className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                     {formatMoney(grossSales, hideValues)}
                   </p>
                 </div>
-                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3">
+                <div className="rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#047857]/35 dark:border-[#10B981]/35 p-3">
                   <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
                     Total Entradas Inter
                   </p>
@@ -1443,9 +1628,38 @@ export function FechamentoConfigTab({
                   </p>
                 </div>
               </div>
+
+              {/* Show only non-zero channels when Travado */}
+              {(() => {
+                const nonZeroChannels = [
+                  { label: 'PWA InHouse', val: pwaInhouseEntry },
+                  { label: 'Shoppbud → Inter', val: shoppbudEntry },
+                  { label: 'PagBank → Inter', val: pagbankEntry },
+                  { label: 'Zeu Confirmado', val: zeuGrossVal },
+                  { label: 'Adiantamentos Evandro', val: evandroAdvances },
+                ].filter((c) => c.val > 0.005);
+
+                if (nonZeroChannels.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    {nonZeroChannels.map((ch) => (
+                      <span
+                        key={ch.label}
+                        className="px-2.5 py-1 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#CBD5E1]"
+                      >
+                        {ch.label}:{' '}
+                        <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatMoney(ch.val, hideValues)}
+                        </strong>
+                      </span>
+                    ))}
+                  </div>
+                );
+              })()}
+
               <div className="flex items-center justify-between gap-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-dashed border-[#CBD5E1] dark:border-[#334155] px-3.5 py-2 text-xs">
                 <span className="text-[#475569] dark:text-[#94A3B8]">
-                  Campos zerados ocultos no modo histórico consolidado para leitura limpa.
+                  Campos zerados ocultos em ciclo travado para leitura limpa.
                 </span>
                 <button
                   type="button"
@@ -1458,7 +1672,7 @@ export function FechamentoConfigTab({
             </div>
           ) : (
             <>
-          {isHistoricalFallback && cycleLocked && showRawConsolidatedBreakdown && (
+          {cycleLocked && showRawConsolidatedBreakdown && (
             <div className="flex justify-end">
               <button
                 type="button"
@@ -1490,8 +1704,8 @@ export function FechamentoConfigTab({
                   <span>
                     Venda Bruta (Ref. {formatCompetenciaShort(addMonthsToCompetencia(selectedCompetencia, -1))})
                   </span>
-                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]">
-                    Fora do 70/30
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#E2E8F0] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1]">
+                    Ref. M-1 · Fora do 70/30
                   </span>
                 </label>
                 <button
@@ -1891,6 +2105,114 @@ export function FechamentoConfigTab({
               </div>
             </div>
 
+            {/* Realizado (sólido) vs. Projetado (tracejado) summary strip */}
+            {projectedSaidasSummary.projectedCount > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#047857]/35 dark:border-[#10B981]/35 px-3 py-2 flex items-center justify-between">
+                  <span className="font-semibold text-[#047857] dark:text-[#34D399]">
+                    Realizado ({projectedSaidasSummary.realizedCount} item(ns))
+                  </span>
+                  <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(projectedSaidasSummary.realizedTotal, hideValues)}
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 border border-dashed border-[#B45309]/55 dark:border-[#F59E0B]/55 px-3 py-2 flex items-center justify-between">
+                  <span className="font-semibold text-[#92400E] dark:text-[#FCD34D]">
+                    Projetado ({projectedSaidasSummary.projectedCount} item(ns))
+                  </span>
+                  <strong className="num-value text-[#92400E] dark:text-[#FCD34D]">
+                    {formatMoney(projectedSaidasSummary.projectedTotal, hideValues)}
+                  </strong>
+                </div>
+              </div>
+            )}
+
+            {/* Card de Conferência de Fatura (Resumo Oficial × Lançamentos + atalho Ajuste/Encargos) */}
+            {cycleInvoiceReconciliations.length > 0 && (
+              <div
+                id="card-conferencia-faturas"
+                className="rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                    <CreditCard className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#3B82F6]" />
+                    <span>Conferência de Fatura (Resumo × Lançamentos)</span>
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#64748B]">
+                    Tolerância: R$ 0,01
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {cycleInvoiceReconciliations.map((rec) => {
+                    const hasDiff = Math.abs(rec.diffBRL) > 0.01;
+                    const resolved = !hasDiff || rec.adjustmentConfirmed;
+                    return (
+                      <div
+                        key={`${rec.competencia}-${rec.cardName}`}
+                        className={`rounded-lg border px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] ${
+                          resolved
+                            ? 'bg-[#F8FAFC] dark:bg-[#0B0F17] border-[#E2E8F0] dark:border-[#243044]'
+                            : 'bg-[#FEF3C7]/45 dark:bg-[#F59E0B]/10 border-[#B45309]/40'
+                        }`}
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-1.5">
+                            <span>{rec.cardName}</span>
+                            {resolved ? (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#DCFCE7] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]">
+                                {hasDiff ? 'Ajuste confirmado' : 'Conferido'}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D]">
+                                Dif. {formatMoney(rec.diffBRL, hideValues)}
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-[#475569] dark:text-[#94A3B8] num-value">
+                            Resumo oficial: <strong>{formatMoney(rec.resumoTotalBRL, hideValues)}</strong> ·
+                            Soma Lançamentos:{' '}
+                            <strong>{formatMoney(rec.lancamentosTotalBRL, hideValues)}</strong>
+                          </p>
+                        </div>
+
+                        {hasDiff && !cycleLocked && !rec.adjustmentConfirmed && (
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {onAddInvoiceAdjustmentLine && !rec.adjustmentLineAdded && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onAddInvoiceAdjustmentLine(
+                                    selectedCompetencia,
+                                    rec.cardName,
+                                    rec.diffBRL
+                                  )
+                                }
+                                className="min-h-[30px] px-2.5 rounded-lg bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Ajuste/Encargos</span>
+                              </button>
+                            )}
+                            {onConfirmInvoiceAdjustment && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onConfirmInvoiceAdjustment(selectedCompetencia, rec.cardName)
+                                }
+                                className="min-h-[30px] px-2.5 rounded-lg border border-[#B45309]/45 text-[#92400E] dark:text-[#FCD34D] hover:bg-[#FEF3C7]/60 text-[11px] font-bold transition-colors"
+                              >
+                                Confirmar
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044] text-[11px] text-[#475569] dark:text-[#94A3B8]">
               <span>
                 Retenção Shoppbud (pura):{' '}
@@ -2018,14 +2340,33 @@ export function FechamentoConfigTab({
                       {formatMoney(rec.lancamentosTotalBRL, hideValues)} (dif.{' '}
                       <strong>{formatMoney(rec.diffBRL, hideValues)}</strong>)
                     </span>
-                    {onConfirmInvoiceAdjustment && !cycleLocked && (
-                      <button
-                        type="button"
-                        onClick={() => onConfirmInvoiceAdjustment(selectedCompetencia, rec.cardName)}
-                        className="px-2.5 py-1 rounded-lg bg-[#B45309] hover:bg-[#92400E] text-white text-[11px] font-bold transition-colors"
-                      >
-                        Confirmar ajuste
-                      </button>
+                    {!cycleLocked && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {onAddInvoiceAdjustmentLine && !rec.adjustmentLineAdded && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAddInvoiceAdjustmentLine(
+                                selectedCompetencia,
+                                rec.cardName,
+                                rec.diffBRL
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-[#0057B8] hover:bg-[#004694] text-white text-[11px] font-bold transition-colors"
+                          >
+                            + Ajuste/Encargos
+                          </button>
+                        )}
+                        {onConfirmInvoiceAdjustment && (
+                          <button
+                            type="button"
+                            onClick={() => onConfirmInvoiceAdjustment(selectedCompetencia, rec.cardName)}
+                            className="px-2.5 py-1 rounded-lg bg-[#B45309] hover:bg-[#92400E] text-white text-[11px] font-bold transition-colors"
+                          >
+                            Confirmar ajuste
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 ))}

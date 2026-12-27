@@ -6689,12 +6689,15 @@ export function matchesPurchaseOriginFilter(
 ): boolean {
   if (filter === 'todos') return true;
   const badge = getTransactionOriginBadge(tx);
+  const isAdvance = isPartnerAdvanceTransaction(tx);
+  const isNaoSaida = classifyTransactionFlow(tx, tx.competencia).isNaoSaida;
   if (filter === 'faturas_fechadas') return badge === 'Fatura Fechada';
   if (filter === 'parcelas') return badge === 'Parcela k/N';
   if (filter === 'recorrentes') return badge === 'Recorrente Herdado';
   if (filter === 'manuais') return badge === 'Manual';
-  if (filter === 'saidas') return !classifyTransactionFlow(tx, tx.competencia).isNaoSaida;
-  if (filter === 'nao_saida') return classifyTransactionFlow(tx, tx.competencia).isNaoSaida;
+  if (filter === 'adiantamento_socio') return isAdvance && !isNaoSaida;
+  if (filter === 'saidas') return !isNaoSaida && !isAdvance;
+  if (filter === 'nao_saida') return isNaoSaida;
   return true;
 }
 

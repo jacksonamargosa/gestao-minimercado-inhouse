@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -50,6 +50,7 @@ import {
 } from '../types/finance';
 import {
   buildSelectableCycles,
+  computeCycleZeuReconciliation,
   computeEvandroAdvancesForCompetencia,
   computeInterCashSummary,
   computeMonthTotals,
@@ -169,6 +170,139 @@ export function FluxoCaixaTab({
     () => computeInterCashSummary(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
+
+  const zeuReconciliation = useMemo(
+    () => computeCycleZeuReconciliation(db, selectedCompetencia, interSummary.zeuGrossToInter),
+    [db, selectedCompetencia, interSummary.zeuGrossToInter]
+  );
+
+  // 3 Fixed Inline-Editable Entradas Slots: Shoppbud/PWA InHouse, PagBank, Zeu (Bruto)
+  const formatSlotInput = (val: number) =>
+    val > 0
+      ? val.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : '';
+
+  const [inlineShoppbudInput, setInlineShoppbudInput] = useState('');
+  const [inlinePagbankInput, setInlinePagbankInput] = useState('');
+  const [inlineZeuInput, setInlineZeuInput] = useState('');
+  const [savedSlotFeedback, setSavedSlotFeedback] = useState<
+    'shoppbud' | 'pagbank' | 'zeu' | null
+  >(null);
+
+  const shoppbudPlusPwaTotal = Number(
+    (interSummary.shoppbudToInter + interSummary.pwaInhouseToInter).toFixed(2)
+  );
+
+  useEffect(() => {
+    setInlineShoppbudInput(formatSlotInput(shoppbudPlusPwaTotal));
+    setInlinePagbankInput(formatSlotInput(interSummary.pagbankToInter));
+    setInlineZeuInput(formatSlotInput(interSummary.zeuGrossToInter));
+  }, [
+    selectedCompetencia,
+    shoppbudPlusPwaTotal,
+    interSummary.pagbankToInter,
+    interSummary.zeuGrossToInter,
+  ]);
+
+  const handleSaveInlineEntranceSlot = (slot: 'shoppbud' | 'pagbank' | 'zeu') => {
+    if (cycleLocked) {
+      onNotify('Ciclo travado — reabra em Fechamento para editar Entradas.', 'warning');
+      return;
+    }
+    const rawStr =
+      slot === 'shoppbud'
+        ? inlineShoppbudInput
+        : slot === 'pagbank'
+          ? inlinePagbankInput
+          : inlineZeuInput;
+    const parsedVal = Math.max(0, Number(parseBRL(rawStr).toFixed(2)));
+    const currentTotal =
+      slot === 'shoppbud'
+        ? shoppbudPlusPwaTotal
+        : slot === 'pagbank'
+          ? interSummary.pagbankToInter
+          : interSummary.zeuGrossToInter;
+
+    if (Math.abs(parsedVal - currentTotal) <= 0.005) {
+      if (slot === 'shoppbud') setInlineShoppbudInput(formatSlotInput(parsedVal));
+      if (slot === 'pagbank') setInlinePagbankInput(formatSlotInput(parsedVal));
+      if (slot === 'zeu') setInlineZeuInput(formatSlotInput(parsedVal));
+      return;
+    }
+
+    const targetOrigin: InterTransferOrigin =
+      slot === 'shoppbud'
+        ? 'Shoppbud -> Inter'
+        : slot === 'pagbank'
+          ? 'PagBank -> Inter'
+          : 'Zeu -> Inter';
+
+    const existingSameOrigin = interSummary.confirmedTransfers.filter(
+      (t) => t.origin === targetOrigin
+    );
+    const defaultDate = getTodayISO().startsWith(selectedCompetencia)
+      ? getTodayISO()
+      : `${selectedCompetencia}-01`;
+
+    // For Shoppbud/PWA combined slot, subtract existing confirmed PWA transfers so combined total equals parsedVal
+    const desiredTargetOriginTotal =
+      slot === 'shoppbud'
+        ? Number(Math.max(0, parsedVal - interSummary.pwaInhouseToInter).toFixed(2))
+        : parsedVal;
+
+    if (existingSameOrigin.length === 0) {
+      if (desiredTargetOriginTotal > 0) {
+        const entry = createInterTransferEntry({
+          competencia: selectedCompetencia,
+          date: defaultDate,
+          origin: targetOrigin,
+          grossAmount: desiredTargetOriginTotal,
+          status: 'confirmada',
+          note: 'Lançado inline em Entradas',
+          createdBy: currentUserEmail,
+        });
+        onRequestAddInterTransfer(entry);
+      }
+    } else if (existingSameOrigin.length === 1) {
+      const target = existingSameOrigin[0];
+      if (desiredTargetOriginTotal <= 0) {
+        onDeleteInterTransfer(target.id);
+      } else {
+        onUpdateInterTransfer({
+          ...target,
+          grossAmount: desiredTargetOriginTotal,
+          status: 'confirmada',
+        });
+      }
+    } else {
+      const othersSum = existingSameOrigin
+        .slice(0, -1)
+        .reduce((sum, t) => sum + t.grossAmount, 0);
+      const last = existingSameOrigin[existingSameOrigin.length - 1];
+      const nextLastAmount = Number((desiredTargetOriginTotal - othersSum).toFixed(2));
+      if (nextLastAmount > 0) {
+        onUpdateInterTransfer({
+          ...last,
+          grossAmount: nextLastAmount,
+          status: 'confirmada',
+        });
+      } else {
+        const diff = Number((desiredTargetOriginTotal - (othersSum + last.grossAmount)).toFixed(2));
+        if (Math.abs(diff) > 0.005) {
+          onUpdateInterTransfer({
+            ...last,
+            grossAmount: Number(Math.max(0.01, desiredTargetOriginTotal).toFixed(2)),
+            status: 'confirmada',
+          });
+        }
+      }
+    }
+
+    setSavedSlotFeedback(slot);
+    window.setTimeout(() => {
+      setSavedSlotFeedback((prev) => (prev === slot ? null : prev));
+    }, 1800);
+  };
 
   const monthTotals = useMemo(
     () => computeMonthTotals(db, selectedCompetencia),
@@ -1118,6 +1252,206 @@ export function FluxoCaixaTab({
 
         return (
           <div className="space-y-4">
+            {/* 3 Espaços Fixos Editáveis Inline (Shoppbud/PWA InHouse, PagBank, Zeu Bruto) */}
+            <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                    <Landmark className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
+                    <span>
+                      Entradas em 3 Canais Fixos ({formatCompetenciaShort(selectedCompetencia)})
+                    </span>
+                  </h2>
+                  <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                    {cycleLocked
+                      ? 'Ciclo travado — edição direta bloqueada. Reabra em Fechamento para alterar.'
+                      : 'Edite diretamente em qualquer espaço e pressione Enter para salvar mantendo o foco.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold num-value text-[#047857] dark:text-[#10B981]">
+                    Total 100% Bruto: {formatMoney(interSummary.interTotalAvailable, hideValues)}
+                  </span>
+                  {cycleLocked && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B45309] dark:text-[#FCD34D]">
+                      <Lock className="w-3.5 h-3.5" />
+                      Travado
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {/* Slot 1: Shoppbud / PWA InHouse -> Inter */}
+                <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="inline-entrada-shoppbud"
+                      className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                    >
+                      1. Shoppbud / PWA InHouse → Inter
+                    </label>
+                    {savedSlotFeedback === 'shoppbud' && (
+                      <span className="text-[10px] font-bold text-[#047857] dark:text-[#34D399]">
+                        Salvo ✓
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#64748B]">
+                      R$
+                    </span>
+                    <input
+                      id="inline-entrada-shoppbud"
+                      type="text"
+                      inputMode="decimal"
+                      disabled={cycleLocked}
+                      value={inlineShoppbudInput}
+                      onChange={(e) => setInlineShoppbudInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveInlineEntranceSlot('shoppbud');
+                        }
+                      }}
+                      onBlur={() => handleSaveInlineEntranceSlot('shoppbud')}
+                      placeholder="0,00"
+                      className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#047857] dark:focus:border-[#10B981] focus:outline-none text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] num-value">
+                    Shoppbud {formatMoney(interSummary.shoppbudToInter, hideValues)}
+                    {interSummary.pwaInhouseToInter > 0
+                      ? ` · PWA ${formatMoney(interSummary.pwaInhouseToInter, hideValues)}`
+                      : ' · Enter salva'}
+                  </p>
+                </div>
+
+                {/* Slot 2: PagBank -> Inter */}
+                <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="inline-entrada-pagbank"
+                      className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                    >
+                      2. PagBank → Inter
+                    </label>
+                    {savedSlotFeedback === 'pagbank' && (
+                      <span className="text-[10px] font-bold text-[#047857] dark:text-[#34D399]">
+                        Salvo ✓
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#64748B]">
+                      R$
+                    </span>
+                    <input
+                      id="inline-entrada-pagbank"
+                      type="text"
+                      inputMode="decimal"
+                      disabled={cycleLocked}
+                      value={inlinePagbankInput}
+                      onChange={(e) => setInlinePagbankInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveInlineEntranceSlot('pagbank');
+                        }
+                      }}
+                      onBlur={() => handleSaveInlineEntranceSlot('pagbank')}
+                      placeholder="0,00"
+                      className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] num-value">
+                    Confirmado no Inter · Enter salva mantendo foco
+                  </p>
+                </div>
+
+                {/* Slot 3: Zeu -> Inter (Bruto) */}
+                <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="inline-entrada-zeu"
+                      className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]"
+                    >
+                      3. Zeu → Inter (Bruto)
+                    </label>
+                    {savedSlotFeedback === 'zeu' && (
+                      <span className="text-[10px] font-bold text-[#047857] dark:text-[#34D399]">
+                        Salvo ✓
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#64748B]">
+                      R$
+                    </span>
+                    <input
+                      id="inline-entrada-zeu"
+                      type="text"
+                      inputMode="decimal"
+                      disabled={cycleLocked}
+                      value={inlineZeuInput}
+                      onChange={(e) => setInlineZeuInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveInlineEntranceSlot('zeu');
+                        }
+                      }}
+                      onBlur={() => handleSaveInlineEntranceSlot('zeu')}
+                      placeholder="0,00"
+                      className="w-full min-h-[42px] pl-9 pr-3 rounded-xl bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] num-value">
+                    Ref. 50% {formatMoney(interSummary.zeuRestock50, hideValues)} · 20%{' '}
+                    {formatMoney(interSummary.zeuCommission20, hideValues)} · 30%{' '}
+                    {formatMoney(interSummary.zeuSurplus30, hideValues)}
+                  </p>
+                </div>
+              </div>
+
+              {/* Badge de divergência Zeu quando realizado em Saídas difere da sugestão 20% (overrideManual) */}
+              {(zeuReconciliation.hasManualOverrideDivergence ||
+                (zeuReconciliation.confirmedCommissionAmount > 0 &&
+                  Math.abs(zeuReconciliation.commissionDivergenceBRL) > 0.01)) && (
+                <div className="rounded-xl border border-[#B45309]/40 dark:border-[#F59E0B]/40 bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/12 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309] dark:text-[#F59E0B]" />
+                    <span>
+                      <strong>
+                        Divergência Zeu (Saídas × Entradas
+                        {zeuReconciliation.hasManualOverride ? ' · overrideManual' : ''}):
+                      </strong>{' '}
+                      Comissão realizada em Saídas é{' '}
+                      <strong className="num-value">
+                        {formatMoney(zeuReconciliation.confirmedCommissionAmount, hideValues)}
+                      </strong>{' '}
+                      vs. sugestão 20% de{' '}
+                      <strong className="num-value">
+                        {formatMoney(zeuReconciliation.suggestedCommission20, hideValues)}
+                      </strong>{' '}
+                      (dif.{' '}
+                      <strong className="num-value">
+                        {formatMoney(zeuReconciliation.commissionDivergenceBRL, hideValues)}
+                      </strong>
+                      ). O valor manual em Saídas foi preservado.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('compras_custos')}
+                    className="text-[11px] font-bold underline shrink-0"
+                  >
+                    Conferir em Saídas
+                  </button>
+                </div>
+              )}
+            </section>
+
             {/* Composition KPIs + Origin Chart */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               <section className="lg:col-span-5 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
@@ -1139,7 +1473,7 @@ export function FluxoCaixaTab({
 
                 <div className="rounded-xl bg-[#047857]/8 dark:bg-[#10B981]/12 border border-[#047857]/25 dark:border-[#10B981]/30 p-3">
                   <p className="text-[11px] font-semibold text-[#047857] dark:text-[#10B981]">
-                    Total líquido confirmado no caixa (Inter)
+                    Total bruto confirmado no caixa (100% canais)
                   </p>
                   <p className="text-2xl font-extrabold num-value text-[#047857] dark:text-[#10B981] mt-0.5">
                     {formatMoney(interSummary.interTotalAvailable, hideValues)}
@@ -1186,9 +1520,11 @@ export function FluxoCaixaTab({
                   </div>
                   {interSummary.zeuGrossToInter > 0 && (
                     <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] rounded-lg bg-[#F4F6F8] dark:bg-[#0B0F17] p-2">
-                      50% Reposição: <strong>{formatMoney(interSummary.zeuRestock50, hideValues)}</strong> ·
-                      20% Com. Zeu: <strong>{formatMoney(interSummary.zeuCommission20, hideValues)}</strong> ·
-                      30% Saldo p/ o mês: <strong>{formatMoney(interSummary.zeuSurplus30, hideValues)}</strong>
+                      Referência Zeu — 50% Reposição:{' '}
+                      <strong>{formatMoney(interSummary.zeuRestock50, hideValues)}</strong> · 20%
+                      Comissão (sug.):{' '}
+                      <strong>{formatMoney(interSummary.zeuCommission20, hideValues)}</strong> · 30%
+                      Saldo: <strong>{formatMoney(interSummary.zeuSurplus30, hideValues)}</strong>
                     </p>
                   )}
                 </div>
@@ -1705,7 +2041,7 @@ export function FluxoCaixaTab({
                       ? 'Consolidado (Liquido_Total)'
                       : savedClosing && cycleLocked
                         ? 'Consolidado no fechamento'
-                        : 'Entradas (Inter) − Compras/Custos'}
+                        : 'Entradas (Inter) − Saídas'}
                 </p>
                 {currentCycleRetiradaCrystian > 0 && (
                   <p className="text-[11px] font-medium text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5 mt-2 num-value">

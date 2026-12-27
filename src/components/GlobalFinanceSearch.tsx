@@ -25,6 +25,7 @@ import {
   getTransactionOriginBadge,
   getTransactionSubcategory,
   isCycleLocked,
+  isPartnerAdvanceTransaction,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -39,6 +40,7 @@ export type GlobalSearchFilter =
   | 'entradas'
   | 'saidas'
   | 'nao_saida'
+  | 'adiantamento_socio'
   | 'parcelas'
   | 'recorrentes';
 type MatchMode = 'contains' | 'exact';
@@ -57,6 +59,7 @@ interface GlobalSearchResultItem {
   isProjected: boolean;
   isLinkedToInvoice?: boolean;
   isNaoSaida?: boolean;
+  isPartnerAdvance?: boolean;
   naoSaidaReason?: string;
   isCycleLocked: boolean;
   installmentLabel?: string;
@@ -164,6 +167,7 @@ export function GlobalFinanceSearch({
         ? ((tx.cardName as OfficialPaymentFilter) || 'Todos')
         : 'Boletos e Pix';
       const flowClass = classifyTransactionFlow(tx, currentComp);
+      const isPartnerAdvance = isPartnerAdvanceTransaction(tx);
 
       const searchableText = normalizeText(
         [
@@ -179,7 +183,11 @@ export function GlobalFinanceSearch({
           instLabel || '',
           tx.isRecurring ? 'recorrente fixo mensal' : '',
           tx.projectedStatus === 'Previsto' ? 'projetado previsto' : 'realizado',
-          flowClass.isNaoSaida ? `nao saida ${flowClass.reason || ''}` : 'saida',
+          isPartnerAdvance
+            ? 'adiantamento socio evandro'
+            : flowClass.isNaoSaida
+              ? `nao saida ${flowClass.reason || ''}`
+              : 'saida',
           tx.amount.toFixed(2).replace('.', ','),
           tx.amount.toFixed(2),
         ].join(' ')
@@ -199,6 +207,7 @@ export function GlobalFinanceSearch({
         isProjected: tx.projectedStatus === 'Previsto' && !tx.checked,
         isLinkedToInvoice: Boolean(tx.linkedInvoiceId),
         isNaoSaida: flowClass.isNaoSaida,
+        isPartnerAdvance,
         naoSaidaReason: flowClass.reason,
         isCycleLocked: checkLocked(tx.competencia),
         installmentLabel: instLabel,
@@ -337,8 +346,14 @@ export function GlobalFinanceSearch({
           return false;
         }
         if (filter === 'entradas' && item.direction !== 'entrada') return false;
-        if (filter === 'saidas' && (item.direction !== 'saida' || item.isNaoSaida)) return false;
+        if (
+          filter === 'saidas' &&
+          (item.direction !== 'saida' || item.isNaoSaida || item.isPartnerAdvance)
+        ) {
+          return false;
+        }
         if (filter === 'nao_saida' && !item.isNaoSaida) return false;
+        if (filter === 'adiantamento_socio' && !item.isPartnerAdvance) return false;
         if (filter === 'parcelas' && item.originBadge !== 'Parcela k/N') return false;
         if (filter === 'recorrentes' && item.originBadge !== 'Recorrente Herdado') return false;
 
@@ -370,7 +385,13 @@ export function GlobalFinanceSearch({
       let countedSum = 0;
       let countedRecords = 0;
       for (const item of visible) {
-        if (filter !== 'nao_saida' && (item.isLinkedToInvoice || item.isNaoSaida)) continue;
+        if (
+          filter !== 'nao_saida' &&
+          filter !== 'adiantamento_socio' &&
+          (item.isLinkedToInvoice || item.isNaoSaida || item.isPartnerAdvance)
+        ) {
+          continue;
+        }
         countedSum += item.amount;
         countedRecords += 1;
       }
@@ -515,6 +536,7 @@ export function GlobalFinanceSearch({
                 { id: 'entradas', label: 'Entradas' },
                 { id: 'saidas', label: 'Saídas' },
                 { id: 'nao_saida', label: 'Não saída' },
+                { id: 'adiantamento_socio', label: 'Adiantamento Sócio' },
                 { id: 'parcelas', label: 'Parcelas k/N' },
                 { id: 'recorrentes', label: 'Recorrentes' },
               ] as const
@@ -697,7 +719,15 @@ export function GlobalFinanceSearch({
                               Projetado
                             </span>
                           )}
-                          {item.isNaoSaida && (
+                          {item.isPartnerAdvance && (
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border border-[#0057B8]/30 dark:border-[#3B82F6]/30 text-[#0057B8] dark:text-[#60A5FA] shrink-0"
+                              title="Abate somente o repasse 30% do sócio, fora do Custo Operacional"
+                            >
+                              Adiantamento Sócio
+                            </span>
+                          )}
+                          {item.isNaoSaida && !item.isPartnerAdvance && (
                             <span
                               className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1] shrink-0"
                               title={item.naoSaidaReason || 'Não entra no total de Saídas'}

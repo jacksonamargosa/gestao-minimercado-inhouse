@@ -555,7 +555,8 @@ export type PurchaseOriginFilter =
   | 'manuais'
   | 'parcelas'
   | 'saidas'
-  | 'nao_saida';
+  | 'nao_saida'
+  | 'adiantamento_socio';
 
 export interface BulkTransactionEditPayload {
   category?: ExpenseCategory;
@@ -564,7 +565,7 @@ export interface BulkTransactionEditPayload {
     | { kind: 'cartao'; cardName: CardName }
     | { kind: 'fixo'; boletoPixType: 'Boleto' | 'Pix' };
   status?: 'aberto' | 'pago';
-  flowClassification?: 'saida' | 'nao_saida';
+  flowClassification?: 'saida' | 'nao_saida' | 'adiantamento_socio';
 }
 
 export type TransactionOriginBadge =

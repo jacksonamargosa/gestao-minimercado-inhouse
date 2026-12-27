@@ -128,6 +128,35 @@ export function CycleVisualAnalysisAccordion({
   const activeLiquido =
     cashViewMode === 'operacional_limpa' ? liquidoOperacional : liquidoReal;
 
+  const cycleTotalsForCoverage = useMemo(
+    () => computeMonthTotals(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
+  // Cobertura do Ciclo (100% stacked bar without distorting scale)
+  const coverageBar = useMemo(() => {
+    const pago = isHistoricalFallback
+      ? Math.max(0, totalSaidas)
+      : Math.max(0, cycleTotalsForCoverage.totalPago);
+    const aberto = isHistoricalFallback
+      ? 0
+      : Math.max(0, cycleTotalsForCoverage.faltaPagar);
+    const folga = Math.max(0, entradasInter - (pago + aberto));
+    const deficit = Math.max(0, pago + aberto - entradasInter);
+    const baseTotal = Math.max(entradasInter, pago + aberto, 0.01);
+
+    return {
+      pago: Number(pago.toFixed(2)),
+      aberto: Number(aberto.toFixed(2)),
+      folga: Number(folga.toFixed(2)),
+      deficit: Number(deficit.toFixed(2)),
+      pagoPct: Number(((pago / baseTotal) * 100).toFixed(1)),
+      abertoPct: Number(((aberto / baseTotal) * 100).toFixed(1)),
+      folgaPct: Number(((folga / baseTotal) * 100).toFixed(1)),
+      hasData: entradasInter > 0.005 || pago + aberto > 0.005,
+    };
+  }, [isHistoricalFallback, totalSaidas, cycleTotalsForCoverage, entradasInter]);
+
   const fullHistoricalSeries = useMemo(
     () => getConsolidatedHistoricalSeries(db, cashViewMode),
     [db, cashViewMode]
@@ -762,17 +791,93 @@ export function CycleVisualAnalysisAccordion({
             </div>
           </div>
 
+          {/* Barra 100% — Cobertura do Ciclo (Pago / Em aberto / Folga ou Déficit) */}
+          <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Cobertura do Ciclo ({formatCompetenciaShort(selectedCompetencia)} · Barra 100%)
+                </h3>
+                {coverageBar.deficit > 0.01 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#FEE2E2] dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] num-value">
+                    Déficit {formatMoney(coverageBar.deficit, hideValues)}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] num-value">
+                <span className="inline-flex items-center gap-1 text-[#047857] dark:text-[#34D399] font-semibold">
+                  <span className="w-2 h-2 rounded-xs bg-[#047857] dark:bg-[#10B981]" />
+                  Pago {hideValues ? '••%' : `${coverageBar.pagoPct.toFixed(1).replace('.', ',')}%`}
+                </span>
+                <span className="inline-flex items-center gap-1 text-[#B45309] dark:text-[#FBBF24] font-semibold">
+                  <span className="w-2 h-2 rounded-xs bg-[#D97706] dark:bg-[#F59E0B]" />
+                  Em aberto{' '}
+                  {hideValues ? '••%' : `${coverageBar.abertoPct.toFixed(1).replace('.', ',')}%`}
+                </span>
+                {coverageBar.folga > 0.01 && (
+                  <span className="inline-flex items-center gap-1 text-[#0057B8] dark:text-[#60A5FA] font-semibold">
+                    <span className="w-2 h-2 rounded-xs bg-[#0057B8] dark:bg-[#3B82F6]" />
+                    Folga{' '}
+                    {hideValues ? '••%' : `${coverageBar.folgaPct.toFixed(1).replace('.', ',')}%`}
+                  </span>
+                )}
+              </div>
+            </div>
+            {coverageBar.hasData ? (
+              <div className="h-3.5 w-full rounded-lg bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden flex">
+                {coverageBar.pagoPct > 0 && (
+                  <div
+                    className="h-full bg-[#047857] dark:bg-[#10B981] transition-all duration-300"
+                    style={{ width: `${coverageBar.pagoPct}%` }}
+                    title={`Pago: ${formatMoney(coverageBar.pago, hideValues)} (${coverageBar.pagoPct}%)`}
+                  />
+                )}
+                {coverageBar.abertoPct > 0 && (
+                  <div
+                    className="h-full bg-[#D97706] dark:bg-[#F59E0B] transition-all duration-300"
+                    style={{ width: `${coverageBar.abertoPct}%` }}
+                    title={`Em aberto: ${formatMoney(coverageBar.aberto, hideValues)} (${coverageBar.abertoPct}%)`}
+                  />
+                )}
+                {coverageBar.folgaPct > 0 && (
+                  <div
+                    className="h-full bg-[#0057B8] dark:bg-[#3B82F6] transition-all duration-300"
+                    style={{ width: `${coverageBar.folgaPct}%` }}
+                    title={`Folga: ${formatMoney(coverageBar.folga, hideValues)} (${coverageBar.folgaPct}%)`}
+                  />
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#64748B]">
+                Sem movimentações registradas neste ciclo para compor a cobertura 100%.
+              </p>
+            )}
+          </div>
+
           {/* 3-Chart Responsive Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Gráfico 1 — Fluxo do Período (Vertical Bars + Numeric LabelList) */}
+            {/* Gráfico 1 — Fluxo do Período (Vertical Bars + Numeric LabelList + Corte 2026-03) */}
             <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                   Gráfico 1 — Fluxo ({scopeTotals.label})
                 </h3>
-                <span className="text-[10px] font-semibold text-[#64748B]">
-                  {cashViewMode === 'operacional_limpa' ? 'Operacional Limpa' : 'Caixa Real'}
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                      isPartnershipCycle
+                        ? 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/30 text-[#0057B8] dark:text-[#60A5FA]'
+                        : 'bg-[#F1F5F9] dark:bg-[#1E293B] border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    {isPartnershipCycle
+                      ? 'Parceria 70/30 (corte 2026-03)'
+                      : 'Pré-Parceria (< 2026-03)'}
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#64748B]">
+                    {cashViewMode === 'operacional_limpa' ? 'Operacional Limpa' : 'Caixa Real'}
+                  </span>
+                </div>
               </div>
               <div className="h-56 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -836,19 +941,19 @@ export function CycleVisualAnalysisAccordion({
                 </span>
               </div>
 
-              {isHistoricalFallback && (
+              {(isHistoricalFallback || (totalSaidas > 0.005 && compositionData.length === 0)) && (
                 <div className="rounded-lg border border-[#0057B8]/25 bg-[#0057B8]/6 px-2.5 py-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8] flex items-center gap-1.5">
                   <Info className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA] shrink-0" />
                   <span>
-                    Ciclo em modo consolidado (Historico_Fechamento) — sem abertura itemizada por
-                    categoria.
+                    Ciclo consolidado sem abertura itemizada por categoria (total lido direto do
+                    Historico_Fechamento).
                   </span>
                 </div>
               )}
 
               {compositionData.length === 0 ? (
-                <div className="flex-1 min-h-[180px] flex items-center justify-center text-xs text-[#64748B]">
-                  Sem saídas registradas neste ciclo.
+                <div className="flex-1 min-h-[180px] flex items-center justify-center text-xs text-[#64748B] text-center px-3">
+                  Sem itens discriminados de saída neste ciclo.
                 </div>
               ) : (
                 <div className="space-y-3 flex-1 flex flex-col justify-center py-1">

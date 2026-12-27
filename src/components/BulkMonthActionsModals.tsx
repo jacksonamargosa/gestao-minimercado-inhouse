@@ -54,7 +54,7 @@ export function BulkEditTransactionsModal({
   const [paymentValue, setPaymentValue] = useState<string>('__keep__');
   const [statusValue, setStatusValue] = useState<'__keep__' | 'aberto' | 'pago'>('__keep__');
   const [classificationValue, setClassificationValue] = useState<
-    '__keep__' | 'saida' | 'nao_saida'
+    '__keep__' | 'saida' | 'nao_saida' | 'adiantamento_socio'
   >('__keep__');
 
   useEffect(() => {
@@ -293,14 +293,17 @@ export function BulkEditTransactionsModal({
               disabled={isCycleLocked || !isMaster}
               onChange={(e) =>
                 setClassificationValue(
-                  e.target.value as '__keep__' | 'saida' | 'nao_saida'
+                  e.target.value as '__keep__' | 'saida' | 'nao_saida' | 'adiantamento_socio'
                 )
               }
               className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] disabled:opacity-50"
             >
               <option value="__keep__">— Manter atual —</option>
-              <option value="saida">Saídas (entra no total de compromissos do ciclo)</option>
+              <option value="saida">Saídas (custo operacional do ciclo)</option>
               <option value="nao_saida">Não saída (informativo / fora do custo do mês)</option>
+              <option value="adiantamento_socio">
+                Adiantamento Sócio (desconta apenas dos 30% do Evandro, fora do custo operacional)
+              </option>
             </select>
           </div>
         </div>
@@ -484,46 +487,45 @@ export function BulkDeleteTransactionsModal({
           </div>
         </div>
 
-        {/* Scope option for installments / recurring */}
-        {hasLinkedFutureSeries && (
-          <div className="rounded-xl p-3.5 bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] space-y-2">
-            <p className="text-xs font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
-              Há parcelas k/N ou recorrentes na seleção — qual o alcance?
-            </p>
-            <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#0F172A] dark:text-[#F8FAFC]">
-              <input
-                type="radio"
-                name="bulk-delete-scope"
-                checked={scope === 'single'}
-                disabled={isCycleLocked || !isMaster}
-                onChange={() => setScope('single')}
-                className="mt-0.5"
-              />
-              <span>
-                <strong>Apagar somente neste mês ({competencia})</strong>
-                <span className="block text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                  Mantém parcelas e recorrências dos próximos meses intactas.
-                </span>
+        {/* Scope option: Apenas este mês vs. Incluir projeções futuras */}
+        <div className="rounded-xl p-3.5 bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] space-y-2">
+          <p className="text-xs font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
+            Escopo da exclusão em lote
+            {hasLinkedFutureSeries ? ' (há parcelas k/N ou recorrentes na seleção)' : ''}
+          </p>
+          <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#0F172A] dark:text-[#F8FAFC]">
+            <input
+              type="radio"
+              name="bulk-delete-scope"
+              checked={scope === 'single'}
+              disabled={isCycleLocked || !isMaster}
+              onChange={() => setScope('single')}
+              className="mt-0.5"
+            />
+            <span>
+              <strong>Apenas este mês ({competencia})</strong>
+              <span className="block text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Mantém parcelas e recorrências dos próximos meses intactas.
               </span>
-            </label>
-            <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#0F172A] dark:text-[#F8FAFC]">
-              <input
-                type="radio"
-                name="bulk-delete-scope"
-                checked={scope === 'future'}
-                disabled={isCycleLocked || !isMaster}
-                onChange={() => setScope('future')}
-                className="mt-0.5"
-              />
-              <span>
-                <strong>Apagar também projeções futuras ligadas a estes itens</strong>
-                <span className="block text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                  Remove parcelas k/N futuras e recorrentes a partir de {competencia} apenas em ciclos abertos.
-                </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#0F172A] dark:text-[#F8FAFC]">
+            <input
+              type="radio"
+              name="bulk-delete-scope"
+              checked={scope === 'future'}
+              disabled={isCycleLocked || !isMaster}
+              onChange={() => setScope('future')}
+              className="mt-0.5"
+            />
+            <span>
+              <strong>Incluir projeções futuras</strong>
+              <span className="block text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                Remove parcelas k/N futuras e recorrentes a partir de {competencia} apenas em ciclos abertos (nunca altera ciclos Travado).
               </span>
-            </label>
-          </div>
-        )}
+            </span>
+          </label>
+        </div>
 
         {/* Automatic backup JSON / CSV before mass delete */}
         <div className="rounded-xl p-3.5 bg-[#EFF6FF] dark:bg-[#1E3A8A]/15 border border-[#BFDBFE] dark:border-[#3B82F6]/30 space-y-2.5">

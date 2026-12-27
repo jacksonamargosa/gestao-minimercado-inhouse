@@ -368,6 +368,7 @@ export function ComprasCustosTab({
               { id: 'parcelas', label: 'Parcelas k/N' },
               { id: 'saidas', label: 'Saídas' },
               { id: 'nao_saida', label: 'Não saída' },
+              ...(isMaster ? [{ id: 'adiantamento_socio', label: 'Adiantamento Sócio' } as const] : []),
             ] as const
           ).map((opt) => {
             const active = originFilter === opt.id;

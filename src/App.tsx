@@ -3181,9 +3181,15 @@ export default function App() {
       if (payload.flowClassification === 'nao_saida') {
         next.flowClassification = 'nao_saida';
         next.excludedFromMonthCost = true;
+        next.isPartnerAdvance = false;
+      } else if (payload.flowClassification === 'adiantamento_socio') {
+        next.flowClassification = 'saida';
+        next.excludedFromMonthCost = false;
+        next.isPartnerAdvance = true;
       } else if (payload.flowClassification === 'saida') {
         next.flowClassification = 'saida';
         next.excludedFromMonthCost = false;
+        next.isPartnerAdvance = false;
       }
       return next;
     };
@@ -3205,7 +3211,13 @@ export default function App() {
     }
     if (payload.flowClassification) {
       changedFields.push(
-        `Classificação=${payload.flowClassification === 'saida' ? 'Saídas' : 'Não saída'}`
+        `Classificação=${
+          payload.flowClassification === 'saida'
+            ? 'Saídas'
+            : payload.flowClassification === 'adiantamento_socio'
+              ? 'Adiantamento Sócio'
+              : 'Não saída'
+        }`
       );
     }
 
@@ -4330,6 +4342,79 @@ export default function App() {
             onRequestAddInterTransfer={handleRequestAddInterTransfer}
             onPullRecurringFixedExpenses={handlePullRecurringFixedExpenses}
             onConfirmInvoiceAdjustment={handleConfirmInvoiceAdjustment}
+            onAddInvoiceAdjustmentLine={(competencia, cardName, diffBRL) => {
+              if (isCycleLocked(dbRef.current, competencia)) {
+                notify('Ciclo travado — reabra para adicionar Ajuste/Encargos.', 'warning');
+                return;
+              }
+              const absDiff = Number(Math.abs(diffBRL).toFixed(2));
+              if (absDiff <= 0.01) return;
+              const nowIso = new Date().toISOString();
+              const isCredit = diffBRL < 0;
+              const adjId = generateId('ADJ');
+              const adjTx: FinanceTransaction = {
+                id: adjId,
+                groupId: generateId('GRP-ADJ'),
+                kind: 'cartao',
+                sheetType: 'Cartão',
+                category: 'Outros',
+                subcategory: 'Ajuste/Encargos Fatura',
+                cardName,
+                paymentMethod: 'Crédito',
+                description: `Ajuste/Encargos (${cardName} · Resumo × Lançamentos)`,
+                purchaseDate: `${competencia}-01`,
+                competencia,
+                amount: isCredit ? -absDiff : absDiff,
+                paidAmount: 0,
+                totalPurchaseAmount: absDiff,
+                installmentNumber: 1,
+                totalInstallments: 1,
+                isRecurring: false,
+                checked: false,
+                projectedStatus: 'Realizado',
+                origemLancamento: 'fatura_importada',
+                statementType: isCredit ? 'Credito/Pagamento' : 'Encargo',
+                isInvoiceAdjustment: true,
+                createdBy: session?.email || 'master',
+                source: 'manual',
+                note: `Conciliação automática Resumo × Lançamentos em ${competencia} (dif. ${formatMoney(diffBRL, false)})`,
+                importedAt: nowIso,
+              };
+              setDb((prev) => {
+                const list = prev.invoiceReconciliationByCycle?.[competencia] || [];
+                const updatedList = list.map((item) =>
+                  item.cardName.toLowerCase() === cardName.toLowerCase()
+                    ? {
+                        ...item,
+                        lancamentosTotalBRL: item.resumoTotalBRL,
+                        diffBRL: 0,
+                        adjustmentLineAdded: true,
+                        adjustmentConfirmed: true,
+                        updatedAt: nowIso,
+                      }
+                    : item
+                );
+                const nextDb = appendAuditLog(
+                  {
+                    ...prev,
+                    transactions: [adjTx, ...prev.transactions],
+                    invoiceReconciliationByCycle: {
+                      ...(prev.invoiceReconciliationByCycle || {}),
+                      [competencia]: updatedList,
+                    },
+                  },
+                  session?.email || 'master',
+                  'Ajuste/Encargos de Fatura',
+                  `Linha criada (${cardName}, ${competencia}): ${formatMoney(diffBRL, false)}`
+                );
+                dbRef.current = nextDb;
+                saveLocalDB(nextDb);
+                return nextDb;
+              });
+              notify(
+                `Linha Ajuste/Encargos (${formatMoney(diffBRL, false)}) criada para ${cardName} e conciliação confirmada.`
+              );
+            }}
             onOpenQuickCapture={(preset) => {
               setQuickCapturePreset(preset);
               setQuickCaptureMode('manual');
