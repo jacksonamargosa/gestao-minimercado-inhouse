@@ -27,6 +27,7 @@ import {
   type FinanceTransaction,
   type InterTransferEntry,
   type InvoiceParseResult,
+  type InvoiceReconciliationRecord,
   type LocalFinanceDB,
   type MainTab,
   type OfficialPaymentFilter,
@@ -105,6 +106,7 @@ interface FaturasCartoesTabProps {
   onReconcileInvoice?: (invoiceId: string, itemIds: string[]) => void;
   onLinkManualInvoiceMatches?: (patches: ManualInvoiceLinkPatch[]) => void;
   onBeforeBatchImportSnapshot?: (reason: string) => void;
+  onRecordInvoiceReconciliation?: (rec: InvoiceReconciliationRecord) => void;
   onDeleteTransaction: (tx: FinanceTransaction, scope: 'single' | 'future') => void;
   onBulkEditTransactions?: (
     txs: FinanceTransaction[],
@@ -146,6 +148,7 @@ export function FaturasCartoesTab({
   onReconcileInvoice,
   onLinkManualInvoiceMatches,
   onBeforeBatchImportSnapshot,
+  onRecordInvoiceReconciliation,
   onDeleteTransaction,
   onBulkEditTransactions,
   onBulkDeleteTransactions,
@@ -752,11 +755,87 @@ export function FaturasCartoesTab({
       );
     }
 
+    const officialResumoTotal =
+      parseResult?.resumoSheetTotalBRL !== null && parseResult?.resumoSheetTotalBRL !== undefined
+        ? parseResult.resumoSheetTotalBRL
+        : parseResult?.statementTotalBRL ?? null;
+    if (officialResumoTotal !== null && onRecordInvoiceReconciliation) {
+      const selectedDebitsTotal = Number(
+        parsedItems
+          .filter(
+            (i) =>
+              i.selected &&
+              isDebitInvoiceCategory(i.category) &&
+              !(
+                i.importClassification === 'possivel_match_manual' &&
+                i.manualMatchResolution === 'ignorar'
+              )
+          )
+          .reduce((acc, i) => acc + i.installmentAmount, 0)
+          .toFixed(2)
+      );
+      const diffBRL = Number((selectedDebitsTotal - officialResumoTotal).toFixed(2));
+      const adjustmentLineAdded = parsedItems.some(
+        (i) =>
+          i.selected &&
+          i.category === 'encargo' &&
+          /ajuste\/encargos/i.test(i.description)
+      );
+      onRecordInvoiceReconciliation({
+        cardName: importCard,
+        competencia: importCompetencia,
+        resumoTotalBRL: Number(officialResumoTotal.toFixed(2)),
+        lancamentosTotalBRL: selectedDebitsTotal,
+        diffBRL,
+        adjustmentLineAdded,
+        adjustmentConfirmed: Math.abs(diffBRL) <= 0.01 || adjustmentLineAdded,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
     setParsedItems([]);
     setParseResult(null);
     setImportText('');
     lastImportSourceRef.current = null;
     setShowImport(false);
+  };
+
+  const handleAddResumoAdjustmentLine = () => {
+    if (importSummary.pdfTotal === null || importSummary.pdfDiff === null) return;
+    const missingFromResumo = Number((importSummary.pdfTotal - importSummary.selectedDebitsTotal).toFixed(2));
+    if (Math.abs(missingFromResumo) <= 0.01) return;
+    const absAmount = Number(Math.abs(missingFromResumo).toFixed(2));
+    const desc =
+      missingFromResumo > 0
+        ? `Ajuste/Encargos Fatura ${importCard} (Resumo vs. Lançamentos)`
+        : `Ajuste/Crédito Fatura ${importCard} (Resumo vs. Lançamentos)`;
+    const dueDate = parseResult?.detectedDueDate || `${importCompetencia}-10`;
+    const newItem: ParsedInvoiceItem = {
+      tempId: `ADJ-${Date.now()}`,
+      selected: true,
+      cardName: importCard,
+      category: missingFromResumo > 0 ? 'encargo' : 'desconto',
+      expenseCategory: 'Impostos, Taxas e Bancos',
+      description: desc,
+      normalizedDescription: desc.toLowerCase().replace(/[^a-z0-9]/g, ''),
+      purchaseDate: dueDate,
+      dueDate,
+      invoiceCompetencia: importCompetencia,
+      installmentAmount: absAmount,
+      currentInstallment: 1,
+      totalInstallments: 1,
+      isLastInstallment: true,
+      canonicalKey: `adj|${importCard}|${importCompetencia}|${Math.round(absAmount * 100)}`,
+      antiDuplicateKey: `${importCard}|${dueDate}|${absAmount.toFixed(2)}|1/1`,
+      isDuplicate: false,
+      importClassification: 'novo',
+      futureInstallmentsToCreate: 0,
+      existingFutureCount: 0,
+      nextInvoiceConfirmed: false,
+      rawLine: desc,
+    };
+    setParsedItems((prev) => [...prev, newItem]);
+    onNotify(`Linha "${desc}" (${formatMoney(absAmount, hideValues)}) adicionada para fechar com o Resumo.`);
   };
 
   const handleExportCleanCsv = () => {
@@ -798,7 +877,10 @@ export function FaturasCartoesTab({
         .reduce((acc, i) => acc + i.installmentAmount, 0)
         .toFixed(2)
     );
-    const pdfTotal = parseResult?.statementTotalBRL ?? null;
+    const pdfTotal =
+      parseResult?.resumoSheetTotalBRL !== null && parseResult?.resumoSheetTotalBRL !== undefined
+        ? parseResult.resumoSheetTotalBRL
+        : parseResult?.statementTotalBRL ?? null;
     const pdfDiff =
       pdfTotal !== null ? Number((selectedDebitsTotal - pdfTotal).toFixed(2)) : null;
 
@@ -1366,26 +1448,26 @@ export function FaturasCartoesTab({
                         className={`rounded-xl border p-3 ${
                           importSummary.pdfDiff === null
                             ? 'border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17]'
-                            : Math.abs(importSummary.pdfDiff) <= 0.05
+                            : Math.abs(importSummary.pdfDiff) <= 0.01
                               ? 'border-[#047857]/35 bg-[#ECFDF5] dark:bg-[#10B981]/12'
                               : 'border-[#B45309]/45 bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15'
                         }`}
                       >
                         <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                          Diferença de Conferência
+                          Diferença de Conferência (Resumo × Lançamentos)
                         </p>
                         <p
                           className={`text-lg font-extrabold num-value mt-0.5 ${
                             importSummary.pdfDiff === null
                               ? 'text-[#64748B]'
-                              : Math.abs(importSummary.pdfDiff) <= 0.05
+                              : Math.abs(importSummary.pdfDiff) <= 0.01
                                 ? 'text-[#047857] dark:text-[#10B981]'
                                 : 'text-[#B45309] dark:text-[#F59E0B]'
                           }`}
                         >
                           {importSummary.pdfDiff === null
                             ? '—'
-                            : Math.abs(importSummary.pdfDiff) <= 0.05
+                            : Math.abs(importSummary.pdfDiff) <= 0.01
                               ? 'R$ 0,00 · Bate'
                               : `${importSummary.pdfDiff > 0 ? '+' : ''}${formatMoney(importSummary.pdfDiff, hideValues)}`}
                         </p>
@@ -1394,17 +1476,28 @@ export function FaturasCartoesTab({
 
                     {/* Divergence / Manual-Match Warnings */}
                     <div className="px-5 pt-3 space-y-2">
-                      {importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.05 && (
-                        <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] flex items-start gap-2">
-                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span>
-                            <strong>Atenção à divergência:</strong> a soma selecionada difere em{' '}
-                            <strong className="num-value">
-                              {formatMoney(Math.abs(importSummary.pdfDiff), hideValues)}
-                            </strong>{' '}
-                            do total impresso da fatura. Verifique se há créditos, saldo anterior ou
-                            itens desmarcados antes de confirmar.
-                          </span>
+                      {importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.01 && (
+                        <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>
+                              <strong>Atenção à divergência (&gt; R$ 0,01):</strong> o total oficial do Resumo difere em{' '}
+                              <strong className="num-value">
+                                {formatMoney(Math.abs(importSummary.pdfDiff), hideValues)}
+                              </strong>{' '}
+                              da soma dos Lançamentos. Adicione uma linha explícita de <strong>Ajuste/Encargos</strong> ou confirme o ajuste antes de travar o ciclo.
+                            </span>
+                          </div>
+                          {importSummary.pdfDiff < -0.01 && (
+                            <button
+                              type="button"
+                              onClick={handleAddResumoAdjustmentLine}
+                              className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#B45309] text-white px-2.5 py-1.5 text-[11px] font-bold hover:bg-[#92400E]"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              Adicionar Ajuste/Encargos ({formatMoney(Math.abs(importSummary.pdfDiff), hideValues)})
+                            </button>
+                          )}
                         </div>
                       )}
                       {importSummary.unresolvedManualCount > 0 && (

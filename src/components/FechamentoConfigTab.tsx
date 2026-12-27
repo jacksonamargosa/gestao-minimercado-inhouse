@@ -43,6 +43,8 @@ import {
 import {
   buildEvandroAccountabilitySnapshot,
   classifyTransactionFlow,
+  computeCycleBalanceAudit,
+  computeCycleZeuReconciliation,
   computeEvandroAdvancesForCompetencia,
   computeInterCashSummary,
   computeMonthTotals,
@@ -56,6 +58,7 @@ import {
   getLatestCheckpointForCompetencia,
   getPaymentChannelLabel,
   getReconciliationToleranceBRL,
+  getUnresolvedInvoiceReconciliationsForCycle,
   isCycleCloseWindowOpen,
   isCycleLocked,
   PARTNERSHIP_START_COMPETENCIA,
@@ -131,6 +134,7 @@ interface FechamentoConfigTabProps {
   onDeleteHistoricalCycle?: (ciclo: string) => Promise<void> | void;
   onRequestAddInterTransfer?: (entry: InterTransferEntry) => void;
   onPullRecurringFixedExpenses?: (competencia: string) => void;
+  onConfirmInvoiceAdjustment?: (competencia: string, cardName: string) => void;
   onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
   onOpenGlobalSearch?: () => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
@@ -166,6 +170,7 @@ export function FechamentoConfigTab({
   onDeleteHistoricalCycle,
   onRequestAddInterTransfer,
   onPullRecurringFixedExpenses,
+  onConfirmInvoiceAdjustment,
   onOpenQuickCapture,
   onOpenGlobalSearch,
   onNotify,
@@ -343,11 +348,8 @@ export function FechamentoConfigTab({
       latestCheckpoint?.grossSalesShoppbud ??
       savedClosing?.grossSales ??
       0;
-    const histZeuSplit = histRec
-      ? computeZeuRecoverySplit(histRec.entradaZeuConfirmada)
-      : null;
     const histInferredPwa =
-      histRec && histRec.entradaShoppbudInter > 0 && histZeuSplit
+      histRec && histRec.entradaShoppbudInter > 0
         ? Math.max(
             0,
             Number(
@@ -355,8 +357,7 @@ export function FechamentoConfigTab({
                 histRec.totalEntradasInter -
                 histRec.entradaShoppbudInter -
                 histRec.entradaPagBankInter -
-                histZeuSplit.restock50 -
-                histZeuSplit.surplus30
+                histRec.entradaZeuConfirmada
               ).toFixed(2)
             )
           )
@@ -436,7 +437,14 @@ export function FechamentoConfigTab({
   );
   const isZeuManuallyAdjusted = Math.abs(zeuGrossVal - interSummary.zeuGrossToInter) > 0.005;
   const zeuSplit = computeZeuRecoverySplit(zeuGrossVal);
-  const zeuNetCash = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
+  const zeuReconciliation = useMemo(
+    () => computeCycleZeuReconciliation(db, selectedCompetencia, zeuGrossVal),
+    [db, selectedCompetencia, zeuGrossVal]
+  );
+  const unresolvedInvoiceDiffs = useMemo(
+    () => getUnresolvedInvoiceReconciliationsForCycle(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
 
   // Bloco 2: Explicit 4-part commitments breakdown (Fixas + Atacadão + Inter + Evandro)
   const commitmentBreakdown = useMemo(() => {
@@ -493,21 +501,47 @@ export function FechamentoConfigTab({
     ).toFixed(2)
   );
 
-  const editedEntriesSum = Number((netReceived + zeuNetCash).toFixed(2));
-  const totalDespesasCiclo = histRec ? histRec.totalCompromissos : totals.totalContasPagar;
+  // Canonical Total_Bruto_Entradas = 100% of all channels (PWA + Shoppbud + PagBank + Zeu bruto), never subtracting 20% of Zeu inside Entradas
+  const editedEntriesSum = Number((netReceived + zeuGrossVal).toFixed(2));
+  const totalDespesasCiclo =
+    histRec && cycleLocked ? histRec.totalCompromissos : totals.custoOperacionalSaidas;
   const totalEntradasLiquidas =
     histRec && cycleLocked ? histRec.totalEntradasInter : editedEntriesSum;
   const netProfit =
     histRec && cycleLocked
       ? histRec.liquidoTotal
       : Number((totalEntradasLiquidas - totalDespesasCiclo).toFixed(2));
+
+  // Balance Audit: if external reference exists and |Liquido_Calculado - Saldo_Referencia| > R$ 0,01, block 70/30 split & locking
+  const saldoReferenciaForAudit = useMemo<number | null>(() => {
+    if (compareReport?.cycleComparison?.hasHistoricoRow) {
+      return compareReport.cycleComparison.sheetHistoricoLiquido;
+    }
+    if (!isHistoricalFallback && historicalFallback.hasDetailedData && histRec) {
+      return histRec.liquidoTotal;
+    }
+    return null;
+  }, [compareReport, isHistoricalFallback, historicalFallback.hasDetailedData, histRec]);
+
+  const balanceAudit = useMemo(
+    () =>
+      computeCycleBalanceAudit({
+        totalBrutoEntradas: totalEntradasLiquidas,
+        custoOperacionalSaidas: totalDespesasCiclo,
+        saldoReferencia: saldoReferenciaForAudit,
+      }),
+    [totalEntradasLiquidas, totalDespesasCiclo, saldoReferenciaForAudit]
+  );
+
   const hasProfit = netProfit > 0;
   const semDistribuicaoDeficit = !hasProfit;
   const closingSplit = computePartnership7030Split(selectedCompetencia, netProfit);
-  const masterShare70 = closingSplit.retidoLoja70;
-  const evandroShare30 = closingSplit.repasseEvandro30;
+  const masterShare70 = balanceAudit.isBlocked ? 0 : closingSplit.retidoLoja70;
+  const evandroShare30 = balanceAudit.isBlocked ? 0 : closingSplit.repasseEvandro30;
   const evandroAdvances = Math.max(0, parseBRL(advancesInput));
-  const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
+  const evandroFinalToReceive = balanceAudit.isBlocked
+    ? 0
+    : Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
 
   // Quick App vs. Sheets (Historico_Fechamento + legacy tabs) divergence check
   const cycleComp = compareReport?.cycleComparison;
@@ -523,6 +557,8 @@ export function FechamentoConfigTab({
   );
   const lockBlockedByDivergence =
     hasSheetDivergence && divergenceJustification.trim().length < 5;
+  const lockBlockedByBalanceAudit = balanceAudit.isBlocked;
+  const lockBlockedByInvoiceDiff = unresolvedInvoiceDiffs.length > 0;
 
   const handleRunSheetCompare = async () => {
     if (!onCompareWithSheets) return;
@@ -569,6 +605,9 @@ export function FechamentoConfigTab({
         unifiedNetProfit: netProfit,
         unifiedMasterShare70: masterShare70,
         unifiedEvandroShare30: evandroShare30,
+        balanceAuditBlocked: balanceAudit.isBlocked,
+        balanceAuditDivergenceBRL: balanceAudit.divergenciaBRL,
+        balanceAuditReason: balanceAudit.reason,
       }),
     [
       db,
@@ -586,6 +625,9 @@ export function FechamentoConfigTab({
       netProfit,
       masterShare70,
       evandroShare30,
+      balanceAudit.isBlocked,
+      balanceAudit.divergenciaBRL,
+      balanceAudit.reason,
     ]
   );
 
@@ -652,6 +694,21 @@ export function FechamentoConfigTab({
       );
       return;
     }
+    if (lockAfterSave && lockBlockedByBalanceAudit) {
+      onNotify(
+        balanceAudit.reason ||
+          'Divergência de saldo acima de R$ 0,01. Concilie o Líquido calculado com o saldo de referência antes de travar o ciclo.',
+        'warning'
+      );
+      return;
+    }
+    if (lockAfterSave && lockBlockedByInvoiceDiff) {
+      onNotify(
+        `Existem ${unresolvedInvoiceDiffs.length} fatura(s) com diferença entre Resumo e Lançamentos (> R$ 0,01). Confirme a linha de Ajuste/Encargos antes de travar o ciclo.`,
+        'warning'
+      );
+      return;
+    }
     if (lockAfterSave && lockBlockedByDivergence) {
       onNotify(
         'Há divergência entre App e Planilha (Historico_Fechamento). Informe uma justificativa obrigatória (mín. 5 caracteres) antes de travar o ciclo.',
@@ -710,6 +767,10 @@ export function FechamentoConfigTab({
       evandroAdvances: Number(evandroAdvances.toFixed(2)),
       evandroFinalToReceive,
       semDistribuicaoDeficit,
+      balanceAuditBlocked: balanceAudit.isBlocked,
+      balanceAuditDivergenceBRL: balanceAudit.divergenciaBRL,
+      invoiceSummaryDiffBRL: unresolvedInvoiceDiffs.reduce((sum, rec) => sum + rec.diffBRL, 0),
+      invoiceAdjustmentConfirmed: unresolvedInvoiceDiffs.length === 0,
       sheetDivergenceJustification:
         hasSheetDivergence && divergenceJustification.trim()
           ? divergenceJustification.trim()
@@ -923,7 +984,12 @@ export function FechamentoConfigTab({
             ) : (
               <button
                 type="button"
-                disabled={lockBlockedBySync || lockBlockedByDivergence}
+                disabled={
+                  lockBlockedBySync ||
+                  lockBlockedByDivergence ||
+                  lockBlockedByBalanceAudit ||
+                  lockBlockedByInvoiceDiff
+                }
                 onClick={() => handleSaveAndLock(true)}
                 className={`min-h-[42px] px-4 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${
                   isChecklistComplete
@@ -1048,21 +1114,32 @@ export function FechamentoConfigTab({
                 {
                   num: '3',
                   label: '70/30 e Travar',
-                  state: checklistStep3Done
+                  state: checklistStep3Done && !lockBlockedByBalanceAudit && !lockBlockedByInvoiceDiff
                     ? ('done' as const)
-                    : lockBlockedByDivergence || lockBlockedBySync
+                    : lockBlockedByBalanceAudit ||
+                        lockBlockedByInvoiceDiff ||
+                        lockBlockedByDivergence ||
+                        lockBlockedBySync
                       ? ('warn' as const)
                       : ('pending' as const),
-                  hint: lockBlockedByDivergence
-                    ? 'Resolva divergência com a planilha'
-                    : lockBlockedBySync
-                      ? 'Sincronize alterações pendentes'
-                      : isPartnershipActive
-                        ? `Loja ${formatMoney(masterShare70, hideValues)} · Evandro ${formatMoney(evandroShare30, hideValues)}`
-                        : `Líquido ${formatMoney(netProfit, hideValues)} (Legado)`,
+                  hint: lockBlockedByBalanceAudit
+                    ? `Auditoria bloqueou 70/30 (dif. ${formatMoney(balanceAudit.divergenciaBRL, hideValues)})`
+                    : lockBlockedByInvoiceDiff
+                      ? `${unresolvedInvoiceDiffs.length} fatura(s) com ajuste pendente`
+                      : lockBlockedByDivergence
+                        ? 'Resolva divergência com a planilha'
+                        : lockBlockedBySync
+                          ? 'Sincronize alterações pendentes'
+                          : isPartnershipActive
+                            ? `Loja ${formatMoney(masterShare70, hideValues)} · Evandro ${formatMoney(evandroShare30, hideValues)}`
+                            : `Líquido ${formatMoney(netProfit, hideValues)} (Legado)`,
                   actionLabel: 'Travar Ciclo',
                   onAction: () => handleSaveAndLock(true),
-                  disabled: lockBlockedBySync || lockBlockedByDivergence,
+                  disabled:
+                    lockBlockedBySync ||
+                    lockBlockedByDivergence ||
+                    lockBlockedByBalanceAudit ||
+                    lockBlockedByInvoiceDiff,
                 },
               ].map((step) => {
                 const containerCls =
@@ -1605,8 +1682,9 @@ export function FechamentoConfigTab({
               </div>
               {activeTooltipKey === 'zeu' && (
                 <p className="text-[11px] leading-snug text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5">
-                  Bruto recuperado pela Zeu já confirmado no Inter. Aplica automaticamente o rateio
-                  50/20/30 (80% efetivo no caixa).
+                  Bruto 100% recuperado pela Zeu confirmado no Inter (entra integral nas Entradas).
+                  O rateio 50% Reposição / 20% Comissão / 30% Saldo serve de referência e a
+                  comissão confirmada é lida em Saídas.
                 </p>
               )}
               <div className="relative">
@@ -1846,7 +1924,7 @@ export function FechamentoConfigTab({
           <div className="space-y-2 text-xs">
             <div className="flex items-center justify-between">
               <span className="text-[#475569] dark:text-[#94A3B8]">
-                Total Entradas no Inter (c/ Zeu 80%)
+                Total Bruto de Entradas (100% canais)
               </span>
               <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
                 {formatMoney(totalEntradasLiquidas, hideValues)}
@@ -1854,7 +1932,7 @@ export function FechamentoConfigTab({
             </div>
             <div className="flex items-center justify-between">
               <span className="text-[#475569] dark:text-[#94A3B8]">
-                Total Compromissos / Saídas
+                Custo Operacional (Saídas)
               </span>
               <span className="font-bold num-value text-[#B91C1C] dark:text-[#EF4444]">
                 − {formatMoney(totalDespesasCiclo, hideValues)}
@@ -1899,7 +1977,63 @@ export function FechamentoConfigTab({
             )}
           </div>
 
-          {semDistribuicaoDeficit && (
+          {balanceAudit.isBlocked && (
+            <div className="p-3 rounded-xl bg-[#FEE2E2] dark:bg-[#EF4444]/15 border border-[#DC2626]/40 text-[#B91C1C] dark:text-[#FCA5A5] text-xs space-y-1">
+              <div className="flex items-start gap-2 font-bold">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <p>Divisão 70/30 bloqueada pela Auditoria de Saldo (&gt; R$ 0,01)</p>
+                  <p className="text-[11px] font-medium mt-0.5">
+                    Líquido calculado: <strong>{formatMoney(balanceAudit.liquidoCalculado, hideValues)}</strong>{' '}
+                    · Saldo referência:{' '}
+                    <strong>{formatMoney(balanceAudit.saldoReferencia ?? 0, hideValues)}</strong> ·
+                    Divergência:{' '}
+                    <strong>{formatMoney(balanceAudit.divergenciaBRL, hideValues)}</strong>
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {unresolvedInvoiceDiffs.length > 0 && (
+            <div className="p-3 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#B45309]/35 text-[#92400E] dark:text-[#FCD34D] text-xs space-y-2">
+              <div className="flex items-start gap-2 font-bold">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <p>Diferença Resumo × Lançamentos (&gt; R$ 0,01) pendente de confirmação</p>
+                  <p className="text-[11px] font-medium mt-0.5">
+                    Confirme o Ajuste/Encargos de cada fatura abaixo para liberar o travamento do ciclo.
+                  </p>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                {unresolvedInvoiceDiffs.map((rec) => (
+                  <div
+                    key={`${rec.competencia}-${rec.cardName}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 dark:bg-[#141B29] border border-[#B45309]/25 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="text-[#0F172A] dark:text-[#F8FAFC]">
+                      <strong>{rec.cardName}</strong>: Resumo{' '}
+                      {formatMoney(rec.resumoTotalBRL, hideValues)} × Itens{' '}
+                      {formatMoney(rec.lancamentosTotalBRL, hideValues)} (dif.{' '}
+                      <strong>{formatMoney(rec.diffBRL, hideValues)}</strong>)
+                    </span>
+                    {onConfirmInvoiceAdjustment && !cycleLocked && (
+                      <button
+                        type="button"
+                        onClick={() => onConfirmInvoiceAdjustment(selectedCompetencia, rec.cardName)}
+                        className="px-2.5 py-1 rounded-lg bg-[#B45309] hover:bg-[#92400E] text-white text-[11px] font-bold transition-colors"
+                      >
+                        Confirmar ajuste
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {semDistribuicaoDeficit && !balanceAudit.isBlocked && (
             <div className="p-2.5 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D] text-xs font-bold flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div>
@@ -1981,7 +2115,12 @@ export function FechamentoConfigTab({
                 </button>
                 <button
                   type="button"
-                  disabled={lockBlockedBySync || lockBlockedByDivergence}
+                  disabled={
+                    lockBlockedBySync ||
+                    lockBlockedByDivergence ||
+                    lockBlockedByBalanceAudit ||
+                    lockBlockedByInvoiceDiff
+                  }
                   onClick={() => handleSaveAndLock(true)}
                   className={`w-full min-h-[48px] px-4 rounded-xl text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                     isChecklistComplete
@@ -1992,6 +2131,18 @@ export function FechamentoConfigTab({
                   <Lock className="w-4 h-4" />
                   <span>Salvar e Fechar Ciclo</span>
                 </button>
+                {lockBlockedByBalanceAudit && (
+                  <p className="text-[11px] font-semibold text-[#B91C1C] dark:text-[#FCA5A5] text-center">
+                    Concilie a divergência de saldo (&gt; R$ 0,01) acima para liberar o 70/30 e o
+                    fechamento.
+                  </p>
+                )}
+                {lockBlockedByInvoiceDiff && (
+                  <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B] text-center">
+                    Confirme o Ajuste/Encargos das faturas com diferença Resumo × Lançamentos antes
+                    de fechar.
+                  </p>
+                )}
                 {lockBlockedByDivergence && (
                   <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#F59E0B] text-center">
                     Preencha a justificativa da divergência App × Planilha em &ldquo;Detalhes
@@ -2244,11 +2395,12 @@ export function FechamentoConfigTab({
                 </div>
               )}
 
-              {/* Bloco Zeu Confirmado (50% / 20% / 30%) */}
-              <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2 text-xs">
+              {/* Bloco Zeu Confirmado (Referência 50/20/30 + Leitura Confirmada em Saídas) */}
+              <div className="rounded-xl bg-[#0057B8]/6 dark:bg-[#3B82F6]/10 border border-[#0057B8]/25 dark:border-[#3B82F6]/30 p-3.5 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-bold text-[#0057B8] dark:text-[#3B82F6]">
-                    Bloco Zeu Confirmado (50% / 20% / 30%) · {confirmedZeuEntriesCount} repasse(s)
+                    Bloco Zeu (Ref. 50/20/30 · Bruto 100% em Entradas) · {confirmedZeuEntriesCount}{' '}
+                    repasse(s)
                   </p>
                   <button
                     type="button"
@@ -2262,26 +2414,72 @@ export function FechamentoConfigTab({
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">50% Reposição</p>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                      50% Reposição (ref.)
+                    </p>
                     <p className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
                       {formatMoney(zeuSplit.restock50, hideValues)}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">20% Com. Zeu</p>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                      20% Comissão (sug.)
+                    </p>
                     <p className="font-extrabold num-value text-[#B45309] dark:text-[#F59E0B]">
                       {formatMoney(zeuSplit.zeuCommission20, hideValues)}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">30% Excedente</p>
+                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                      30% Saldo (ref.)
+                    </p>
                     <p className="font-extrabold num-value text-[#047857] dark:text-[#10B981]">
                       {formatMoney(zeuSplit.surplus30, hideValues)}
                     </p>
                   </div>
                 </div>
+                <div className="pt-2 border-t border-[#0057B8]/15 dark:border-[#3B82F6]/20 grid grid-cols-2 gap-2 text-[11px]">
+                  <div className="rounded-lg bg-white/80 dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                    <span className="text-[#475569] dark:text-[#94A3B8] block">
+                      Confirmado em Saídas · Comissão 20%
+                    </span>
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(zeuReconciliation.confirmedCommissionAmount, hideValues)}
+                    </strong>
+                  </div>
+                  <div className="rounded-lg bg-white/80 dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                    <span className="text-[#475569] dark:text-[#94A3B8] block">
+                      Confirmado em Saídas · Fixo mensal
+                    </span>
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(zeuReconciliation.confirmedFixedAmount, hideValues)}
+                    </strong>
+                  </div>
+                </div>
+                {zeuReconciliation.hasManualOverrideDivergence && (
+                  <div className="rounded-lg bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#B45309]/40 px-2.5 py-2 text-[11px] text-[#92400E] dark:text-[#FCD34D] flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Divergência de override manual (preservado):</strong> Saída de
+                      Comissão Zeu está em{' '}
+                      <strong>
+                        {formatMoney(zeuReconciliation.confirmedCommissionAmount, hideValues)}
+                      </strong>{' '}
+                      vs. 20% sugerido de{' '}
+                      <strong>
+                        {formatMoney(zeuReconciliation.suggestedCommission20, hideValues)}
+                      </strong>{' '}
+                      (dif.{' '}
+                      <strong>
+                        {formatMoney(zeuReconciliation.commissionDivergenceBRL, hideValues)}
+                      </strong>
+                      ). O valor manual não foi sobrescrito.
+                    </span>
+                  </div>
+                )}
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                  Comissão Zeu (20%) é separada do monitoramento fixo mensal (R$ 100,00).
+                  Comissão Zeu (20%) e monitoramento fixo mensal possuem chaves independentes em
+                  Saídas (`comissao_20` e `fixo_mensal`).
                 </p>
               </div>
             </div>

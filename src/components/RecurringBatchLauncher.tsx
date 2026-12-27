@@ -120,14 +120,6 @@ const DEFAULT_MINIMERCADO_CATALOG: Array<{
     amount: 0,
   },
   {
-    description: 'Picolé (Fornecedor)',
-    category: 'Compras de Reposição',
-    subcategory: 'Sorvetes / Picolés',
-    paymentMethod: 'Pix',
-    dayOfMonth: 15,
-    amount: 0,
-  },
-  {
     description: 'Marmitas (Fornecedor)',
     category: 'Compras de Reposição',
     subcategory: 'Refeições / Marmitas',
@@ -631,7 +623,7 @@ export const RecurringBatchLauncher: React.FC<RecurringBatchLauncherProps> = ({
                 Nenhuma conta fixa recorrente cadastrada ainda
               </p>
               <p className="mt-1 max-w-md text-xs text-slate-500">
-                Carregue o modelo base do minimercado (Inhouse, Palm, MEI, Internet, Totem, Zeu, Picolé e Marmitas) ou adicione contas personalizadas.
+                Carregue o modelo base do minimercado (Inhouse, Palm, MEI, Internet, Totem, Zeu e Marmitas) ou adicione contas personalizadas.
               </p>
               {canEditCatalog && (
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -641,7 +633,7 @@ export const RecurringBatchLauncher: React.FC<RecurringBatchLauncherProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
                   >
                     <Plus className="h-4 w-4" />
-                    Carregar catálogo base (8 contas)
+                    Carregar catálogo base (7 contas)
                   </button>
                   <button
                     type="button"

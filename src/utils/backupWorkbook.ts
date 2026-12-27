@@ -206,11 +206,10 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
     );
     const pwaIn = Number((rec?.interPwaInhouseTotal ?? inter.pwaInhouseToInter ?? 0).toFixed(2));
     const zeuConfirmed = Number((rec?.interZeuGrossTotal ?? inter.zeuGrossToInter ?? 0).toFixed(2));
-    const zeuSplit = computeZeuRecoverySplit(rec?.totalRecoveredByZeu ?? zeuConfirmed);
     const totalEntradasInter = Number(
-      (pwaIn + shoppbudIn + pagbankIn + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2)
+      (pwaIn + shoppbudIn + pagbankIn + zeuConfirmed).toFixed(2)
     );
-    const totalCompromissos = totals.totalContasPagar;
+    const totalCompromissos = totals.custoOperacionalSaidas;
     const pagoNoCiclo = totals.totalPago;
     const pendenteNoCiclo = totals.faltaPagar;
     const liquidoTotal =
@@ -306,11 +305,7 @@ export function buildStructuredBackupTabsData(db: LocalFinanceDB): StructuredBac
     const isZeu = trf.origin === 'Zeu -> Inter';
     const isConfirmed = trf.status !== 'pendente';
     const split = isZeu && isConfirmed ? computeZeuRecoverySplit(trf.grossAmount) : null;
-    const liquidoInter = isConfirmed
-      ? isZeu && split
-        ? Number((split.restock50 + split.surplus30).toFixed(2))
-        : Number(trf.grossAmount.toFixed(2))
-      : 0;
+    const liquidoInter = isConfirmed ? Number(trf.grossAmount.toFixed(2)) : 0;
     const closingForCycle = db.monthlyClosings?.[trf.competencia];
 
     entradasRows.push([

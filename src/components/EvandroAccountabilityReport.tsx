@@ -266,7 +266,21 @@ export function EvandroAccountabilityReport({
                 2. Divisão 70/30 & Pró-labore
               </p>
 
-              {!hasProfit && (
+              {snapshot.balanceAuditBlocked && (
+                <div className="p-2.5 rounded-xl bg-[#FEE2E2] dark:bg-[#EF4444]/15 border border-[#DC2626]/35 text-[#B91C1C] dark:text-[#FCA5A5] font-bold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <p>Divisão 70/30 bloqueada por divergência de saldo (&gt; R$ 0,01)</p>
+                    {snapshot.balanceAuditReason && (
+                      <p className="text-[11px] font-medium mt-0.5">
+                        {snapshot.balanceAuditReason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!hasProfit && !snapshot.balanceAuditBlocked && (
                 <div className="p-2.5 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D] font-bold flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                   <span>Sem distribuição por déficit — 70% Loja e 30% Evandro zerados (R$ 0,00)</span>
@@ -566,7 +580,13 @@ export function EvandroAccountabilityReport({
                 <h2 className="text-xs font-bold uppercase tracking-wider text-[#475569]">
                   Divisão 70/30 e Apuração do Pró-labore
                 </h2>
-                {!hasProfit && (
+                {snapshot.balanceAuditBlocked && (
+                  <div className="p-3 rounded-xl border border-[#DC2626] bg-[#FEF2F2] text-[#B91C1C] text-xs font-bold">
+                    {snapshot.balanceAuditReason ||
+                      'Divisão 70/30 bloqueada por divergência de saldo (> R$ 0,01).'}
+                  </div>
+                )}
+                {!hasProfit && !snapshot.balanceAuditBlocked && (
                   <div className="p-3 rounded-xl border border-[#B45309] bg-[#FFFBEB] text-[#B45309] text-xs font-bold">
                     Sem lucro no mês — pró-labore R$ 0,00
                   </div>

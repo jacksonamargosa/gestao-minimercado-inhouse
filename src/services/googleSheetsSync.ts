@@ -50,9 +50,11 @@ import {
   getTransactionSubcategory,
   inferExpenseCategory,
   inferSheetExpenseType,
+  inferZeuLineType,
   isCycleLocked,
   mapLegacyCategoryToTaxonomy,
   normalizeDescriptionForKey,
+  normalizeLeneToZeuText,
   normalizeQuickSuggestionsList,
   normalizeZeuShortcutLabel,
 } from '../storage/localDb';
@@ -1208,7 +1210,9 @@ export async function pullFromGoogleSheets(
     const dateISO = normalizeToISODate(row[0]);
     const comp = (row[1] || '').trim() || dateISO.slice(0, 7);
     const rawCategory = hasCategoryCol ? (row[3] || '').trim() : '';
-    const description = (row[3 + colOff] || '').trim();
+    const rawDescription = (row[3 + colOff] || '').trim();
+    const descNorm = normalizeLeneToZeuText(rawDescription);
+    const description = descNorm.normalized;
     const expectedAmount = parseBRL(row[6 + colOff]);
     if (!description || !comp || expectedAmount <= 0) continue;
 
@@ -1227,6 +1231,10 @@ export async function pullFromGoogleSheets(
       parsed.kind,
       localDb.categories
     );
+    const inferredZeuType = inferZeuLineType({
+      description,
+      subcategory: mappedTaxonomy.subcategory,
+    });
 
     const canonicalKey = buildCanonicalKey({
       cardName: parsed.kind === 'cartao' ? parsed.cardName || 'cartao' : parsed.paymentMethod,
@@ -1259,6 +1267,9 @@ export async function pullFromGoogleSheets(
           : undefined,
       dueDate: parsed.kind === 'fixo' ? resolvedDate : undefined,
       description,
+      originalDescriptionAudit: descNorm.originalAudit,
+      tipoLinhaZeu: inferredZeuType || undefined,
+      repasseZeuId: inferredZeuType ? `ZEU-${comp}` : undefined,
       purchaseDate: resolvedDate,
       competencia: comp,
       amount: Number(expectedAmount.toFixed(2)),
@@ -1710,7 +1721,9 @@ export async function pullFromGoogleSheets(
     );
     for (const row of rawStructuredSaidasRows.slice(1)) {
       const comp = normalizeCicloCell(sCell(row, ['ciclo', 'competencia'], 1));
-      const description = (sCell(row, ['descricao'], 5) || '').trim();
+      const rawDescription = (sCell(row, ['descricao'], 5) || '').trim();
+      const descNorm = normalizeLeneToZeuText(rawDescription);
+      const description = descNorm.normalized;
       const amount = parseSheetNumber(sCell(row, ['valor_rs', 'valor'], 9));
       if (!comp || !description || amount <= 0) continue;
       // Only hydrate cycles that didn't already come from Lancamentos_Contas to avoid duplication
@@ -1727,6 +1740,10 @@ export async function pullFromGoogleSheets(
       const checked = statusStr === 'pago' || statusStr === 'conferido';
       const parsed = parseCardOrPayment('', forma);
       const mappedTaxonomy = mapLegacyCategoryToTaxonomy(rawCat, undefined, description, parsed.kind, localDb.categories);
+      const inferredZeuType = inferZeuLineType({
+        description,
+        subcategory: mappedTaxonomy.subcategory,
+      });
       const canonicalKey = buildCanonicalKey({
         cardName: parsed.kind === 'cartao' ? parsed.cardName || 'cartao' : parsed.paymentMethod,
         competencia: comp,
@@ -1750,6 +1767,9 @@ export async function pullFromGoogleSheets(
         dueDate: parsed.kind === 'fixo' ? dueDate || purchaseDate : undefined,
         invoiceDueDate: parsed.kind === 'cartao' ? dueDate : undefined,
         description,
+        originalDescriptionAudit: descNorm.originalAudit,
+        tipoLinhaZeu: inferredZeuType || undefined,
+        repasseZeuId: inferredZeuType ? `ZEU-${comp}` : undefined,
         purchaseDate,
         competencia: comp,
         amount: Number(amount.toFixed(2)),
@@ -2098,7 +2118,7 @@ export async function pullFromGoogleSheets(
       const sheetEntradasFromTrfs = Number(
         sheetTrfsForComp
           .filter((t) => t.status !== 'pendente')
-          .reduce((acc, t) => acc + (t.origin === 'Zeu -> Inter' ? t.grossAmount * 0.8 : t.grossAmount), 0)
+          .reduce((acc, t) => acc + t.grossAmount, 0)
           .toFixed(2)
       );
       const sheetEntradas =

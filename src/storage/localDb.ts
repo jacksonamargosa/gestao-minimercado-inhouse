@@ -13,8 +13,10 @@ import {
   type CategoryConfig,
   type CreditCardConfig,
   type CustomerRecoveryEntry,
+  type CycleBalanceAuditResult,
   type CycleConsolidationOrigin,
   type CycleReopenAuditEntry,
+  type CycleZeuReconciliation,
   type DueDateAlertStatus,
   type DuplicateConflictPair,
   type DuplicateReason,
@@ -30,6 +32,7 @@ import {
   type InterTransferOrigin,
   type InterTransferStatus,
   type InvoiceItemCategory,
+  type InvoiceReconciliationRecord,
   type LocalFinanceDB,
   type MonthlyClosingRecord,
   type MonthlyPaymentOverride,
@@ -42,6 +45,7 @@ import {
   type ShoppbudTracker,
   type TransactionOriginBadge,
   type UserRole,
+  type ZeuSaidaLineType,
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
@@ -58,6 +62,7 @@ import {
 import { saveDBToIndexedDB } from './indexedDbMirror';
 
 export const DB_STORAGE_KEY = 'inhouse_minimercado_db_v2';
+export const PRE_MIGRATION_BACKUP_KEY = 'inhouse_pre_migration_backup_v1';
 export const DEFAULT_MASTER_EMAIL = 'jacksonamargosa@gmail.com';
 
 export const DEFAULT_CARD_QUICK_SUGGESTIONS = ['Atacadão', 'Picolé', 'Zeu', 'Diversos'];
@@ -74,10 +79,114 @@ export const DEFAULT_QUICK_SUGGESTIONS = [
   'Diversos',
 ];
 
-export function normalizeZeuShortcutLabel(raw: string): string {
+const LENE_WORD_REGEX = /\b(lene|zelu)\b/gi;
+
+/**
+ * Normalizes any occurrence of legacy "Lene" (or typo "Zelu") to canonical "Zeu".
+ * Preserves the original raw text in `originalAudit` when a replacement occurred.
+ */
+export function normalizeLeneToZeuText(raw: string): {
+  normalized: string;
+  originalAudit?: string;
+} {
   const trimmed = (raw || '').trim();
-  if (/^(lene|zelu)$/i.test(trimmed)) return 'Zeu';
-  return trimmed;
+  if (!trimmed) return { normalized: '' };
+  if (!LENE_WORD_REGEX.test(trimmed)) {
+    LENE_WORD_REGEX.lastIndex = 0;
+    return { normalized: trimmed };
+  }
+  LENE_WORD_REGEX.lastIndex = 0;
+  const normalized = trimmed.replace(LENE_WORD_REGEX, 'Zeu');
+  return {
+    normalized,
+    originalAudit: normalized !== trimmed ? trimmed : undefined,
+  };
+}
+
+export function normalizeZeuShortcutLabel(raw: string): string {
+  return normalizeLeneToZeuText(raw).normalized;
+}
+
+export function buildZeuAntiDuplicateKey(
+  competencia: string,
+  repasseZeuId: string,
+  tipoLinhaZeu: ZeuSaidaLineType
+): string {
+  return `${competencia}|${repasseZeuId.trim()}|${tipoLinhaZeu}`;
+}
+
+export function inferZeuLineType(
+  tx: Pick<
+    FinanceTransaction,
+    'tipoLinhaZeu' | 'repasseZeuId' | 'description' | 'subcategory' | 'note'
+  >
+): ZeuSaidaLineType | null {
+  if (tx.tipoLinhaZeu === 'comissao_20' || tx.tipoLinhaZeu === 'fixo_mensal') {
+    return tx.tipoLinhaZeu;
+  }
+  const text = `${tx.description || ''} ${tx.subcategory || ''} ${tx.note || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const mentionsZeu = /\b(zeu|lene|zelu)\b/.test(text) || Boolean(tx.repasseZeuId);
+  if (!mentionsZeu) return null;
+  if (/comiss|20%|repasse\s+20|recuperac/.test(text)) {
+    return 'comissao_20';
+  }
+  if (/fixo|monitoramento|pro[\s-]?labore|mensal/.test(text)) {
+    return 'fixo_mensal';
+  }
+  return null;
+}
+
+export function getTransactionZeuAntiDupKey(
+  tx: Pick<
+    FinanceTransaction,
+    'competencia' | 'repasseZeuId' | 'tipoLinhaZeu' | 'description' | 'subcategory' | 'note'
+  >
+): string | null {
+  const lineType = inferZeuLineType(tx);
+  if (!lineType) return null;
+  const repasseId = (tx.repasseZeuId || `ZEU-${tx.competencia}`).trim();
+  return buildZeuAntiDuplicateKey(tx.competencia, repasseId, lineType);
+}
+
+/**
+ * Persists a pre-migration JSON snapshot to localStorage and returns JSON/CSV payloads
+ * plus a new AuditLogEntry before structural migrations or bulk operations.
+ */
+export function createPreMigrationBackupSnapshot(
+  db: LocalFinanceDB,
+  reason: string,
+  actorEmail?: string
+): {
+  savedAt: string;
+  json: string;
+  auditEntry: AuditLogEntry;
+} {
+  const savedAt = new Date().toISOString();
+  const payload = {
+    savedAt,
+    reason,
+    version: db.version,
+    db,
+  };
+  const json = JSON.stringify(payload);
+  try {
+    window.localStorage.setItem(PRE_MIGRATION_BACKUP_KEY, json);
+  } catch {
+    // Ignore storage quota issues while keeping exportable json in memory
+  }
+  const auditEntry: AuditLogEntry = {
+    id: generateId('AUD'),
+    timestamp: savedAt,
+    userEmail: actorEmail || db.masterEmail || DEFAULT_MASTER_EMAIL,
+    action: 'Backup pré-migração (automático)',
+    detail: `${reason} (${db.transactions.length} lançamentos, ${
+      Object.keys(db.historicoFechamento || {}).length
+    } ciclos históricos preservados).`,
+  };
+  return { savedAt, json, auditEntry };
 }
 
 export function normalizeQuickSuggestionsList(list: string[]): string[] {
@@ -265,7 +374,6 @@ export const DEFAULT_MONTHLY_PAYMENT_TEMPLATES: MonthlyPaymentTemplateItem[] = [
     category: 'combustivel',
   },
   { id: 'tpl-zeu', name: 'Zeu', defaultExpected: 0, autoSource: 'manual', category: 'fixo' },
-  { id: 'tpl-picole', name: 'Picolé', defaultExpected: 0, autoSource: 'manual', category: 'fixo' },
   {
     id: 'tpl-marmitas',
     name: 'Marmitas',
@@ -574,25 +682,28 @@ export function loadLocalDB(): LocalFinanceDB {
     const normalizedInterTransfers: InterTransferEntry[] = Array.isArray(parsed.interTransfers)
       ? parsed.interTransfers
           .filter((t) => t && typeof t.competencia === 'string' && Number(t.grossAmount) > 0)
-          .map((t) => ({
-            id: t.id || generateId('TRF'),
-            competencia: t.competencia,
-            date: normalizeToISODate(t.date) || `${t.competencia}-01`,
-            origin:
-              t.origin === 'PWA InHouse -> Inter' ||
-              t.origin === 'PagBank -> Inter' ||
-              t.origin === 'Shoppbud -> Inter' ||
-              t.origin === 'Zeu -> Inter'
-                ? t.origin
-                : 'PagBank -> Inter',
-            grossAmount: Number(Math.max(0, Number(t.grossAmount) || 0).toFixed(2)),
-            status: t.status === 'pendente' ? 'pendente' : 'confirmada',
-            confirmedAt: t.confirmedAt,
-            confirmedBy: t.confirmedBy,
-            note: t.note?.trim() || undefined,
-            createdBy: t.createdBy,
-            updatedAt: t.updatedAt,
-          }))
+          .map((t) => {
+            const normNote = t.note ? normalizeLeneToZeuText(t.note).normalized : undefined;
+            return {
+              id: t.id || generateId('TRF'),
+              competencia: t.competencia,
+              date: normalizeToISODate(t.date) || `${t.competencia}-01`,
+              origin:
+                t.origin === 'PWA InHouse -> Inter' ||
+                t.origin === 'PagBank -> Inter' ||
+                t.origin === 'Shoppbud -> Inter' ||
+                t.origin === 'Zeu -> Inter'
+                  ? t.origin
+                  : 'PagBank -> Inter',
+              grossAmount: Number(Math.max(0, Number(t.grossAmount) || 0).toFixed(2)),
+              status: t.status === 'pendente' ? 'pendente' : 'confirmada',
+              confirmedAt: t.confirmedAt,
+              confirmedBy: t.confirmedBy,
+              note: normNote || undefined,
+              createdBy: t.createdBy,
+              updatedAt: t.updatedAt,
+            };
+          })
       : [];
 
     const normalizedReportSnapshots: Record<string, EvandroReportSnapshot> =
@@ -612,22 +723,42 @@ export function loadLocalDB(): LocalFinanceDB {
     }
 
     const rawTransactions = Array.isArray(parsed.transactions) ? parsed.transactions : [];
+    let normalizedLeneCount = 0;
     const normalizedTransactions: FinanceTransaction[] = rawTransactions.map((tx) => {
+      const descNorm = normalizeLeneToZeuText(tx.description || '');
+      const noteNorm = tx.note ? normalizeLeneToZeuText(tx.note) : { normalized: '' };
+      if (descNorm.originalAudit) normalizedLeneCount += 1;
       const normalizedSub =
         tx.subcategory?.trim().toLowerCase() === 'recuperação zeu'
           ? 'Comissão Zeu'
-          : tx.subcategory;
+          : tx.subcategory
+            ? normalizeLeneToZeuText(tx.subcategory).normalized
+            : tx.subcategory;
       const mapped = mapLegacyCategoryToTaxonomy(
         tx.category,
         normalizedSub,
-        tx.description,
+        descNorm.normalized,
         tx.kind,
         normalizedCategories
       );
+      const inferredZeuType = inferZeuLineType({
+        tipoLinhaZeu: tx.tipoLinhaZeu,
+        repasseZeuId: tx.repasseZeuId,
+        description: descNorm.normalized,
+        subcategory: mapped.subcategory,
+        note: noteNorm.normalized || undefined,
+      });
       return {
         ...tx,
+        description: descNorm.normalized || tx.description,
+        originalDescriptionAudit: tx.originalDescriptionAudit || descNorm.originalAudit,
+        note: noteNorm.normalized || undefined,
         category: mapped.category,
         subcategory: mapped.subcategory,
+        tipoLinhaZeu: tx.tipoLinhaZeu || inferredZeuType || undefined,
+        repasseZeuId:
+          tx.repasseZeuId ||
+          (inferredZeuType ? `ZEU-${tx.competencia}` : undefined),
         dueDate:
           tx.dueDate ||
           (tx.kind === 'fixo' && tx.paymentMethod === 'Boleto' ? tx.purchaseDate : undefined),
@@ -641,8 +772,16 @@ export function loadLocalDB(): LocalFinanceDB {
       };
     });
 
-    return {
-      version: 7,
+    const normalizedRecurringRules: RecurringExpenseRule[] = Array.isArray(parsed.recurringRules)
+      ? parsed.recurringRules.map((rule) => ({
+          ...rule,
+          description: normalizeLeneToZeuText(rule.description).normalized,
+          note: rule.note ? normalizeLeneToZeuText(rule.note).normalized : undefined,
+        }))
+      : [];
+
+    const assembledDb: LocalFinanceDB = {
+      version: 8,
       masterEmail,
       authorizedUsers: normalizedUsers,
       cards: normalizedCards,
@@ -654,12 +793,12 @@ export function loadLocalDB(): LocalFinanceDB {
       lockedCycles: normalizedLockedCycles,
       transactions: normalizedTransactions,
       trash: Array.isArray(parsed.trash) ? parsed.trash : [],
-      recurringRules: Array.isArray(parsed.recurringRules) ? parsed.recurringRules : [],
+      recurringRules: normalizedRecurringRules,
       monthlyRevenues:
         parsed.monthlyRevenues && typeof parsed.monthlyRevenues === 'object'
           ? parsed.monthlyRevenues
           : {},
-      monthlyPaymentTemplates: templates,
+      monthlyPaymentTemplates: templates.filter((t) => t.id !== 'tpl-picole'),
       monthlyPaymentStates:
         parsed.monthlyPaymentStates && typeof parsed.monthlyPaymentStates === 'object'
           ? parsed.monthlyPaymentStates
@@ -667,6 +806,10 @@ export function loadLocalDB(): LocalFinanceDB {
       zeuRecoveries: Array.isArray(parsed.zeuRecoveries)
         ? parsed.zeuRecoveries.map((r) => ({
             ...r,
+            customerName: r.customerName
+              ? normalizeLeneToZeuText(r.customerName).normalized
+              : undefined,
+            note: r.note ? normalizeLeneToZeuText(r.note).normalized : undefined,
             status: r.status === 'pendente' ? 'pendente' : 'recuperado',
           }))
         : [],
@@ -699,9 +842,40 @@ export function loadLocalDB(): LocalFinanceDB {
       ignoredDuplicatePairs: Array.isArray(parsed.ignoredDuplicatePairs)
         ? parsed.ignoredDuplicatePairs.filter((x): x is string => typeof x === 'string')
         : [],
+      invoiceReconciliationByCycle:
+        parsed.invoiceReconciliationByCycle &&
+        typeof parsed.invoiceReconciliationByCycle === 'object'
+          ? parsed.invoiceReconciliationByCycle
+          : {},
       sheetsMeta:
         parsed.sheetsMeta && typeof parsed.sheetsMeta === 'object' ? parsed.sheetsMeta : {},
     };
+
+    // Automatic safe cleanup of stale completed k/N projections (e.g. 3/3 lingering in 2027-01 after 2026-12)
+    // Never touches Travado cycles; saves pre-migration backup snapshot + audit log when anything changes.
+    const cleanup = cleanupStaleCompletedInstallmentProjections(assembledDb);
+    if (cleanup.removedCount > 0 || normalizedLeneCount > 0) {
+      const reasons: string[] = [];
+      if (normalizedLeneCount > 0) {
+        reasons.push(`${normalizedLeneCount} texto(s) Lene normalizado(s) para Zeu`);
+      }
+      if (cleanup.removedCount > 0) {
+        reasons.push(
+          `${cleanup.removedCount} projeção(ões) obsoleta(s) k/N encerrada(s) removida(s) (${cleanup.affectedCycles.join(', ')})`
+        );
+      }
+      const backup = createPreMigrationBackupSnapshot(
+        assembledDb,
+        `Migração automática Passe A: ${reasons.join(' · ')}`,
+        masterEmail
+      );
+      return {
+        ...cleanup.nextDb,
+        auditLog: [backup.auditEntry, ...cleanup.nextDb.auditLog].slice(0, 200),
+      };
+    }
+
+    return assembledDb;
   } catch {
     return createInitialDB();
   }
@@ -752,6 +926,8 @@ export function normalizeDescriptionForKey(description: string): string {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    // Normalize legacy Lene / Zelu to canonical Zeu across filters, keys & aggregations
+    .replace(/\b(lene|zelu)\b/g, 'zeu')
     // Strip installment markers in descriptions before hashing
     .replace(/\(?\s*parc(?:ela)?\.?\s*\d{1,2}\s*(?:de|\/|-)\s*\d{1,2}\s*\)?/gi, ' ')
     .replace(/[-–—]?\s*\d{1,2}\s*[-]?\s*\/\s*\d{1,2}\b/g, ' ')
@@ -948,6 +1124,16 @@ export function findDuplicateTransaction(
         matchedTx: tx,
         summary: `Parcela ${tx.installmentNumber}/${tx.totalInstallments} já projetada em ${tx.competencia} (${txCard || 'Cartão'})`,
       };
+    }
+
+    // Distinct sequential installments of the same k/N purchase in different cycles (e.g. 2/3 in 2026-11 vs 3/3 in 2026-12) are NEVER duplicates
+    if (
+      !sameComp &&
+      candidate.totalInstallments > 1 &&
+      tx.totalInstallments === candidate.totalInstallments &&
+      tx.installmentNumber !== candidate.installmentNumber
+    ) {
+      continue;
     }
 
     // 3. Adjacent closing-month / period conflict for same purchase date & amount
@@ -1232,12 +1418,35 @@ export function isFuelText(text: string): boolean {
 
 /**
  * Classifies Cartão Evandro entries automatically into:
+ * - 'adiantamento' (partner personal withdrawal / advance / Evandro settlement — outside operational cost)
  * - 'combustivel' (when mentioning posto/gasolina/etanol/diesel/abastecimento or category Combustível e Deslocamento)
  * - 'esporadica' (punctual store purchases)
  */
 export function classifyEvandroCardTx(
-  tx: Pick<FinanceTransaction, 'kind' | 'cardName' | 'category' | 'subcategory' | 'description' | 'note'>
+  tx: Pick<
+    FinanceTransaction,
+    'kind' | 'cardName' | 'category' | 'subcategory' | 'description' | 'note' | 'isPartnerAdvance'
+  >
 ): EvandroCardSubType {
+  if (tx.isPartnerAdvance) return 'adiantamento';
+  const cat = (tx.category || '').trim().toLowerCase();
+  const sub = (tx.subcategory || '').trim().toLowerCase();
+  const descAndNote = `${tx.description || ''} ${tx.note || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (
+    sub === 'acerto evandro' ||
+    sub === 'pro-labore / lucro (70/30)' ||
+    sub === 'pró-labore / lucro (70/30)' ||
+    sub.includes('adiantamento') ||
+    (cat === 'retiradas e acertos' && !/comiss|zeu/.test(descAndNote)) ||
+    /\b(adiantamento|acerto\s+evandro|retirada\s+evandro|retirada\s+socio|consumo\s+pessoal|uso\s+pessoal)\b/.test(
+      descAndNote
+    )
+  ) {
+    return 'adiantamento';
+  }
   if (tx.kind === 'combustivel') return 'combustivel';
   if (
     tx.category === 'Combustível' ||
@@ -1248,6 +1457,43 @@ export function classifyEvandroCardTx(
   }
   if (isFuelText(`${tx.description || ''} ${tx.note || ''}`)) return 'combustivel';
   return 'esporadica';
+}
+
+/**
+ * Separates Partner Advances / Withdrawals (`Adiantamentos_Socio_Ciclo`) from Operational Costs (`Custo_Operacional_Saidas`).
+ * Partner advances are EXCLUDED from `Custo_Operacional_Saidas` and `Liquido_Total`,
+ * and deducted ONLY after computing the 30% Evandro share!
+ */
+export function isPartnerAdvanceTransaction(tx: FinanceTransaction): boolean {
+  if (tx.isPartnerAdvance) return true;
+  // Zeu commission / fixed fee are ALWAYS operational expenses, never partner advances
+  if (inferZeuLineType(tx) !== null) return false;
+
+  const sub = getTransactionSubcategory(tx).trim().toLowerCase();
+  const cat = getTransactionCategory(tx).trim().toLowerCase();
+  const text = `${tx.description || ''} ${tx.note || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  if (tx.cardName === 'Cartão Evandro' && classifyEvandroCardTx(tx) === 'adiantamento') {
+    return true;
+  }
+  if (
+    sub === 'acerto evandro' ||
+    sub === 'pró-labore / lucro (70/30)' ||
+    sub === 'pro-labore / lucro (70/30)' ||
+    sub.includes('adiantamento')
+  ) {
+    return true;
+  }
+  if (
+    cat === 'retiradas e acertos' &&
+    /\b(evandro|adiantamento|socio|pro[\s-]?labore|retirada|lucro|acerto)\b/.test(text)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function getTransactionCategory(tx: FinanceTransaction): ExpenseCategory {
@@ -1785,11 +2031,13 @@ export function buildTransactionsFromImportedInvoice(
 
       // Reconciliação idempotente: substitui projeções Previsto abertas do mesmo (cartao + grupoParcelamentoId)
       // ou mesma chave exata (evitando empilhamento/duplicação ou deslocamento antigo de mês).
+      // Precedência: lançamentos manuais prevalecem e NÃO são sobrescritos pela importação.
       const reconcilableProjectedIds = workingPool
         .filter((tx) => {
           if (createdIdsSet.has(tx.id)) return false;
           if (tx.kind !== 'cartao') return false;
           if (tx.projectedStatus !== 'Previsto' || tx.checked) return false;
+          if (tx.origemLancamento === 'manual' || tx.source === 'manual') return false;
           if (lockedCompetencias?.has(tx.competencia)) return false;
           if (normalizeCardIdentity(tx.cardName) !== itemNormCard) return false;
 
@@ -1811,10 +2059,13 @@ export function buildTransactionsFromImportedInvoice(
         reconciledProjectedCount += 1;
       }
 
+      const normItemDesc = normalizeLeneToZeuText(item.description);
+      const cleanItemDesc = normItemDesc.normalized || item.description;
+
       const canonicalKey = buildCanonicalKey({
         cardName: item.cardName,
         competencia,
-        description: item.description,
+        description: cleanItemDesc,
         installmentNumber: k,
         totalInstallments: item.totalInstallments,
         amount: item.installmentAmount,
@@ -1827,7 +2078,7 @@ export function buildTransactionsFromImportedInvoice(
               cardName: item.cardName,
               competencia,
               purchaseDate: item.purchaseDate,
-              description: item.description,
+              description: cleanItemDesc,
               installmentNumber: k,
               totalInstallments: item.totalInstallments,
               amount: item.installmentAmount,
@@ -1858,10 +2109,11 @@ export function buildTransactionsFromImportedInvoice(
         sheetType: 'Cartão',
         category:
           item.expenseCategory ||
-          inferExpenseCategory(item.description, 'cartao', item.category),
+          inferExpenseCategory(cleanItemDesc, 'cartao', item.category),
         cardName: item.cardName,
         paymentMethod: 'Crédito',
-        description: item.description,
+        description: cleanItemDesc,
+        originalDescriptionAudit: normItemDesc.originalAudit,
         note: noteParts.length > 0 ? noteParts.join(' · ') : undefined,
         purchaseDate: item.purchaseDate,
         invoiceDueDate: item.dueDate,
@@ -1875,6 +2127,10 @@ export function buildTransactionsFromImportedInvoice(
         checked: false,
         projectedStatus: isFuture ? 'Previsto' : 'Realizado',
         origemLancamento: 'fatura_importada',
+        isInvoiceAdjustment:
+          item.category === 'encargo' && /ajuste\/encargos/i.test(cleanItemDesc)
+            ? true
+            : undefined,
         createdBy,
         source: 'import',
         importOrigin,
@@ -2402,7 +2658,11 @@ export function applyBillOrPixEdit(
         }
 
         nextTransactions = nextTransactions.map((item) => {
-          if (item.recurringRuleId === originalTx.recurringRuleId && item.competencia >= anchorComp) {
+          const sameSeries =
+            item.recurringRuleId === originalTx.recurringRuleId ||
+            (Boolean(originalTx.serieRecorrenciaId) &&
+              item.serieRecorrenciaId === originalTx.serieRecorrenciaId);
+          if (sameSeries && item.competencia >= anchorComp && !isCycleLocked(db, item.competencia)) {
             updatedCount += 1;
             const d = clampDateInCompetencia(item.competencia, targetDay);
             return buildUpdatedTx(item, {
@@ -2453,7 +2713,11 @@ export function applyBillOrPixEdit(
       }
 
       nextTransactions = nextTransactions.map((item) => {
-        if (item.groupId === originalTx.groupId && item.competencia >= anchorComp) {
+        if (
+          item.groupId === originalTx.groupId &&
+          item.competencia >= anchorComp &&
+          !isCycleLocked(db, item.competencia)
+        ) {
           updatedCount += 1;
           const d = clampDateInCompetencia(item.competencia, targetDay);
           return buildUpdatedTx(item, {
@@ -2469,9 +2733,10 @@ export function applyBillOrPixEdit(
       });
     }
   } else {
-    // scope === 'all' (Todos os meses: histórico e futuros)
-    if (originalTx.recurringRuleId) {
-      const existingRule = nextRules.find((r) => r.id === originalTx.recurringRuleId);
+    // scope === 'all' (Todos os meses: histórico e futuros, sem reabrir Travado)
+    const seriesId = originalTx.recurringRuleId || originalTx.serieRecorrenciaId;
+    if (seriesId) {
+      const existingRule = nextRules.find((r) => r.id === seriesId);
       if (updates.isRecurring) {
         if (existingRule) {
           nextRules = nextRules.map((r) =>
@@ -2492,7 +2757,7 @@ export function applyBillOrPixEdit(
           ruleChanged = true;
         } else {
           nextRules.push({
-            id: originalTx.recurringRuleId,
+            id: seriesId,
             description: cleanDescription,
             paymentMethod,
             category: updates.category,
@@ -2508,17 +2773,16 @@ export function applyBillOrPixEdit(
         }
 
         nextTransactions = nextTransactions.map((item) => {
-          if (
-            item.recurringRuleId === originalTx.recurringRuleId &&
-            !isCycleLocked(db, item.competencia)
-          ) {
+          const sameSeries =
+            item.recurringRuleId === seriesId || item.serieRecorrenciaId === seriesId;
+          if (sameSeries && !isCycleLocked(db, item.competencia)) {
             updatedCount += 1;
             const d = clampDateInCompetencia(item.competencia, targetDay);
             return buildUpdatedTx(item, {
               competencia: item.competencia,
               dueDate: d,
               isRecurring: true,
-              recurringRuleId: originalTx.recurringRuleId,
+              recurringRuleId: seriesId,
               source: 'recurring',
               excecaoManual: false,
             });
@@ -2534,7 +2798,7 @@ export function applyBillOrPixEdit(
               competencia: originalTx.competencia,
               dueDate: d,
               isRecurring: true,
-              recurringRuleId: originalTx.recurringRuleId,
+              recurringRuleId: seriesId,
               source: 'recurring',
             })
           );
@@ -2549,7 +2813,9 @@ export function applyBillOrPixEdit(
         }
 
         nextTransactions = nextTransactions.map((item) => {
-          if (item.recurringRuleId === originalTx.recurringRuleId) {
+          const sameSeries =
+            item.recurringRuleId === seriesId || item.serieRecorrenciaId === seriesId;
+          if (sameSeries && !isCycleLocked(db, item.competencia)) {
             updatedCount += 1;
             const d = clampDateInCompetencia(item.competencia, targetDay);
             return buildUpdatedTx(item, {
@@ -2871,6 +3137,7 @@ export function computeCycleBillsBreakdown(
 
   for (const tx of items) {
     if (classifyTransactionFlow(tx, competencia).isNaoSaida) continue;
+    if (isPartnerAdvanceTransaction(tx)) continue;
     const val = Number(tx.amount) || 0;
     if (tx.checked) {
       paid += tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val;
@@ -2932,30 +3199,33 @@ export interface MonthTotals {
   atacadaoTotal: number;
   interTotal: number;
   mainCardsTotal: number; // Atacadão + Inter
-  evandroCardTotal: number; // Separate operational subtotal (same cash-coverage weight)
+  evandroCardTotal: number; // Separate operational subtotal (excludes partner advances)
   evandroFuelTotal: number; // Cartão Evandro -> Combustível
   evandroSporadicTotal: number; // Cartão Evandro -> Compras Esporádicas
-  totalCartoes: number; // Atacadão + Inter + Evandro
+  totalCartoes: number; // Atacadão + Inter + Evandro (apenas operacional)
   combustivelTotal: number; // Combustível fora do Cartão Evandro (Pix/Débito/Dinheiro/outros)
   allFuelTotal: number; // Combustível total (avulso + Cartão Evandro Combustível)
   fixosChecklistTotal: number;
   zeuMonitoringFixed: number;
   extraBillsTotal: number;
   fixosOutrosTotal: number;
-  boletosPixFixosTotal: number; // Unified total matching BoletosPixTab 100%
+  boletosPixFixosTotal: number; // Unified total matching BoletosPixTab 100% (operacional)
   boletosOriginBreakdown: CycleBillsOriginBreakdown;
+  custoOperacionalSaidas: number; // Saídas operacionais reais (exclui Não saída e Adiantamentos_Socio_Ciclo)
+  adiantamentosSocioCiclo: number; // Adiantamentos / retiradas de sócio (deduzidos somente após 30%)
+  totalSaidasComAdiantamentos: number; // Informativo: operacional + adiantamentos de sócio
   totalContasPagarSemZeu: number;
-  totalContasPagar: number;
+  totalContasPagar: number; // Igual a custoOperacionalSaidas (usado no Liquido_Total)
   totalPago: number;
   faltaPagar: number;
   totalPagoSemZeu: number;
   faltaPagarSemZeu: number;
   // Cash Coverage Thermometer & Zeu Portfolio
-  zeuRecoveredMonthTotal: number; // Efetivamente recuperado no mês (entra no rateio)
-  zeuNetCash80: number; // 50% Reposição + 30% Sobra (caixa líquido após 20% comissão)
+  zeuRecoveredMonthTotal: number; // 100% Bruto recuperado no mês (referência)
+  zeuNetCash80: number; // Referência informativa: 50% Reposição + 30% Sobra (NÃO deduzido das Entradas)
   zeuPendingPortfolioTotal: number; // Saldo pendente de cobrança (não entra no rateio)
   zeuPendingCount: number;
-  cashAvailableForCycle: number; // Líquido Recebido + 80% líquido da Recuperação Zeu
+  cashAvailableForCycle: number; // Entradas Brutas 100% (inclui Zeu bruto sem desconto de 20% nas Entradas)
   faltaCobrirCaixa: number; // Quanto ainda falta de caixa para cobrir 100% do ciclo
   sobraCoberturaCaixa: number; // Excedente de caixa acima dos compromissos do ciclo
   cashCoveragePct: number; // 0..100
@@ -2982,6 +3252,7 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
 
   let combustivelAvulsoTotal = 0;
   let zeuMonitoringFixed = 0;
+  let adiantamentosSocioCiclo = 0;
 
   const cardsByName = new Map(getAllCards(db).map((c) => [c.name, c]));
 
@@ -2989,6 +3260,12 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     if (classifyTransactionFlow(tx, competencia).isNaoSaida) continue;
     const val = Number(tx.amount) || 0;
     const paidVal = tx.checked ? (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : val) : 0;
+
+    // Separate Adiantamentos_Socio_Ciclo from Custo_Operacional_Saidas (deducted ONLY after 30%!)
+    if (isPartnerAdvanceTransaction(tx)) {
+      adiantamentosSocioCiclo += val;
+      continue;
+    }
 
     if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
       cardsPaidTotal += paidVal;
@@ -3014,14 +3291,17 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
         interTotal += val;
       }
     } else {
-      // Non-card item (already included inside billsBreakdown.total — do NOT double-count!)
+      // Non-card operational item (already included inside billsBreakdown.total — do NOT double-count!)
       if (
         tx.kind === 'combustivel' ||
         getTransactionCategory(tx) === 'Combustível e Deslocamento'
       ) {
         combustivelAvulsoTotal += val;
       }
-      if (/monitoramento|pr[oó][\s-]?labore\s+zeu/i.test(tx.description)) {
+      if (
+        tx.tipoLinhaZeu === 'fixo_mensal' ||
+        /monitoramento|pr[oó][\s-]?labore\s+zeu|zeu\s*[—–-]\s*fixo/i.test(tx.description)
+      ) {
         zeuMonitoringFixed += val;
       }
     }
@@ -3038,15 +3318,26 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     Math.max(0, boletosPixFixosTotal - zeuMonitoringFixed - combustivelAvulsoTotal).toFixed(2)
   );
 
-  // Unified cycle total = exact Cards + exact Boletos/Pix/Fixos (0% divergence across tabs!)
-  const totalContasPagar = Number((totalCartoes + boletosPixFixosTotal).toFixed(2));
+  // Custo_Operacional_Saidas = Cartões operacionais + Boletos/Pix/Fixos operacionais (sem Não saída e sem Adiantamentos de Sócio)
+  const custoOperacionalSaidas = Number((totalCartoes + boletosPixFixosTotal).toFixed(2));
+  const safeAdiantamentosSocio = Number(adiantamentosSocioCiclo.toFixed(2));
+  const totalSaidasComAdiantamentos = Number(
+    (custoOperacionalSaidas + safeAdiantamentosSocio).toFixed(2)
+  );
+  const totalContasPagar = custoOperacionalSaidas;
   const totalContasPagarSemZeu = Number(
     Math.max(0, totalContasPagar - zeuMonitoringFixed).toFixed(2)
   );
 
   const totalPago = Number((cardsPaidTotal + billsBreakdown.paid).toFixed(2));
   const zeuMonitoringPaid = billsBreakdown.items
-    .filter((tx) => tx.checked && /monitoramento|pr[oó][\s-]?labore\s+zeu/i.test(tx.description))
+    .filter(
+      (tx) =>
+        tx.checked &&
+        !isPartnerAdvanceTransaction(tx) &&
+        (tx.tipoLinhaZeu === 'fixo_mensal' ||
+          /monitoramento|pr[oó][\s-]?labore\s+zeu|zeu\s*[—–-]\s*fixo/i.test(tx.description))
+    )
     .reduce((acc, tx) => acc + (tx.paidAmount && tx.paidAmount > 0 ? tx.paidAmount : tx.amount), 0);
   const totalPagoSemZeu = Number(Math.max(0, totalPago - zeuMonitoringPaid).toFixed(2));
 
@@ -3069,10 +3360,11 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     pendingRecoveries.reduce((acc, r) => acc + r.amount, 0).toFixed(2)
   );
 
+  // Canonical Source of Entradas: 100% gross of channels (NEVER subtract 20% of Zeu inside Entradas!)
   const effectiveNetReceived = faturamento > 0 ? faturamento : savedClosing?.netReceived || 0;
   const otherReceiptsTotal = Number((savedClosing?.otherReceiptsTotal || 0).toFixed(2));
   const cashAvailableForCycle = Number(
-    (effectiveNetReceived + otherReceiptsTotal + zeuNetCash80).toFixed(2)
+    (effectiveNetReceived + otherReceiptsTotal + zeuRecoveredMonthTotal).toFixed(2)
   );
   const faltaCobrirCaixa = Number(Math.max(0, totalContasPagar - cashAvailableForCycle).toFixed(2));
   const sobraCoberturaCaixa = Number(
@@ -3111,6 +3403,9 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     fixosOutrosTotal,
     boletosPixFixosTotal,
     boletosOriginBreakdown: billsBreakdown,
+    custoOperacionalSaidas,
+    adiantamentosSocioCiclo: safeAdiantamentosSocio,
+    totalSaidasComAdiantamentos,
     totalContasPagarSemZeu,
     totalContasPagar,
     totalPago,
@@ -3127,6 +3422,165 @@ export function computeMonthTotals(db: LocalFinanceDB, competencia: string): Mon
     cashCoveragePct,
     saldoLivre,
     itemCount: txs.length,
+  };
+}
+
+/**
+ * Reconciles Bloco Zeu between Entradas (100% gross + 50/20/30 reference) and Saídas
+ * (`repasseZeuId` lines: `comissao_20` and `fixo_mensal`).
+ * When a Saída line has `overrideManual === true`, its manual value is NEVER overwritten;
+ * instead `hasManualOverrideDivergence` is exposed so Fechamento displays the exact divergence badge.
+ */
+export function computeCycleZeuReconciliation(
+  db: LocalFinanceDB,
+  competencia: string,
+  zeuGrossOverride?: number
+): CycleZeuReconciliation {
+  const inter = computeInterCashSummary(db, competencia);
+  const zeuGrossEntradas = Number(
+    Math.max(0, zeuGrossOverride ?? inter.zeuGrossToInter).toFixed(2)
+  );
+  const refSplit = computeZeuRecoverySplit(zeuGrossEntradas);
+  const txs = getEffectiveTransactionsForCompetencia(db, competencia).filter(
+    (tx) => !classifyTransactionFlow(tx, competencia).isNaoSaida
+  );
+
+  const commissionTxs = txs.filter((tx) => inferZeuLineType(tx) === 'comissao_20');
+  const fixedTxs = txs.filter((tx) => inferZeuLineType(tx) === 'fixo_mensal');
+
+  const confirmedCommissionTx = commissionTxs[0];
+  const confirmedFixedTx = fixedTxs[0];
+  const confirmedCommissionAmount = Number(
+    commissionTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0).toFixed(2)
+  );
+  const confirmedFixedAmount = Number(
+    fixedTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0).toFixed(2)
+  );
+
+  const hasManualOverride = commissionTxs.some((tx) => Boolean(tx.overrideManual));
+  const commissionDivergenceBRL = Number(
+    (confirmedCommissionAmount - refSplit.zeuCommission20).toFixed(2)
+  );
+  const hasManualOverrideDivergence =
+    hasManualOverride && Math.abs(commissionDivergenceBRL) > 0.01;
+
+  return {
+    competencia,
+    zeuGrossEntradas,
+    suggestedCommission20: refSplit.zeuCommission20,
+    restock50Ref: refSplit.restock50,
+    surplus30Ref: refSplit.surplus30,
+    confirmedCommissionTx,
+    confirmedCommissionAmount,
+    confirmedFixedTx,
+    confirmedFixedAmount,
+    hasManualOverride,
+    hasManualOverrideDivergence,
+    commissionDivergenceBRL,
+  };
+}
+
+/**
+ * Updates the Zeu 20% commission line in Saídas when Entradas changes,
+ * STRICTLY respecting `overrideManual === true` (never overwrites manual edits)
+ * and locked cycles (`Travado`).
+ */
+export function syncZeuCommissionSaida(
+  db: LocalFinanceDB,
+  competencia: string,
+  zeuGrossEntradas: number,
+  actorEmail?: string
+): {
+  nextDb: LocalFinanceDB;
+  updated: boolean;
+  preservedManualOverride: boolean;
+  divergenceBRL: number;
+} {
+  if (isCycleLocked(db, competencia)) {
+    return { nextDb: db, updated: false, preservedManualOverride: false, divergenceBRL: 0 };
+  }
+  const suggested = computeZeuRecoverySplit(zeuGrossEntradas).zeuCommission20;
+  const repasseZeuId = `ZEU-${competencia}`;
+  const existingIdx = db.transactions.findIndex(
+    (tx) =>
+      tx.competencia === competencia &&
+      !tx.id.startsWith('VIRTUAL-') &&
+      inferZeuLineType(tx) === 'comissao_20'
+  );
+
+  if (existingIdx >= 0) {
+    const existing = db.transactions[existingIdx];
+    const diff = Number((existing.amount - suggested).toFixed(2));
+    if (existing.overrideManual) {
+      return {
+        nextDb: db,
+        updated: false,
+        preservedManualOverride: true,
+        divergenceBRL: diff,
+      };
+    }
+    if (Math.abs(diff) <= 0.005) {
+      return { nextDb: db, updated: false, preservedManualOverride: false, divergenceBRL: 0 };
+    }
+    const nextTransactions = db.transactions.map((tx, idx) =>
+      idx === existingIdx
+        ? {
+            ...tx,
+            amount: suggested,
+            totalPurchaseAmount: suggested,
+            paidAmount: tx.checked ? suggested : 0,
+            repasseZeuId: tx.repasseZeuId || repasseZeuId,
+            tipoLinhaZeu: 'comissao_20' as const,
+          }
+        : tx
+    );
+    return {
+      nextDb: { ...db, transactions: nextTransactions },
+      updated: true,
+      preservedManualOverride: false,
+      divergenceBRL: 0,
+    };
+  }
+
+  if (suggested <= 0) {
+    return { nextDb: db, updated: false, preservedManualOverride: false, divergenceBRL: 0 };
+  }
+
+  const dueDate = clampDateInCompetencia(competencia, 12);
+  const newTx: FinanceTransaction = {
+    id: generateId('ZEU'),
+    groupId: repasseZeuId,
+    kind: 'fixo',
+    sheetType: 'Variável',
+    category: 'Retiradas e Acertos',
+    subcategory: 'Comissão Zeu',
+    paymentMethod: 'Pix',
+    boletoPixType: 'Pix',
+    dueDate,
+    purchaseDate: dueDate,
+    competencia,
+    description: 'Zeu — Comissão 20%',
+    amount: suggested,
+    paidAmount: 0,
+    totalPurchaseAmount: suggested,
+    installmentNumber: 1,
+    totalInstallments: 1,
+    isRecurring: false,
+    repasseZeuId,
+    tipoLinhaZeu: 'comissao_20',
+    overrideManual: false,
+    checked: false,
+    source: 'manual',
+    origemLancamento: 'manual',
+    createdBy: actorEmail || db.masterEmail,
+    antiDuplicateKey: buildZeuAntiDuplicateKey(competencia, repasseZeuId, 'comissao_20'),
+  };
+
+  return {
+    nextDb: { ...db, transactions: [...db.transactions, newTx] },
+    updated: true,
+    preservedManualOverride: false,
+    divergenceBRL: 0,
   };
 }
 
@@ -3629,12 +4083,12 @@ export function computeInterCashSummary(
   const zeuSplit = computeZeuRecoverySplit(zeuGrossToInter);
   const zeuNetCompany80 = Number((zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
 
+  // Canonical Source of Entradas: 100% of all channels (PWA + PagBank + Shoppbud + Zeu bruto).
+  // NEVER subtract 20% of Zeu inside Entradas (Zeu commission/fixed are counted in Saídas!).
   const interGrossDeposited = Number(
     (pwaInhouseToInter + pagbankToInter + shoppbudToInter + zeuGrossToInter).toFixed(2)
   );
-  const interTotalAvailable = Number(
-    (pwaInhouseToInter + pagbankToInter + shoppbudToInter + zeuNetCompany80).toFixed(2)
-  );
+  const interTotalAvailable = interGrossDeposited;
 
   const grossSalesShoppbud = Number(
     (latestCheckpoint?.grossSalesShoppbud ?? savedClosing?.grossSales ?? 0).toFixed(2)
@@ -3819,16 +4273,12 @@ export function computeEvandroAdvancesForCompetencia(
 ): number {
   const txs = getEffectiveTransactionsForCompetencia(db, competencia);
   const sum = txs
-    .filter((tx) => {
-      const sub = getTransactionSubcategory(tx).trim().toLowerCase();
-      const cat = getTransactionCategory(tx).trim().toLowerCase();
-      if (sub === 'acerto evandro') return true;
-      if (cat === 'retiradas e acertos' && /evandro|adiantamento/i.test(tx.description)) {
-        return true;
-      }
-      return false;
-    })
-    .reduce((acc, tx) => acc + tx.amount, 0);
+    .filter(
+      (tx) =>
+        !classifyTransactionFlow(tx, competencia).isNaoSaida &&
+        isPartnerAdvanceTransaction(tx)
+    )
+    .reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0);
   return Number(sum.toFixed(2));
 }
 
@@ -3887,16 +4337,16 @@ export function computeMasterEvolutionSeries(
       netProfit = saved.netProfit;
     } else {
       const zeuGross = Math.max(inter.zeuGrossToInter, totals.zeuRecoveredMonthTotal);
-      const zeuSplit = computeZeuRecoverySplit(zeuGross);
+      const pwaIn = inter.pwaInhouseToInter;
       const shoppbudIn = inter.shoppbudToInter > 0 ? inter.shoppbudToInter : inter.shoppbudPendingWithdrawal;
       const pagbankIn = inter.pagbankToInter > 0 ? inter.pagbankToInter : inter.pagbankPendingTransfer;
-      const entriesNet = shoppbudIn + pagbankIn + zeuSplit.restock50 + zeuSplit.surplus30;
-      netProfit = Number((entriesNet - totals.totalContasPagar).toFixed(2));
+      const entriesGross = pwaIn + shoppbudIn + pagbankIn + zeuGross;
+      netProfit = Number((entriesGross - totals.custoOperacionalSaidas).toFixed(2));
     }
 
-    const pos = Math.max(0, netProfit);
-    const masterShare70 = saved?.masterShare70 ?? Number((pos * 0.7).toFixed(2));
-    const evandroShare30 = saved ? (netProfit > 0 ? saved.evandroProLabore30 : 0) : Number((pos * 0.3).toFixed(2));
+    const split = computePartnership7030Split(comp, netProfit);
+    const masterShare70 = saved?.masterShare70 ?? split.retidoLoja70;
+    const evandroShare30 = saved ? (netProfit > 0 ? saved.evandroProLabore30 : 0) : split.repasseEvandro30;
 
     return {
       competencia: comp,
@@ -3960,7 +4410,15 @@ export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'w
     `🤝 *Divisão 70/30 e Pró-labore*`
   );
 
-  if (!hasProfit) {
+  if (snap.balanceAuditBlocked) {
+    lines.push(
+      `• ⛔ *Divisão 70/30 BLOQUEADA por auditoria de saldo:* ${
+        snap.balanceAuditReason || 'Divergência > R$ 0,01 entre Líquido Calculado e Saldo de Referência.'
+      }`,
+      `• 70% Loja (InHouse Palm Ville): R$ 0,00 (bloqueado)`,
+      `• 30% Evandro: R$ 0,00 (bloqueado)`
+    );
+  } else if (!hasProfit) {
     lines.push(
       `• ⚠️ *Sem distribuição por déficit (Líquido ≤ R$ 0,00) — pró-labore R$ 0,00*`,
       `• 70% Loja (InHouse Palm Ville): R$ 0,00`,
@@ -4009,6 +4467,9 @@ export function buildEvandroAccountabilitySnapshot(
     unifiedNetProfit?: number;
     unifiedMasterShare70?: number;
     unifiedEvandroShare30?: number;
+    balanceAuditBlocked?: boolean;
+    balanceAuditDivergenceBRL?: number;
+    balanceAuditReason?: string;
   }
 ): EvandroReportSnapshot {
   const inter = computeInterCashSummary(db, competencia);
@@ -4062,27 +4523,30 @@ export function buildEvandroAccountabilitySnapshot(
   const totalCommitments =
     overrides?.unifiedTotalCommitments !== undefined
       ? Number(overrides.unifiedTotalCommitments.toFixed(2))
-      : totals.totalContasPagar;
+      : totals.custoOperacionalSaidas;
   const totalPaid = totals.totalPago;
   const totalPending = totals.faltaPagar;
 
-  // Company inflows: unified with Bloco 3 (or PWA InHouse + Shoppbud + PagBank + Zeu 80%)
+  // Company inflows: 100% gross of channels (PWA + Shoppbud + PagBank + Zeu bruto) — NEVER subtract 20% inside Entradas
   const totalCompanyInflows =
     overrides?.unifiedTotalEntradas !== undefined
       ? Number(overrides.unifiedTotalEntradas.toFixed(2))
-      : Number((interShoppbudPlusPagbank + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2));
+      : Number((interShoppbudPlusPagbank + zeuGross).toFixed(2));
   const netProfit =
     overrides?.unifiedNetProfit !== undefined
       ? Number(overrides.unifiedNetProfit.toFixed(2))
       : Number((totalCompanyInflows - totalCommitments).toFixed(2));
-  const hasProfit = netProfit > 0;
+  const balanceAuditBlocked = Boolean(overrides?.balanceAuditBlocked);
+  const hasProfit = netProfit > 0 && !balanceAuditBlocked;
   const split = computePartnership7030Split(competencia, netProfit);
-  const masterShare70 =
-    overrides?.unifiedMasterShare70 !== undefined
+  const masterShare70 = balanceAuditBlocked
+    ? 0
+    : overrides?.unifiedMasterShare70 !== undefined
       ? Number(overrides.unifiedMasterShare70.toFixed(2))
       : split.retidoLoja70;
-  const evandroShare30 =
-    overrides?.unifiedEvandroShare30 !== undefined
+  const evandroShare30 = balanceAuditBlocked
+    ? 0
+    : overrides?.unifiedEvandroShare30 !== undefined
       ? Number(overrides.unifiedEvandroShare30.toFixed(2))
       : split.repasseEvandro30;
 
@@ -4094,7 +4558,9 @@ export function buildEvandroAccountabilitySnapshot(
         (savedClosing?.evandroAdvances !== undefined ? savedClosing.evandroAdvances : autoAdvances)
     ).toFixed(2)
   );
-  const evandroFinalToReceive = Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
+  const evandroFinalToReceive = balanceAuditBlocked
+    ? 0
+    : Number(Math.max(0, evandroShare30 - evandroAdvances).toFixed(2));
 
   const last3Cycles = computeMasterEvolutionSeries(db, competencia, 3);
   const baseSnapshot: Omit<EvandroReportSnapshot, 'whatsappText'> = {
@@ -4131,6 +4597,9 @@ export function buildEvandroAccountabilitySnapshot(
     evandroCardSporadic: totals.evandroSporadicTotal,
     includeEvolution3Cycles: Boolean(overrides?.includeEvolution3Cycles),
     last3Cycles,
+    balanceAuditBlocked,
+    balanceAuditDivergenceBRL: overrides?.balanceAuditDivergenceBRL,
+    balanceAuditReason: overrides?.balanceAuditReason,
   };
 
   return {
@@ -4393,6 +4862,14 @@ export function classifyTransactionFlow(
       reason: 'Vinculado à fatura fechada',
     };
   }
+  if (tx.linkedToId) {
+    return {
+      kind: 'nao_saida',
+      isSaida: false,
+      isNaoSaida: true,
+      reason: 'Vinculado via anti-duplicidade (sem duplicar totais)',
+    };
+  }
   if (tx.amount < 0 || tx.statementType === 'Credito/Pagamento') {
     return {
       kind: 'nao_saida',
@@ -4434,6 +4911,34 @@ export function findPotentialDuplicates(
     const incGroupKey = (incoming.grupoParcelamentoId || incoming.groupId || '').trim();
     const incInstNum = Math.max(1, incoming.installmentNumber || 1);
     const incInstTotal = Math.max(1, incoming.totalInstallments || 1);
+    const incZeuType = inferZeuLineType(incoming);
+    const incZeuKey = getTransactionZeuAntiDupKey(incoming);
+
+    // Rule 0 (Zeu Anti-Duplicity): exact key `ciclo + repasseZeuId + tipoLinhaZeu` (comissao_20 | fixo_mensal).
+    // NEVER blocks or warns comparing legacy "Lene" vs "Zeu", and NEVER cross-flags comissao_20 vs fixo_mensal.
+    if (incZeuKey && incZeuType) {
+      const sameZeuLine = existingTxs.find((existing) => {
+        if (existing.id === incoming.id) return false;
+        const exZeuKey = getTransactionZeuAntiDupKey(existing);
+        return Boolean(exZeuKey && exZeuKey === incZeuKey);
+      });
+      if (sameZeuLine) {
+        const lineLabel =
+          incZeuType === 'comissao_20' ? 'Zeu — Comissão 20%' : 'Zeu — Fixo mensal';
+        conflicts.push({
+          id: `${incoming.id}__${sameZeuLine.id}`,
+          incomingTx: incoming,
+          existingTx: sameZeuLine,
+          conflictType: 'similarity',
+          severity: 'conflict',
+          hardBlock: false,
+          reasons: [
+            `Chave anti-duplicidade Zeu (${incZeuKey}): linha "${lineLabel}" já lançada no ciclo ${incoming.competencia}`,
+          ],
+        });
+        continue;
+      }
+    }
 
     // Rule 1 (Hard Block): same grupoParcelamentoId/groupId + installment k/N in the same cycle
     if (incGroupKey && incInstTotal > 1) {
@@ -4540,6 +5045,19 @@ export function findPotentialDuplicates(
     // Rule 3 (Similarity: Cartão/Meio + Data + Valor)
     for (const existing of existingTxs) {
       if (existing.id === incoming.id) continue;
+
+      // Never raise Lene vs Zeu duplicate warnings, and never cross-flag distinct Zeu line types (comissao_20 vs fixo_mensal)
+      const exZeuType = inferZeuLineType(existing);
+      if (incZeuType && exZeuType && incZeuType !== exZeuType) continue;
+      const incomingRawHadLene = /\blene\b/i.test(
+        `${incoming.description || ''} ${incoming.originalDescriptionAudit || ''}`
+      );
+      const existingRawHadLene = /\blene\b/i.test(
+        `${existing.description || ''} ${existing.originalDescriptionAudit || ''}`
+      );
+      if (incomingRawHadLene !== existingRawHadLene && (incZeuType || exZeuType)) {
+        continue;
+      }
 
       const exChannel = getPaymentChannelLabel(existing).toLowerCase();
       if (incChannel !== exChannel) continue;
@@ -5332,25 +5850,179 @@ export function computePartnership7030Split(
       semDistribuicaoDeficit: !isPositive,
     };
   }
+  const repasseEvandro30 = Number((liquidoTotal * 0.3).toFixed(2));
+  const retidoLoja70 = Number((liquidoTotal - repasseEvandro30).toFixed(2));
   return {
     isPartnership: true,
-    retidoLoja70: Number((liquidoTotal * 0.7).toFixed(2)),
-    repasseEvandro30: Number((liquidoTotal * 0.3).toFixed(2)),
+    retidoLoja70,
+    repasseEvandro30,
     semDistribuicaoDeficit: false,
   };
+}
+
+/**
+ * Balance Audit gate:
+ * Liquido_Total = Entradas_Brutas - Custo_Operacional_Saidas (excluding Não saída & Adiantamentos_Socio_Ciclo).
+ * If `|Liquido_Calculado - Saldo_Referencia| > 0.01`, blocks the 70/30 distribution and reports exact divergence.
+ */
+export function computeCycleBalanceAudit(params: {
+  totalBrutoEntradas: number;
+  custoOperacionalSaidas: number;
+  saldoReferencia?: number | null;
+}): CycleBalanceAuditResult {
+  const liquidoCalculado = Number(
+    (params.totalBrutoEntradas - params.custoOperacionalSaidas).toFixed(2)
+  );
+  const hasRef =
+    typeof params.saldoReferencia === 'number' && Number.isFinite(params.saldoReferencia);
+  if (!hasRef) {
+    return {
+      liquidoCalculado,
+      saldoReferencia: null,
+      divergenciaBRL: 0,
+      isBlocked: false,
+    };
+  }
+  const refVal = Number((params.saldoReferencia as number).toFixed(2));
+  const divergenciaBRL = Number((liquidoCalculado - refVal).toFixed(2));
+  const isBlocked = Math.abs(divergenciaBRL) > 0.01;
+  return {
+    liquidoCalculado,
+    saldoReferencia: refVal,
+    divergenciaBRL,
+    isBlocked,
+    reason: isBlocked
+      ? `Auditoria de saldo bloqueou a divisão 70/30: Líquido calculado (${formatBRL(
+          liquidoCalculado
+        )}) difere do saldo de referência (${formatBRL(refVal)}) em ${formatBRL(
+          divergenciaBRL
+        )} (> R$ 0,01).`
+      : undefined,
+  };
+}
+
+/**
+ * Deterministic cleanup of stale k/N projections:
+ * If a card installment is completed (k === N, Realizado/imported/paid) in cycle C (e.g. 2026-12 3/3),
+ * removes any lingering open `Previsto` projection of the same `cartao + grupoParcelamentoId`
+ * (or equivalent card + normalized description + N + amount) in future open cycles > C (e.g. 2027-01).
+ * NEVER touches locked (`Travado`) cycles or manual transactions.
+ */
+export function cleanupStaleCompletedInstallmentProjections(db: LocalFinanceDB): {
+  nextDb: LocalFinanceDB;
+  removedCount: number;
+  removedIds: string[];
+  affectedCycles: string[];
+} {
+  const completedGroups = new Map<
+    string,
+    {
+      cardNorm: string;
+      groupId: string;
+      descNorm: string;
+      totalInstallments: number;
+      amountCents: number;
+      completedCompetencia: string;
+    }
+  >();
+
+  for (const tx of db.transactions) {
+    if (tx.kind !== 'cartao' && !tx.cardName) continue;
+    const totalN = Math.max(1, tx.totalInstallments || 1);
+    const currK = Math.max(1, tx.installmentNumber || 1);
+    if (totalN <= 1 || currK < totalN) continue;
+    if (tx.projectedStatus === 'Previsto' && !tx.checked) continue;
+
+    const cardNorm = normalizeCardIdentity(tx.cardName);
+    const groupId = getTransactionGrupoParcelamentoId(tx) || '';
+    const key = `${cardNorm}|${groupId}`;
+    const existing = completedGroups.get(key);
+    if (!existing || tx.competencia < existing.completedCompetencia) {
+      completedGroups.set(key, {
+        cardNorm,
+        groupId,
+        descNorm: normalizeDescriptionForKey(tx.description),
+        totalInstallments: totalN,
+        amountCents: Math.abs(Math.round((tx.amount || 0) * 100)),
+        completedCompetencia: tx.competencia,
+      });
+    }
+  }
+
+  if (completedGroups.size === 0) {
+    return { nextDb: db, removedCount: 0, removedIds: [], affectedCycles: [] };
+  }
+
+  const completedList = Array.from(completedGroups.values());
+  const removedIds: string[] = [];
+  const affectedCyclesSet = new Set<string>();
+
+  const nextTransactions = db.transactions.filter((tx) => {
+    if (tx.kind !== 'cartao' && !tx.cardName) return true;
+    if (tx.projectedStatus !== 'Previsto' || tx.checked) return true;
+    if (tx.origemLancamento === 'manual' || tx.source === 'manual') return true;
+    if (isCycleLocked(db, tx.competencia)) return true;
+
+    const cardNorm = normalizeCardIdentity(tx.cardName);
+    const groupId = getTransactionGrupoParcelamentoId(tx);
+    const descNorm = normalizeDescriptionForKey(tx.description);
+    const totalN = Math.max(1, tx.totalInstallments || 1);
+    const amountCents = Math.abs(Math.round((tx.amount || 0) * 100));
+
+    const matchesCompleted = completedList.some((cg) => {
+      if (cg.cardNorm !== cardNorm) return false;
+      if (tx.competencia <= cg.completedCompetencia) return false;
+      if (cg.groupId && groupId === cg.groupId) return true;
+      return (
+        cg.totalInstallments === totalN &&
+        cg.descNorm === descNorm &&
+        Math.abs(cg.amountCents - amountCents) <= 5
+      );
+    });
+
+    if (matchesCompleted) {
+      removedIds.push(tx.id);
+      affectedCyclesSet.add(tx.competencia);
+      return false;
+    }
+    return true;
+  });
+
+  if (removedIds.length === 0) {
+    return { nextDb: db, removedCount: 0, removedIds: [], affectedCycles: [] };
+  }
+
+  return {
+    nextDb: { ...db, transactions: nextTransactions },
+    removedCount: removedIds.length,
+    removedIds,
+    affectedCycles: Array.from(affectedCyclesSet).sort(),
+  };
+}
+
+/**
+ * Returns invoice Resumo vs. Lancamentos reconciliations for a cycle that still have
+ * an unconfirmed divergence > R$ 0,01 (blocking cycle lock until Adjustment/Encargos is added or confirmed).
+ */
+export function getUnresolvedInvoiceReconciliationsForCycle(
+  db: LocalFinanceDB,
+  competencia: string
+): InvoiceReconciliationRecord[] {
+  const list = db.invoiceReconciliationByCycle?.[competencia] || [];
+  return list.filter(
+    (rec) => Math.abs(rec.diffBRL) > 0.01 && !rec.adjustmentLineAdded && !rec.adjustmentConfirmed
+  );
 }
 
 export function buildHistoricalSummaryFromClosing(
   rec: MonthlyClosingRecord,
   isLocked: boolean
 ): HistoricalClosingSummary {
-  const zeuSplit = computeZeuRecoverySplit(rec.totalRecoveredByZeu ?? rec.interZeuGrossTotal ?? 0);
+  const zeuGross = Number((rec.interZeuGrossTotal ?? rec.totalRecoveredByZeu ?? 0).toFixed(2));
   const pwaIn = rec.interPwaInhouseTotal ?? 0;
   const shoppbudIn = rec.interShoppbudTotal ?? rec.shoppbudAvailable ?? rec.netReceived ?? 0;
   const pagbankIn = rec.interPagBankTotal ?? rec.pagbankBalance ?? 0;
-  const totalEntradas = Number(
-    (pwaIn + shoppbudIn + pagbankIn + zeuSplit.restock50 + zeuSplit.surplus30).toFixed(2)
-  );
+  const totalEntradas = Number((pwaIn + shoppbudIn + pagbankIn + zeuGross).toFixed(2));
   const totalCompromissos = Number(
     (
       (rec.totalCards || 0) +
@@ -5367,16 +6039,17 @@ export function buildHistoricalSummaryFromClosing(
         ? Number(Math.max(0, totalEntradas - rec.netProfit).toFixed(2))
         : 0;
   const liquidoTotal = Number((rec.netProfit ?? totalEntradas - derivedCompromissos).toFixed(2));
+  const split = computePartnership7030Split(rec.competencia, liquidoTotal);
   const isDeficit = liquidoTotal <= 0;
   const isPartnership = rec.competencia >= PARTNERSHIP_START_COMPETENCIA;
   const retido70 =
     isDeficit || !isPartnership
       ? 0
-      : Number((rec.masterShare70 ?? liquidoTotal * 0.7).toFixed(2));
+      : Number((rec.masterShare70 ?? split.retidoLoja70).toFixed(2));
   const repasse30 =
     isDeficit || !isPartnership
       ? 0
-      : Number((rec.evandroProLabore30 ?? liquidoTotal * 0.3).toFixed(2));
+      : Number((rec.evandroProLabore30 ?? split.repasseEvandro30).toFixed(2));
 
   return {
     ciclo: rec.competencia,
@@ -5653,7 +6326,6 @@ export function getConsolidatedHistoricalSeries(
 
       vendaBruta = Number((inter.grossSalesShoppbud || saved?.grossSales || 0).toFixed(2));
       const zeuGross = Math.max(inter.zeuGrossToInter, totals.zeuRecoveredMonthTotal);
-      const zeuSplit = computeZeuRecoverySplit(zeuGross);
       const liveEntradas =
         inter.interTotalAvailable > 0
           ? inter.interTotalAvailable
@@ -5662,27 +6334,26 @@ export function getConsolidatedHistoricalSeries(
                 (saved?.interPwaInhouseTotal || 0) +
                 (saved?.interShoppbudTotal ?? saved?.shoppbudAvailable ?? saved?.netReceived ?? 0) +
                 (saved?.interPagBankTotal ?? saved?.pagbankBalance ?? 0) +
-                zeuSplit.restock50 +
-                zeuSplit.surplus30
+                zeuGross
               ).toFixed(2)
             );
       entradasInter = Number(liveEntradas.toFixed(2));
-      debitos = Number(totals.totalContasPagar.toFixed(2));
+      debitos = Number(totals.custoOperacionalSaidas.toFixed(2));
       saldoLiquido =
         saved && locked
           ? Number(saved.netProfit.toFixed(2))
           : Number((entradasInter - debitos).toFixed(2));
 
-      const isPartnership = comp >= PARTNERSHIP_START_COMPETENCIA;
-      if (isPartnership && saldoLiquido > 0) {
+      const liveSplit = computePartnership7030Split(comp, saldoLiquido);
+      if (liveSplit.isPartnership && saldoLiquido > 0) {
         retidoLoja70 =
           saved && locked && saved.masterShare70 !== undefined
             ? Number(saved.masterShare70.toFixed(2))
-            : Number((saldoLiquido * 0.7).toFixed(2));
+            : liveSplit.retidoLoja70;
         repasseEvandro30 =
           saved && locked && saved.evandroProLabore30 !== undefined
             ? Number(saved.evandroProLabore30.toFixed(2))
-            : Number((saldoLiquido * 0.3).toFixed(2));
+            : liveSplit.repasseEvandro30;
       } else {
         retidoLoja70 = 0;
         repasseEvandro30 = 0;

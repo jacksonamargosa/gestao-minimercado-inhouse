@@ -21,7 +21,8 @@ interface DuplicateConflictModalProps {
    * - 'link': links incoming metadata to existingTx (linkedToId) without duplicating cycle total
    * - 'discard': discards incomingTx (only mandatory when pair.hardBlock === true)
    */
-  onResolve: (decisions: DuplicateResolutionDecision[]) => void | Promise<void>;
+  onResolveConflicts?: (decisions: DuplicateResolutionDecision[]) => void | Promise<void>;
+  onResolve?: (decisions: DuplicateResolutionDecision[]) => void | Promise<void>;
 }
 
 export function DuplicateConflictModal({
@@ -29,11 +30,14 @@ export function DuplicateConflictModal({
   conflicts,
   hideValues,
   onClose,
+  onResolveConflicts,
   onResolve,
 }: DuplicateConflictModalProps) {
   const [actions, setActions] = useState<Record<string, DuplicateResolutionAction>>({});
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
+
+  const resolver = onResolveConflicts || onResolve;
 
   if (!open || conflicts.length === 0) return null;
 
@@ -54,7 +58,7 @@ export function DuplicateConflictModal({
   });
 
   const handleConfirm = async () => {
-    if (hasInvalidSaveReason || submitting) return;
+    if (hasInvalidSaveReason || submitting || !resolver) return;
     setSubmitting(true);
     try {
       const decisions: DuplicateResolutionDecision[] = conflicts.map((pair) => {
@@ -68,16 +72,16 @@ export function DuplicateConflictModal({
             action === 'save_with_reason' ? getReason(pair.incomingTx.id).trim() : undefined,
         };
       });
+      await resolver(decisions);
       setActions({});
       setReasons({});
-      await onResolve(decisions);
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleAddAnywayAll = async () => {
-    if (submitting) return;
+    if (submitting || !resolver) return;
     setSubmitting(true);
     try {
       const decisions: DuplicateResolutionDecision[] = conflicts.map((pair) => {
@@ -89,9 +93,9 @@ export function DuplicateConflictModal({
           resolvedAction: act,
         };
       });
+      await resolver(decisions);
       setActions({});
       setReasons({});
-      await onResolve(decisions);
     } finally {
       setSubmitting(false);
     }

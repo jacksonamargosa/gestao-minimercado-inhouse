@@ -35,8 +35,9 @@ export type FuelPaymentMethod = 'Pix' | 'Dinheiro' | 'Débito' | 'Cartão';
 export type PaymentMethod = 'Crédito' | BillPaymentMethod;
 
 export type SheetExpenseType = 'Cartão' | 'Boleto' | 'Fixo' | 'Combustível' | 'Variável';
-export type EvandroCardSubType = 'combustivel' | 'esporadica';
+export type EvandroCardSubType = 'combustivel' | 'esporadica' | 'adiantamento';
 export type ZeuRecoveryStatus = 'recuperado' | 'pendente';
+export type ZeuSaidaLineType = 'comissao_20' | 'fixo_mensal';
 
 export const OFFICIAL_PAYMENT_FILTERS = [
   'Todos',
@@ -155,7 +156,44 @@ export interface EvandroReportSnapshot {
   evandroCardSporadic: number;
   includeEvolution3Cycles: boolean;
   last3Cycles: EvandroReportCyclePoint[];
+  balanceAuditBlocked?: boolean;
+  balanceAuditDivergenceBRL?: number;
+  balanceAuditReason?: string;
   whatsappText: string;
+}
+
+export interface CycleBalanceAuditResult {
+  liquidoCalculado: number;
+  saldoReferencia: number | null;
+  divergenciaBRL: number;
+  isBlocked: boolean;
+  reason?: string;
+}
+
+export interface CycleZeuReconciliation {
+  competencia: string;
+  zeuGrossEntradas: number;
+  suggestedCommission20: number;
+  restock50Ref: number;
+  surplus30Ref: number;
+  confirmedCommissionTx?: FinanceTransaction;
+  confirmedCommissionAmount: number;
+  confirmedFixedTx?: FinanceTransaction;
+  confirmedFixedAmount: number;
+  hasManualOverride: boolean;
+  hasManualOverrideDivergence: boolean;
+  commissionDivergenceBRL: number;
+}
+
+export interface InvoiceReconciliationRecord {
+  cardName: string;
+  competencia: string;
+  resumoTotalBRL: number;
+  lancamentosTotalBRL: number;
+  diffBRL: number;
+  adjustmentLineAdded: boolean;
+  adjustmentConfirmed: boolean;
+  updatedAt: string;
 }
 
 export type DueDateAlertStatus =
@@ -256,6 +294,7 @@ export interface FinanceTransaction {
   boletoPixType?: 'Boleto' | 'Pix';
   dueDate?: string; // YYYY-MM-DD (obrigatório para Boletos)
   description: string;
+  originalDescriptionAudit?: string; // Texto original preservado em auditoria (ex.: normalização Lene -> Zeu)
   note?: string;
   attachmentNote?: string; // Comprovante / referência rápida (ex.: número da nota ou recibo)
   purchaseDate: string; // YYYY-MM-DD
@@ -271,6 +310,11 @@ export interface FinanceTransaction {
   excecaoManual?: boolean; // Ajustado somente neste mês ("Ajustado neste mês")
   excludedFromMonthCost?: boolean; // Toggle rápido "No custo do mês" (ativo/inativo)
   origemLancamento?: 'manual' | 'fatura_importada' | 'recorrente';
+  repasseZeuId?: string; // Chave de ligação do bloco Zeu (comissão 20% / fixo mensal)
+  tipoLinhaZeu?: ZeuSaidaLineType; // 'comissao_20' | 'fixo_mensal'
+  overrideManual?: boolean; // Trava contra sobrescrita automática quando editado manualmente (ex.: Comissão Zeu)
+  isPartnerAdvance?: boolean; // Marca explícita de adiantamento/retirada de sócio (fora do Custo Operacional)
+  isInvoiceAdjustment?: boolean; // Linha explícita de Ajuste/Encargos (Resumo vs. Lançamentos)
   checked: boolean; // Pago / Conferido
   checkedAt?: string; // YYYY-MM-DD or ISO payment date
   urgentRestock?: boolean; // Reposição urgente / Ruptura
@@ -430,6 +474,10 @@ export interface MonthlyClosingRecord {
   interPagBankTotal?: number; // Total transferido PagBank -> Inter
   interZeuGrossTotal?: number; // Total bruto transferido Zeu -> Inter
   semDistribuicaoDeficit?: boolean; // Sim quando Liquido_Total <= 0
+  balanceAuditBlocked?: boolean;
+  balanceAuditDivergenceBRL?: number;
+  invoiceSummaryDiffBRL?: number;
+  invoiceAdjustmentConfirmed?: boolean;
   sheetDivergenceJustification?: string; // Justificativa obrigatória ao fechar com divergência App x Planilha
   consolidationOrigin?: CycleConsolidationOrigin; // Origem do saldo (Checkpoint + Inter × Carga manual retroativa)
   reopenHistory?: CycleReopenAuditEntry[]; // Auditoria de reaberturas para ajuste com motivo
@@ -648,6 +696,7 @@ export interface LocalFinanceDB {
   hasSeenGuideByEmail: Record<string, boolean>;
   reconciliationToleranceBRL?: number; // Tolerância configurável em centavos (padrão R$ 0,05)
   ignoredDuplicatePairs?: string[]; // Pares marcados como "Ignorar" na Conferência Anti-Duplicidade
+  invoiceReconciliationByCycle?: Record<string, InvoiceReconciliationRecord[]>;
   sheetsMeta: SheetsSyncMetadata;
 }
 

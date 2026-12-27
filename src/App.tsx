@@ -41,6 +41,7 @@ import type {
   HistoricalClosingSummary,
   InterTransferDuplicatePair,
   InterTransferEntry,
+  InvoiceReconciliationRecord,
   LocalFinanceDB,
   LockedCycleImportConflict,
   MainTab,
@@ -92,6 +93,7 @@ import {
   applyCardOrProjectionEdit,
   buildCardCyclesFromCards,
   buildClonedFixedExpensesFromPreviousMonth,
+  cleanupStaleCompletedInstallmentProjections,
   computePartnership7030Split,
   createInitialDB,
   DB_STORAGE_KEY,
@@ -102,7 +104,9 @@ import {
   getTransactionGrupoParcelamentoId,
   isCycleLocked,
   loadLocalDB,
+  looksLikeConsolidatedInvoiceTx,
   migrateCategoryRecords,
+  normalizeLeneToZeuText,
   normalizeReconciliationToleranceBRL,
   reconcileInvoiceWithInstallments,
   saveLocalDB,
@@ -1648,6 +1652,14 @@ export default function App() {
     if (txs.length === 0 && !recurringRule && !hasReplacements) return;
     const actor = session?.email || 'usuario';
     const replaceSet = new Set(replaceTransactionIds || []);
+    const normalizedTxs = txs.map((tx) => {
+      const norm = normalizeLeneToZeuText(tx.description);
+      return {
+        ...tx,
+        description: norm.normalized || tx.description,
+        originalDescriptionAudit: tx.originalDescriptionAudit || norm.originalAudit,
+      };
+    });
     setDb((prev) => {
       const baseTransactions =
         replaceSet.size > 0
@@ -1655,27 +1667,30 @@ export default function App() {
               (item) => !(replaceSet.has(item.id) && !isCycleLocked(prev, item.competencia))
             )
           : prev.transactions;
-      const next: LocalFinanceDB = {
+      const draftNext: LocalFinanceDB = {
         ...prev,
-        transactions: [...baseTransactions, ...txs],
+        transactions: [...baseTransactions, ...normalizedTxs],
         recurringRules: recurringRule
           ? [...prev.recurringRules, recurringRule]
           : prev.recurringRules,
       };
+      const cleaned = cleanupStaleCompletedInstallmentProjections(draftNext);
+      const next = cleaned.nextDb;
       const originTag =
-        txs[0]?.captureOrigin === 'foto'
+        normalizedTxs[0]?.captureOrigin === 'foto'
           ? '[Foto] '
-          : txs[0]?.captureOrigin === 'audio'
+          : normalizedTxs[0]?.captureOrigin === 'audio'
             ? '[Áudio] '
             : '';
+      const totalReplaced = replaceSet.size + cleaned.removedCount;
       const replaceSuffix =
-        replaceSet.size > 0 ? ` (${replaceSet.size} projeção(ões) reconciliada(s)/removida(s))` : '';
+        totalReplaced > 0 ? ` (${totalReplaced} projeção(ões) reconciliada(s)/removida(s))` : '';
       const detail =
-        txs.length === 0
-          ? `Limpeza automática de ${replaceSet.size} projeção(ões) obsoleta(s)`
-          : txs.length === 1
-            ? `${originTag}${txs[0].description} (${txs[0].competencia})${replaceSuffix}`
-            : `${originTag}${txs.length} lançamentos (${txs[0]?.description || 'Lote'})${replaceSuffix}`;
+        normalizedTxs.length === 0
+          ? `Limpeza automática de ${totalReplaced} projeção(ões) obsoleta(s)`
+          : normalizedTxs.length === 1
+            ? `${originTag}${normalizedTxs[0].description} (${normalizedTxs[0].competencia})${replaceSuffix}`
+            : `${originTag}${normalizedTxs.length} lançamentos (${normalizedTxs[0]?.description || 'Lote'})${replaceSuffix}`;
       return enqueuePendingSync(
         appendAuditLog(next, actor, 'Novo lançamento', detail),
         'tx',
@@ -1755,22 +1770,108 @@ export default function App() {
     );
   };
 
-  const handleResolveDuplicateBatch = async (decisions: DuplicateResolutionDecision[]) => {
+  const handleRecordInvoiceReconciliation = (rec: InvoiceReconciliationRecord) => {
+    const actor = session?.email || 'master';
+    setDb((prev) => {
+      const existingList = prev.invoiceReconciliationByCycle?.[rec.competencia] || [];
+      const filtered = existingList.filter(
+        (item) => item.cardName.toLowerCase() !== rec.cardName.toLowerCase()
+      );
+      const nextByCycle = {
+        ...(prev.invoiceReconciliationByCycle || {}),
+        [rec.competencia]: [...filtered, rec],
+      };
+      const detail = `Conferência Resumo vs. Lançamentos (${rec.cardName} · ${rec.competencia}): diferença ${formatMoney(
+        rec.diffBRL,
+        false
+      )}${rec.adjustmentLineAdded ? ' (Ajuste/Encargos adicionado)' : ''}`;
+      return enqueuePendingSync(
+        appendAuditLog(
+          { ...prev, invoiceReconciliationByCycle: nextByCycle },
+          actor,
+          'Conferência de fatura',
+          detail
+        ),
+        'tx',
+        detail
+      );
+    });
+  };
+
+  const handleConfirmInvoiceAdjustment = (competencia: string, cardName: string) => {
+    const actor = session?.email || 'master';
+    setDb((prev) => {
+      const existingList = prev.invoiceReconciliationByCycle?.[competencia] || [];
+      const updated = existingList.map((item) =>
+        item.cardName.toLowerCase() === cardName.toLowerCase()
+          ? { ...item, adjustmentConfirmed: true, updatedAt: new Date().toISOString() }
+          : item
+      );
+      const detail = `Ajuste/Encargos da fatura ${cardName} (${competencia}) confirmado para fechamento.`;
+      return enqueuePendingSync(
+        appendAuditLog(
+          {
+            ...prev,
+            invoiceReconciliationByCycle: {
+              ...(prev.invoiceReconciliationByCycle || {}),
+              [competencia]: updated,
+            },
+          },
+          actor,
+          'Ajuste de fatura confirmado',
+          detail
+        ),
+        'closing',
+        detail
+      );
+    });
+    notify(`Conferência da fatura ${cardName} (${competencia}) confirmada.`);
+  };
+
+  // Complete atomic Anti-Duplicity Conflict Resolver:
+  // - ignore_duplicate: keeps existing AND adds incoming
+  // - save_with_reason: validates reason (>= 5 chars) and saves with antiDupOverride = true
+  // - link: persists incoming with linkedToId + flowClassification='nao_saida' and links existing without duplicating totals
+  // - Persists state + localStorage + IndexedDB + sync queue BEFORE closing the modal!
+  const handleResolveDuplicateBatch = async (
+    decisions: DuplicateResolutionDecision[]
+  ): Promise<void> => {
     const batch = pendingDuplicateBatch;
-    setPendingDuplicateBatch(null);
     if (!batch) return;
 
     const decisionByIncoming = new Map(decisions.map((d) => [d.incomingId, d]));
     const conflictByIncoming = new Map(batch.conflicts.map((c) => [c.incomingTx.id, c]));
     const actor = session?.email || 'master';
 
+    // Validate mandatory reasons before persisting or closing the modal
+    for (const tx of batch.allIncoming) {
+      const conflict = conflictByIncoming.get(tx.id);
+      if (!conflict || conflict.hardBlock) continue;
+      const decision = decisionByIncoming.get(tx.id);
+      const resolvedAction = decision?.resolvedAction || decision?.action;
+      if (resolvedAction === 'save_with_reason' && (decision?.reason || '').trim().length < 5) {
+        notify(
+          `Informe um motivo (mínimo 5 caracteres) para salvar "${tx.description}" com antiDupOverride.`,
+          'warning'
+        );
+        return;
+      }
+    }
+
     const approvedTxs: FinanceTransaction[] = [];
+    const linkedIncomingTxs: FinanceTransaction[] = [];
     const linkPairs: Array<{ existingId: string; incoming: FinanceTransaction }> = [];
     const auditNotes: string[] = [];
     let discardedCount = 0;
 
-    for (const tx of batch.allIncoming) {
-      const conflict = conflictByIncoming.get(tx.id);
+    for (const rawTx of batch.allIncoming) {
+      const norm = normalizeLeneToZeuText(rawTx.description);
+      const tx: FinanceTransaction = {
+        ...rawTx,
+        description: norm.normalized || rawTx.description,
+        originalDescriptionAudit: rawTx.originalDescriptionAudit || norm.originalAudit,
+      };
+      const conflict = conflictByIncoming.get(rawTx.id);
       if (!conflict) {
         approvedTxs.push(tx);
         continue;
@@ -1779,48 +1880,78 @@ export default function App() {
         discardedCount += 1;
         continue;
       }
-      const decision = decisionByIncoming.get(tx.id);
+      const decision = decisionByIncoming.get(rawTx.id);
       const resolvedAction = decision?.resolvedAction || decision?.action;
       if (!decision || resolvedAction === 'discard') {
         discardedCount += 1;
         continue;
       }
       if (resolvedAction === 'ignore_duplicate') {
-        // Explicitly NOT a duplicate: keep existing AND persist the new item!
         approvedTxs.push({
           ...tx,
           antiDupOverride: false,
         });
-        auditNotes.push(`Confirmado distinto (não é duplicata): "${tx.description}"`);
+        auditNotes.push(`Mantido ambos (ignorar duplicata): "${tx.description}"`);
         continue;
       }
       if (resolvedAction === 'link') {
+        const existingTarget = dbRef.current.transactions.find((e) => e.id === decision.existingId);
+        const targetIsInvoice = existingTarget
+          ? looksLikeConsolidatedInvoiceTx(existingTarget)
+          : false;
+        const linkedTx: FinanceTransaction = {
+          ...tx,
+          linkedToId: decision.existingId,
+          linkedInvoiceId: targetIsInvoice ? decision.existingId : tx.linkedInvoiceId,
+          flowClassification: 'nao_saida',
+          note: tx.note
+            ? `${tx.note} · [Vinculado a ${decision.existingId} sem duplicar total]`
+            : `[Vinculado a ${decision.existingId} sem duplicar total]`,
+        };
         linkPairs.push({
           existingId: decision.existingId,
-          incoming: { ...tx, linkedToId: decision.existingId },
+          incoming: linkedTx,
         });
-        auditNotes.push(`Vinculado "${tx.description}" ao item ${decision.existingId}`);
+        linkedIncomingTxs.push(linkedTx);
+        auditNotes.push(`Vinculado "${tx.description}" ao item ${decision.existingId} (sem duplicar total)`);
         continue;
       }
       if (resolvedAction === 'save_with_reason') {
         const cleanReason = (decision.reason || '').trim();
-        if (cleanReason.length < 5) {
-          discardedCount += 1;
-          continue;
-        }
         const reasonTag = `[Anti-duplicidade: ${cleanReason}]`;
         approvedTxs.push({
           ...tx,
           antiDupOverride: true,
           note: tx.note ? `${tx.note} · ${reasonTag}` : reasonTag,
         });
-        auditNotes.push(`Salvo com motivo "${tx.description}": ${cleanReason}`);
+        auditNotes.push(`Salvo com motivo (antiDupOverride) "${tx.description}": ${cleanReason}`);
       }
     }
 
-    if (linkPairs.length > 0) {
-      setDb((prev) => {
-        const nextTransactions = prev.transactions.map((existing) => {
+    const replaceSet = new Set(
+      (batch.replaceTransactionIds || []).filter((id) => {
+        const target = dbRef.current.transactions.find((t) => t.id === id);
+        return target ? !isCycleLocked(dbRef.current, target.competencia) : false;
+      })
+    );
+
+    const hasPersistedChanges =
+      approvedTxs.length > 0 ||
+      linkedIncomingTxs.length > 0 ||
+      replaceSet.size > 0 ||
+      Boolean(batch.recurringRule);
+
+    if (hasPersistedChanges) {
+      const prev = dbRef.current;
+      let nextTransactions =
+        replaceSet.size > 0
+          ? prev.transactions.filter(
+              (item) => !(replaceSet.has(item.id) && !isCycleLocked(prev, item.competencia))
+            )
+          : [...prev.transactions];
+
+      if (linkPairs.length > 0) {
+        nextTransactions = nextTransactions.map((existing) => {
           const matchedLinks = linkPairs.filter((lp) => lp.existingId === existing.id);
           if (matchedLinks.length === 0) return existing;
           const nextLinkedIds = Array.from(
@@ -1830,7 +1961,10 @@ export default function App() {
             ])
           );
           const linkNote = matchedLinks
-            .map((lp) => `Vinculado: ${lp.incoming.description} (${formatMoney(lp.incoming.amount, false)})`)
+            .map(
+              (lp) =>
+                `Vinculado: ${lp.incoming.description} (${formatMoney(lp.incoming.amount, false)})`
+            )
             .join(' · ');
           return {
             ...existing,
@@ -1838,21 +1972,47 @@ export default function App() {
             note: existing.note ? `${existing.note} · ${linkNote}` : linkNote,
           };
         });
-        const withAudit = appendAuditLog(
-          { ...prev, transactions: nextTransactions },
-          actor,
-          'Vínculo anti-duplicidade',
-          auditNotes.slice(0, 3).join(' | ')
-        );
-        return enqueuePendingSync(withAudit, 'tx', `Vínculo (${linkPairs.length} item(ns))`);
-      });
+      }
+
+      const draftDb: LocalFinanceDB = {
+        ...prev,
+        transactions: [...nextTransactions, ...approvedTxs, ...linkedIncomingTxs],
+        recurringRules: batch.recurringRule
+          ? [...prev.recurringRules, batch.recurringRule]
+          : prev.recurringRules,
+      };
+      const cleaned = cleanupStaleCompletedInstallmentProjections(draftDb);
+      const summaryParts: string[] = [];
+      if (approvedTxs.length > 0) summaryParts.push(`${approvedTxs.length} adicionado(s)`);
+      if (linkedIncomingTxs.length > 0) {
+        summaryParts.push(`${linkedIncomingTxs.length} vinculado(s) sem duplicar total`);
+      }
+      if (discardedCount > 0) summaryParts.push(`${discardedCount} descartado(s)`);
+      if (replaceSet.size + cleaned.removedCount > 0) {
+        summaryParts.push(`${replaceSet.size + cleaned.removedCount} projeção(ões) reconciliada(s)`);
+      }
+      const auditDetail =
+        auditNotes.length > 0
+          ? `${summaryParts.join(', ')} — ${auditNotes.slice(0, 4).join(' | ')}`
+          : summaryParts.join(', ');
+
+      const committedDb = enqueuePendingSync(
+        appendAuditLog(cleaned.nextDb, actor, 'Resolução anti-duplicidade', auditDetail),
+        'tx',
+        `Anti-duplicidade: ${summaryParts.join(', ')}`
+      );
+
+      // Persist state + localStorage/IndexedDB + sync queue BEFORE closing the modal
+      dbRef.current = committedDb;
+      saveLocalDB(committedDb);
+      setDb(committedDb);
+      await Promise.resolve();
     }
 
-    if (approvedTxs.length > 0 || (batch.replaceTransactionIds && batch.replaceTransactionIds.length > 0)) {
-      handleAddTransactions(approvedTxs, batch.recurringRule, batch.replaceTransactionIds);
-    }
+    // Close modal ONLY after state and persistence are committed
+    setPendingDuplicateBatch(null);
 
-    if (approvedTxs.length === 0 && linkPairs.length === 0) {
+    if (approvedTxs.length === 0 && linkPairs.length === 0 && replaceSet.size === 0) {
       notify(
         discardedCount === 1
           ? 'Duplicado descartado. Nenhum lançamento gravado.'
@@ -1864,7 +2024,7 @@ export default function App() {
 
     const parts: string[] = [];
     if (approvedTxs.length > 0) parts.push(`${approvedTxs.length} adicionado(s) ao ciclo`);
-    if (linkPairs.length > 0) parts.push(`${linkPairs.length} vinculado(s)`);
+    if (linkPairs.length > 0) parts.push(`${linkPairs.length} vinculado(s) sem duplicar total`);
     if (discardedCount > 0) parts.push(`${discardedCount} descartado(s)`);
     notify(`Decisões aplicadas e salvas: ${parts.join(', ')}.`);
   };
@@ -4105,6 +4265,7 @@ export default function App() {
             onToggleExcludedFromMonthCost={handleToggleExcludedFromMonthCost}
             onLinkManualInvoiceMatches={handleLinkManualInvoiceMatches}
             onBeforeBatchImportSnapshot={handleCaptureSafetySnapshot}
+            onRecordInvoiceReconciliation={handleRecordInvoiceReconciliation}
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -4168,6 +4329,7 @@ export default function App() {
             onDeleteHistoricalCycle={handleDeleteHistoricalCycle}
             onRequestAddInterTransfer={handleRequestAddInterTransfer}
             onPullRecurringFixedExpenses={handlePullRecurringFixedExpenses}
+            onConfirmInvoiceAdjustment={handleConfirmInvoiceAdjustment}
             onOpenQuickCapture={(preset) => {
               setQuickCapturePreset(preset);
               setQuickCaptureMode('manual');
@@ -4365,7 +4527,7 @@ export default function App() {
         conflicts={pendingDuplicateBatch?.conflicts || []}
         hideValues={hideValues}
         onClose={() => setPendingDuplicateBatch(null)}
-        onResolve={handleResolveDuplicateBatch}
+        onResolveConflicts={handleResolveDuplicateBatch}
       />
 
       <TransferDuplicateModal

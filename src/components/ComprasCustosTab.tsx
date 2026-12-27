@@ -16,6 +16,7 @@ import {
   type CardOrProjectionEditPayload,
   type FinanceTransaction,
   type InterTransferEntry,
+  type InvoiceReconciliationRecord,
   type LocalFinanceDB,
   type MainTab,
   type OfficialPaymentFilter,
@@ -103,6 +104,7 @@ interface ComprasCustosTabProps {
   onToggleExcludedFromMonthCost?: (tx: FinanceTransaction) => void;
   onLinkManualInvoiceMatches?: (patches: ManualInvoiceLinkPatch[]) => void;
   onBeforeBatchImportSnapshot?: (reason: string) => void;
+  onRecordInvoiceReconciliation?: (rec: InvoiceReconciliationRecord) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -146,6 +148,7 @@ export function ComprasCustosTab({
   onToggleExcludedFromMonthCost,
   onLinkManualInvoiceMatches,
   onBeforeBatchImportSnapshot,
+  onRecordInvoiceReconciliation,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -503,6 +506,7 @@ export function ComprasCustosTab({
             onReconcileInvoice={onReconcileInvoice}
             onLinkManualInvoiceMatches={onLinkManualInvoiceMatches}
             onBeforeBatchImportSnapshot={onBeforeBatchImportSnapshot}
+            onRecordInvoiceReconciliation={onRecordInvoiceReconciliation}
             onDeleteTransaction={onDeleteTransaction}
             onBulkEditTransactions={onBulkEditTransactions}
             onBulkDeleteTransactions={onBulkDeleteTransactions}
