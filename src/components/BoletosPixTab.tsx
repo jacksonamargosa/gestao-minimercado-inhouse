@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowRight,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -37,12 +38,15 @@ import {
   classifyTransactionFlow,
   computeCycleBillsBreakdown,
   computeCyclePayableBreakdown,
+  computeRestockCeilingSummary,
   createBillOrPixTransactions,
   detectBillDomainException,
   findSameMonthRecurringDuplicate,
   getActiveCards,
   getCategories,
+  getDueDateAlertTier,
   getLockedCyclesForBillEdit,
+  getOriginMonthPostDatedBoletoTrails,
   getTransactionCategory,
   getTransactionOriginBadge,
   getTransactionSubcategory,
@@ -56,6 +60,7 @@ import {
   type AvulsoSubcategoryGroup,
 } from '../storage/localDb';
 import {
+  addDaysToISO,
   addMonthsToCompetencia,
   clampDateInCompetencia,
   formatCompetenciaLong,
@@ -116,6 +121,7 @@ interface BoletosPixTabProps {
     }
   ) => void;
   bulkModeSignal?: number;
+  focusDueAlertsSignal?: number;
   externalEditTx?: FinanceTransaction | null;
   onClearExternalEditTx?: () => void;
   onOpenAuditDrawer?: () => void;
@@ -149,6 +155,7 @@ export function BoletosPixTab({
   onBulkEditTransactions,
   onBulkDeleteTransactions,
   bulkModeSignal = 0,
+  focusDueAlertsSignal = 0,
   externalEditTx = null,
   onClearExternalEditTx,
   onOpenAuditDrawer,
@@ -166,10 +173,14 @@ export function BoletosPixTab({
   const monthMinDate = `${selectedCompetencia}-01`;
   const monthMaxDate = clampDateInCompetencia(selectedCompetencia, 31);
 
-  // Form State (Boletos e Pix) — dueDate ALWAYS clamped inside selectedCompetencia
+  // Form State (Boletos e Pix) — purchaseDate (history/NF) separated from dueDate (real MM/AAAA competence for Boletos)
   const [boletoPixType, setBoletoPixType] = useState<'Boleto' | 'Pix'>('Boleto');
   const [description, setDescription] = useState('');
   const [amountInput, setAmountInput] = useState('');
+  const [purchaseDate, setPurchaseDate] = useState(() => {
+    const todayDay = Number.parseInt(getTodayISO().slice(8, 10), 10) || 10;
+    return clampDateInCompetencia(selectedCompetencia, todayDay);
+  });
   const [dueDate, setDueDate] = useState(() => {
     const todayDay = Number.parseInt(getTodayISO().slice(8, 10), 10) || 10;
     return clampDateInCompetencia(selectedCompetencia, todayDay);
@@ -192,6 +203,7 @@ export function BoletosPixTab({
       desc: string;
       val: number;
       effectiveDate: string;
+      effectivePurchaseDate?: string;
     };
   } | null>(null);
 
@@ -200,17 +212,18 @@ export function BoletosPixTab({
     [description, isRecurring]
   );
 
-  // Re-clamp dueDate whenever active cycle changes (prevents posting into 27/12/2026 by mistake)
+  // Re-clamp dates whenever active cycle changes (prevents posting into 27/12/2026 by mistake)
   useEffect(() => {
+    setPurchaseDate((prev) => clampRawDateToActiveCompetencia(prev, selectedCompetencia, 10));
     setDueDate((prev) => clampRawDateToActiveCompetencia(prev, selectedCompetencia, 10));
     setDateClampWarning(null);
     setBlockFeedback(null);
   }, [selectedCompetencia]);
 
-  // Adapt quick form defaults cleanly to the active cost-form slice (Avulsos / Pix vs Recorrentes vs Adiantamento Sócio)
+  // Adapt quick form defaults cleanly to the active cost-form slice (Avulsos / Boleto / Pix vs Recorrentes vs Adiantamento Sócio)
   useEffect(() => {
     if (originFilter === 'avulsos_pix') {
-      setBoletoPixType('Pix');
+      setBoletoPixType('Boleto');
       setIsRecurring(false);
       setMarkAsPartnerAdvance(false);
     } else if (originFilter === 'recorrentes') {
@@ -221,6 +234,35 @@ export function BoletosPixTab({
       setMarkAsPartnerAdvance(true);
     }
   }, [originFilter]);
+
+  const targetCompetencia = useMemo(() => {
+    if (boletoPixType === 'Boleto' && /^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())) {
+      return dueDate.trim().slice(0, 7);
+    }
+    return selectedCompetencia;
+  }, [boletoPixType, dueDate, selectedCompetencia]);
+
+  const targetCycleLocked = useMemo(
+    () => isCycleLocked(db, targetCompetencia),
+    [db, targetCompetencia]
+  );
+
+  const targetRestockPreview = useMemo(
+    () => computeRestockCeilingSummary(db, targetCompetencia),
+    [db, targetCompetencia]
+  );
+
+  const parsedFormAmount = parseBRL(amountInput);
+  const estimatedTargetTetoHeadroom = useMemo(() => {
+    if (!targetRestockPreview.hasActiveCeiling) return null;
+    const impact = markAsPartnerAdvance ? 0 : Math.max(0, parsedFormAmount);
+    return Number((targetRestockPreview.disponivelReposicao - impact).toFixed(2));
+  }, [targetRestockPreview, markAsPartnerAdvance, parsedFormAmount]);
+
+  const originBoletoTrails = useMemo(
+    () => getOriginMonthPostDatedBoletoTrails(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
 
   const applyDescriptionAutoFill = (rawDesc: string) => {
     setDescription(rawDesc);
@@ -310,6 +352,15 @@ export function BoletosPixTab({
   const [bulkMarkPaidModalOpen, setBulkMarkPaidModalOpen] = useState(false);
   const [bulkDeleteFilterLabel, setBulkDeleteFilterLabel] = useState<string | undefined>(undefined);
   const handledBulkSignalRef = useRef<number>(bulkModeSignal);
+  const handledDueSignalRef = useRef<number>(focusDueAlertsSignal);
+
+  useEffect(() => {
+    if (focusDueAlertsSignal > handledDueSignalRef.current) {
+      handledDueSignalRef.current = focusDueAlertsSignal;
+      setSubFilter('alertas');
+      setAlertsExpanded(true);
+    }
+  }, [focusDueAlertsSignal]);
 
   useEffect(() => {
     setAlertsExpanded(false);
@@ -558,50 +609,69 @@ export function BoletosPixTab({
     desc: string;
     val: number;
     effectiveDate: string;
+    effectivePurchaseDate?: string;
     bypassDuplicateBanner?: boolean;
   }) => {
-    if (cycleLocked) {
+    const resolvedComp =
+      boletoPixType === 'Boleto' && /^\d{4}-\d{2}-\d{2}$/.test(params.effectiveDate)
+        ? params.effectiveDate.slice(0, 7)
+        : selectedCompetencia;
+
+    if (isCycleLocked(db, resolvedComp)) {
       setBlockFeedback({
         kind: 'locked',
-        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — inserção bloqueada para preservar o histórico.`,
+        message: `Ciclo ${formatCompetenciaLong(resolvedComp)} está Travado — inserção bloqueada para preservar o histórico.`,
       });
       onNotify(
-        `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado. Reabra no Fechamento para alterar.`,
+        `Ciclo ${formatCompetenciaLong(resolvedComp)} está Travado. Reabra no Fechamento para alterar.`,
         'warning'
       );
       return;
     }
 
     if (!params.bypassDuplicateBanner) {
-      const existingDup = findSameMonthRecurringDuplicate(db, selectedCompetencia, params.desc);
+      const existingDup = findSameMonthRecurringDuplicate(db, resolvedComp, params.desc);
       if (existingDup) {
         setBlockFeedback({
           kind: 'duplicate',
-          message: `Anti-duplicidade: "${existingDup.description}" (${formatMoney(existingDup.amount, hideValues)}) já existe em ${formatCompetenciaShort(selectedCompetencia)}.`,
+          message: `Anti-duplicidade: "${existingDup.description}" (${formatMoney(existingDup.amount, hideValues)}) já existe em ${formatCompetenciaShort(resolvedComp)}.`,
           existingTx: existingDup,
           pendingForcePayload: {
             desc: params.desc,
             val: params.val,
             effectiveDate: params.effectiveDate,
+            effectivePurchaseDate: params.effectivePurchaseDate,
           },
         });
         return;
       }
     }
 
-    const clampedDate = clampRawDateToActiveCompetencia(
-      params.effectiveDate,
-      selectedCompetencia,
-      10
-    );
+    const finalDueDate =
+      boletoPixType === 'Boleto' && /^\d{4}-\d{2}-\d{2}$/.test(params.effectiveDate)
+        ? params.effectiveDate
+        : clampRawDateToActiveCompetencia(params.effectiveDate, resolvedComp, 10);
+    const finalPurchaseDate =
+      boletoPixType === 'Boleto' &&
+      params.effectivePurchaseDate &&
+      /^\d{4}-\d{2}-\d{2}$/.test(params.effectivePurchaseDate)
+        ? params.effectivePurchaseDate
+        : finalDueDate;
+
     const effectiveIsRecurring =
-      isRecurring && !isPicoleSeasonalTransaction({ description: params.desc, subcategory: effectiveSubcategory, note } as FinanceTransaction);
+      isRecurring &&
+      !isPicoleSeasonalTransaction({
+        description: params.desc,
+        subcategory: effectiveSubcategory,
+        note,
+      } as FinanceTransaction);
     const created = createBillOrPixTransactions({
       description: params.desc,
       paymentMethod: boletoPixType,
       amount: params.val,
-      dueDate: clampedDate,
-      forcedCompetencia: selectedCompetencia,
+      purchaseDate: finalPurchaseDate,
+      dueDate: finalDueDate,
+      forcedCompetencia: resolvedComp,
       totalInstallments: 1,
       isRecurring: effectiveIsRecurring,
       isPartnerAdvance: markAsPartnerAdvance,
@@ -612,14 +682,17 @@ export function BoletosPixTab({
       createdBy: currentUserEmail,
     });
 
+    const isPostDatedOtherMonth = resolvedComp !== selectedCompetencia;
     onRequestAddTransactions(
       created.transactions,
       created.recurringRule,
       markAsPartnerAdvance
-        ? `Adiantamento Sócio "${params.desc}" lançado em ${formatCompetenciaShort(selectedCompetencia)} (fora do custo operacional).`
-        : isRecurring
-          ? `${boletoPixType} recorrente mensal "${params.desc}" salvo em ${formatCompetenciaShort(selectedCompetencia)}.`
-          : `${boletoPixType} "${params.desc}" lançado em ${formatCompetenciaShort(selectedCompetencia)}.`
+        ? `Adiantamento Sócio "${params.desc}" lançado em ${formatCompetenciaShort(resolvedComp)} (fora do custo operacional).`
+        : isPostDatedOtherMonth
+          ? `Boleto "${params.desc}" lançado no vencimento em ${formatCompetenciaShort(resolvedComp)} (compra ${formatISOToBR(finalPurchaseDate)} · não soma em ${formatCompetenciaShort(selectedCompetencia)}).`
+          : effectiveIsRecurring
+            ? `${boletoPixType} recorrente mensal "${params.desc}" salvo em ${formatCompetenciaShort(resolvedComp)}.`
+            : `${boletoPixType} "${params.desc}" lançado em ${formatCompetenciaShort(resolvedComp)}.`
     );
 
     setBlockFeedback(null);
@@ -638,10 +711,10 @@ export function BoletosPixTab({
 
   const handleSubmitBillOrPix = (e: FormEvent) => {
     e.preventDefault();
-    if (cycleLocked) {
+    if (targetCycleLocked) {
       setBlockFeedback({
         kind: 'locked',
-        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — inserção bloqueada para preservar o histórico.`,
+        message: `Ciclo ${formatCompetenciaLong(targetCompetencia)} está Travado — inserção bloqueada para preservar o histórico.`,
       });
       return;
     }
@@ -656,12 +729,21 @@ export function BoletosPixTab({
       return;
     }
 
-    const effectiveDate = clampRawDateToActiveCompetencia(
-      dueDate.trim() || `${selectedCompetencia}-10`,
-      selectedCompetencia,
-      10
-    );
-    commitBillCreation({ desc, val, effectiveDate, bypassDuplicateBanner: false });
+    const effectiveDate =
+      boletoPixType === 'Boleto' && /^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())
+        ? dueDate.trim()
+        : clampRawDateToActiveCompetencia(
+            dueDate.trim() || `${selectedCompetencia}-10`,
+            selectedCompetencia,
+            10
+          );
+    commitBillCreation({
+      desc,
+      val,
+      effectiveDate,
+      effectivePurchaseDate: boletoPixType === 'Boleto' ? purchaseDate : effectiveDate,
+      bypassDuplicateBanner: false,
+    });
   };
 
   // Direct 1-click "Incluir no custo" on inherited / excluded / zeroed cards
@@ -919,7 +1001,7 @@ export function BoletosPixTab({
           <div>
             <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
               {originFilter === 'avulsos_pix'
-                ? `Avulsos / Pix (Manuais & Sazonais) — ${formatCompetenciaLong(selectedCompetencia)}`
+                ? `Avulsos / Boleto / Pix (Manuais & Sazonais) — ${formatCompetenciaLong(selectedCompetencia)}`
                 : originFilter === 'recorrentes'
                   ? `Recorrentes (Séries Mensais & Zeu 2 Linhas) — ${formatCompetenciaLong(selectedCompetencia)}`
                   : originFilter === 'adiantamento_socio'
@@ -928,9 +1010,9 @@ export function BoletosPixTab({
             </p>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
               {originFilter === 'avulsos_pix'
-                ? 'Compras manuais/sazonais confirmadas (Picolé, Marmitas, Manutenção, Diversos) · exclui transferências internas (PagBank → Inter e Zeu → Inter).'
+                ? 'Compras manuais/sazonais confirmadas (Picolé a prazo, Marmitas, Manutenção, Diversos) · boletos entram na competência do vencimento.'
                 : originFilter === 'recorrentes'
-                  ? 'Apenas séries mensais fixas e o vínculo de 2 linhas repasseZeuId (comissão 20% + fixo mensal). Picolé fica em Avulsos / Pix.'
+                  ? 'Apenas séries mensais fixas e o vínculo de 2 linhas repasseZeuId (comissão 20% + fixo mensal). Picolé fica em Avulsos / Boleto / Pix.'
                   : originFilter === 'adiantamento_socio'
                     ? 'Lançamentos fora do Custo_Operacional_Saidas — deduzidos somente após o rateio 70/30 do sócio.'
                     : billsBreakdown.originSummaryText}
@@ -1099,7 +1181,7 @@ export function BoletosPixTab({
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-[#0284C7] dark:text-[#38BDF8] inline-flex items-center gap-1.5">
               <Clock className="w-4 h-4" />
-              <span>Próximos 3 dias</span>
+              <span>Próximos 5 dias (D-5/D-2)</span>
             </span>
             <span className="text-lg font-extrabold num-value text-[#0284C7] dark:text-[#38BDF8]">
               {dueAlerts.proximos3.length}
@@ -1111,12 +1193,12 @@ export function BoletosPixTab({
                   dueAlerts.proximos3.reduce((s, t) => s + t.amount, 0),
                   hideValues
                 )
-              : 'Agenda tranquila nos próximos 3 dias'}
+              : 'Agenda tranquila nos próximos 5 dias'}
           </p>
         </button>
       </section>
 
-      {/* Urgent Quick Action Strip: 1-click "Marcar como Pago" for Vencidos / Hoje / Próximos 3 dias (collapsible when > 3) */}
+      {/* Urgent Quick Action Strip: 1-click "Marcar como Pago" for Vencidos / Hoje / Próximos 5 dias (collapsible when > 3) */}
       {dueAlerts.allUrgent.length > 0 && (() => {
         const isCollapsible = dueAlerts.allUrgent.length > 3;
         const showAlertItems = !isCollapsible || alertsExpanded;
@@ -1138,7 +1220,7 @@ export function BoletosPixTab({
                     {dueAlerts.hoje.length > 0 ? `${dueAlerts.hoje.length} hoje` : ''}
                     {dueAlerts.hoje.length > 0 && dueAlerts.proximos3.length > 0 ? ' · ' : ''}
                     {dueAlerts.proximos3.length > 0
-                      ? `${dueAlerts.proximos3.length} próx. 3 dias`
+                      ? `${dueAlerts.proximos3.length} em D-5/D-2`
                       : ''}{' '}
                     · Total{' '}
                     <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
@@ -1171,19 +1253,14 @@ export function BoletosPixTab({
             {showAlertItems && (
               <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
                 {dueAlerts.allUrgent.map((tx) => {
-                  const st = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked);
-                  const label =
-                    st === 'vencido'
-                      ? 'Vencido'
-                      : st === 'hoje'
-                        ? 'Vence hoje'
-                        : 'Próximos 3 dias';
+                  const tier = getDueDateAlertTier(tx.dueDate || tx.purchaseDate, tx.checked);
                   const toneClass =
-                    st === 'vencido'
+                    tier.tier === 'vencido'
                       ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                      : st === 'hoje'
+                      : tier.tier === 'hoje'
                         ? 'text-[#B45309] dark:text-[#F59E0B]'
                         : 'text-[#0284C7] dark:text-[#38BDF8]';
+                  const label = tier.label;
                   return (
                     <div
                       key={tx.id}
@@ -1294,55 +1371,139 @@ export function BoletosPixTab({
               </div>
             </div>
 
-            {/* Valor + Data de Vencimento (Obrigatória para Boleto) */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="space-y-1">
-                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                  Valor (R$)
-                </span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  required
-                  value={amountInput}
-                  onChange={(e) => setAmountInput(e.target.value)}
-                  placeholder="R$ 0,00"
-                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
-                />
-              </label>
+            {/* Valor + Datas: para Boleto separa Data da compra (NF) de Vencimento do boleto (+15d/+20d) */}
+            {boletoPixType === 'Boleto' ? (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                      Valor (R$)
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      required
+                      value={amountInput}
+                      onChange={(e) => setAmountInput(e.target.value)}
+                      placeholder="R$ 0,00"
+                      className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                    />
+                  </label>
 
-              <label className="space-y-1">
-                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] flex items-center justify-between gap-1">
-                  <span className="inline-flex items-center gap-1">
-                    <Calendar className="w-3.5 h-3.5" />
-                    <span>Vencimento {boletoPixType === 'Boleto' ? '*' : ''}</span>
-                  </span>
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA]">
-                    Trava {formatCompetenciaShort(selectedCompetencia)}
-                  </span>
-                </span>
-                <input
-                  type="date"
-                  min={monthMinDate}
-                  max={monthMaxDate}
-                  required={boletoPixType === 'Boleto'}
-                  value={dueDate}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    const clamped = clampRawDateToActiveCompetencia(raw, selectedCompetencia, 10);
-                    if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && raw.slice(0, 7) !== selectedCompetencia) {
-                      setDateClampWarning(
-                        `Data ${formatISOToBR(raw)} está fora do ciclo ativo (${formatCompetenciaShort(selectedCompetencia)}) — ajustada para ${formatISOToBR(clamped)}.`
-                      );
-                    } else {
+                  <label className="space-y-1">
+                    <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1">
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Data da compra (NF)</span>
+                    </span>
+                    <input
+                      type="date"
+                      value={purchaseDate}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setPurchaseDate(raw);
+                        setDateClampWarning(null);
+                      }}
+                      className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                    />
+                  </label>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <label
+                      htmlFor="boleto-due-date-input"
+                      className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1"
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Vencimento do boleto *</span>
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDueDate(addDaysToISO(purchaseDate, 15));
+                          setDateClampWarning(null);
+                        }}
+                        className="min-h-[26px] px-2 rounded-md border border-[#0F766E]/35 bg-[#F0FDFA] dark:bg-[#163338] text-[11px] font-bold text-[#115E59] dark:text-[#99F6E4] hover:border-[#0F766E]"
+                        title="Somar 15 dias à data da compra"
+                      >
+                        +15d
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDueDate(addDaysToISO(purchaseDate, 20));
+                          setDateClampWarning(null);
+                        }}
+                        className="min-h-[26px] px-2 rounded-md border border-[#0F766E]/35 bg-[#F0FDFA] dark:bg-[#163338] text-[11px] font-bold text-[#115E59] dark:text-[#99F6E4] hover:border-[#0F766E]"
+                        title="Somar 20 dias à data da compra"
+                      >
+                        +20d
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    id="boleto-due-date-input"
+                    type="date"
+                    required
+                    value={dueDate}
+                    onChange={(e) => {
+                      setDueDate(e.target.value);
                       setDateClampWarning(null);
-                    }
-                    setDueDate(clamped);
-                  }}
-                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
-                />
-              </label>
-            </div>
+                    }}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Valor (R$)
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    required
+                    value={amountInput}
+                    onChange={(e) => setAmountInput(e.target.value)}
+                    placeholder="R$ 0,00"
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Data Pix</span>
+                    </span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA]">
+                      Trava {formatCompetenciaShort(selectedCompetencia)}
+                    </span>
+                  </span>
+                  <input
+                    type="date"
+                    min={monthMinDate}
+                    max={monthMaxDate}
+                    value={dueDate}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const clamped = clampRawDateToActiveCompetencia(raw, selectedCompetencia, 10);
+                      if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && raw.slice(0, 7) !== selectedCompetencia) {
+                        setDateClampWarning(
+                          `Data ${formatISOToBR(raw)} está fora do ciclo ativo (${formatCompetenciaShort(selectedCompetencia)}) — ajustada para ${formatISOToBR(clamped)}.`
+                        );
+                      } else {
+                        setDateClampWarning(null);
+                      }
+                      setDueDate(clamped);
+                    }}
+                    className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                </label>
+              </div>
+            )}
 
             {dateClampWarning && (
               <div
@@ -1458,19 +1619,57 @@ export function BoletosPixTab({
               </div>
             )}
 
+            {/* 1-line destination cycle & Teto headroom preview before saving */}
+            <div
+              className={`rounded-xl border px-3 py-2 text-[11px] font-semibold flex flex-wrap items-center justify-between gap-1.5 ${
+                targetCycleLocked
+                  ? 'border-[#B45309]/40 bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D]'
+                  : targetCompetencia !== selectedCompetencia
+                    ? 'border-[#0F766E]/35 bg-[#F0FDFA] dark:bg-[#163338] text-[#115E59] dark:text-[#CCFBF1]'
+                    : 'border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#334155] dark:text-[#CBD5E1]'
+              }`}
+            >
+              <span>
+                Impactará o ciclo: <strong>{formatCompetenciaShort(targetCompetencia)}</strong>
+                {targetCompetencia !== selectedCompetencia
+                  ? ` (não soma em ${formatCompetenciaShort(selectedCompetencia)})`
+                  : ''}
+              </span>
+              <span className="num-value">
+                {targetCycleLocked ? (
+                  'Ciclo Travado'
+                ) : estimatedTargetTetoHeadroom !== null ? (
+                  <>
+                    Folga est. do Teto:{' '}
+                    <strong
+                      className={
+                        estimatedTargetTetoHeadroom < 0
+                          ? 'text-[#B91C1C] dark:text-[#F87171]'
+                          : 'text-[#047857] dark:text-[#34D399]'
+                      }
+                    >
+                      {formatMoney(estimatedTargetTetoHeadroom, hideValues)}
+                    </strong>
+                  </>
+                ) : (
+                  'Teto: aguardando checkpoint'
+                )}
+              </span>
+            </div>
+
             <button
               type="submit"
               className={`w-full min-h-[48px] px-4 rounded-xl text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors ${
-                cycleLocked
+                targetCycleLocked
                   ? 'bg-[#94A3B8] dark:bg-[#334155] cursor-not-allowed'
                   : 'bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6]'
               }`}
             >
-              {cycleLocked ? <Lock className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+              {targetCycleLocked ? <Lock className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
               <span>
-                {cycleLocked
-                  ? `Ciclo Travado (${formatCompetenciaShort(selectedCompetencia)})`
-                  : `Salvar ${boletoPixType} em ${formatCompetenciaShort(selectedCompetencia)}`}
+                {targetCycleLocked
+                  ? `Ciclo Travado (${formatCompetenciaShort(targetCompetencia)})`
+                  : `Salvar ${boletoPixType} em ${formatCompetenciaShort(targetCompetencia)}`}
               </span>
             </button>
           </form>
@@ -1481,7 +1680,7 @@ export function BoletosPixTab({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
               {originFilter === 'avulsos_pix'
-                ? `Avulsos / Pix (${filteredBills.length})`
+                ? `Avulsos / Boleto / Pix (${filteredBills.length})`
                 : originFilter === 'recorrentes'
                   ? `Recorrentes (${filteredBills.length})`
                   : originFilter === 'adiantamento_socio'
@@ -1690,37 +1889,38 @@ export function BoletosPixTab({
           ) : (
             <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044]">
               {filteredBills.map((tx) => {
-                const st = classifyDueDateStatus(tx.dueDate || tx.purchaseDate, tx.checked);
+                const dueTier = getDueDateAlertTier(tx.dueDate || tx.purchaseDate, tx.checked);
                 const flowClass = classifyTransactionFlow(tx, selectedCompetencia);
                 const isSelected = selectedIds.has(tx.id);
                 const statusText =
-                  st === 'pago'
+                  dueTier.tier === 'pago'
                     ? 'Pago'
                     : flowClass.isNaoSaida
                       ? 'Não saída'
-                      : st === 'vencido'
+                      : dueTier.tier === 'vencido'
                         ? cycleLocked
                           ? 'Histórico / Travado'
-                          : 'Vencido'
-                        : st === 'hoje'
-                          ? 'Vence hoje'
-                          : st === 'proximos_3_dias'
-                            ? 'Vence em até 3 dias'
-                            : 'Em aberto';
+                          : dueTier.label
+                        : dueTier.isDueSoonOrOverdue
+                          ? dueTier.label
+                          : 'Em aberto';
                 const statusClass =
-                  st === 'pago'
+                  dueTier.tier === 'pago'
                     ? 'text-[#047857] dark:text-[#10B981]'
                     : flowClass.isNaoSaida
                       ? 'text-[#64748B] dark:text-[#94A3B8]'
-                      : st === 'vencido'
+                      : dueTier.tier === 'vencido'
                         ? cycleLocked
                           ? 'text-[#64748B] dark:text-[#94A3B8]'
                           : 'text-[#B91C1C] dark:text-[#EF4444]'
-                        : st === 'hoje'
+                        : dueTier.tier === 'hoje'
                           ? 'text-[#B45309] dark:text-[#F59E0B]'
-                          : st === 'proximos_3_dias'
+                          : dueTier.severity === 'soft'
                             ? 'text-[#0284C7] dark:text-[#38BDF8]'
                             : 'text-[#475569] dark:text-[#94A3B8]';
+                const hasSeparatePurchaseDate = Boolean(
+                  tx.purchaseDate && tx.dueDate && tx.purchaseDate !== tx.dueDate
+                );
 
                 return (
                   <div
@@ -1761,6 +1961,19 @@ export function BoletosPixTab({
                           >
                             {getTransactionOriginBadge(tx)}
                           </span>
+                          {!cycleLocked && !flowClass.isNaoSaida && dueTier.isDueSoonOrOverdue && (
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                                dueTier.severity === 'highlight'
+                                  ? dueTier.tier === 'vencido'
+                                    ? 'bg-[#FEE2E2] dark:bg-[#EF4444]/20 text-[#B91C1C] dark:text-[#FCA5A5]'
+                                    : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D]'
+                                  : 'bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC]'
+                              }`}
+                            >
+                              {dueTier.label}
+                            </span>
+                          )}
                           {tx.projectedStatus === 'Previsto' && !tx.checked && (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]">
                               Projetado
@@ -1784,8 +1997,10 @@ export function BoletosPixTab({
                         <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] truncate">
                           {tx.boletoPixType || tx.paymentMethod}
                           {tx.isRecurring ? ' · Recorrente' : ''} ·{' '}
-                          {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
-                          <span className={`font-bold ${statusClass}`}>{statusText}</span> ·{' '}
+                          {hasSeparatePurchaseDate
+                            ? `Compra ${formatISOToBR(tx.purchaseDate)} · Venc. ${formatISOToBR(tx.dueDate || tx.purchaseDate)}`
+                            : formatISOToBR(tx.dueDate || tx.purchaseDate)}{' '}
+                          · <span className={`font-bold ${statusClass}`}>{statusText}</span> ·{' '}
                           {getTransactionCategory(tx)} / {getTransactionSubcategory(tx)}
                           {tx.note ? ` · ${tx.note}` : ''}
                         </p>
@@ -1900,6 +2115,46 @@ export function BoletosPixTab({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Discreet Non-Summing Origin Trail for Post-Dated Boletos maturing in another month */}
+          {originBoletoTrails.length > 0 && (
+            <div className="pt-2 border-t border-dashed border-[#CBD5E1] dark:border-[#334155] space-y-1.5">
+              <p className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                Rastro informativo · Compras a prazo em {formatCompetenciaShort(selectedCompetencia)}{' '}
+                com vencimento em outro ciclo (não somam neste mês):
+              </p>
+              <div className="space-y-1">
+                {originBoletoTrails.map((trail) => (
+                  <div
+                    key={trail.id}
+                    className="rounded-xl border border-dashed border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17]/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-semibold text-[#334155] dark:text-[#CBD5E1]">
+                        {trail.description}
+                      </span>{' '}
+                      <span className="text-[#64748B] dark:text-[#94A3B8]">
+                        · Compra {formatISOToBR(trail.purchaseDate)} → Venc.{' '}
+                        {formatISOToBR(trail.dueDate || trail.purchaseDate)} (
+                        {formatCompetenciaShort(trail.competencia)}) ·{' '}
+                        <strong className="num-value">
+                          {formatMoney(trail.amount, hideValues)}
+                        </strong>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onChangeCompetencia(trail.competencia)}
+                      className="text-[11px] font-bold text-[#0F766E] dark:text-[#2DD4BF] hover:underline inline-flex items-center gap-1 shrink-0"
+                    >
+                      <span>Ver em {formatCompetenciaShort(trail.competencia)}</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </section>

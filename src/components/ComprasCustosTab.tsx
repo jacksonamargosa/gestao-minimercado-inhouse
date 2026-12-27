@@ -36,6 +36,7 @@ import {
   computeRestockCeilingSummary,
   createBillOrPixTransactions,
   getCategories,
+  getOriginMonthPostDatedBoletoTrails,
   getTransactionCategory,
   getTransactionOriginBadge,
   getTransactionSubcategory,
@@ -126,6 +127,7 @@ interface ComprasCustosTabProps {
   onOpenAuditDrawer?: () => void;
   onOpenProjectionInFechamento?: () => void;
   onOpenInvoiceConference?: (cardName?: string) => void;
+  focusDueAlertsSignal?: number;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -206,6 +208,7 @@ export function ComprasCustosTab({
   onOpenAuditDrawer,
   onOpenProjectionInFechamento,
   onOpenInvoiceConference,
+  focusDueAlertsSignal = 0,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -225,6 +228,14 @@ export function ComprasCustosTab({
     message: string;
     existingTx?: FinanceTransaction;
   } | null>(null);
+
+  useEffect(() => {
+    if (focusDueAlertsSignal > 0 && isMaster) {
+      setCostForm('todos');
+      setOriginFilter('todos');
+      onChangePaymentFilter('Todos');
+    }
+  }, [focusDueAlertsSignal, isMaster]);
 
   const categories = useMemo(() => getCategories(db), [db]);
 
@@ -275,7 +286,12 @@ export function ComprasCustosTab({
     [db, selectedCompetencia, isMaster]
   );
 
-  // Split preview items cleanly into Recorrentes vs Avulsos / Pix for the "Todos" overview
+  const originBoletoTrails = useMemo(
+    () => (isMaster ? getOriginMonthPostDatedBoletoTrails(db, selectedCompetencia) : []),
+    [db, selectedCompetencia, isMaster]
+  );
+
+  // Split preview items cleanly into Recorrentes vs Avulsos / Boleto / Pix for the "Todos" overview
   const { recurringPreviewItems, avulsoPreviewItems } = useMemo(() => {
     if (!billsBreakdown) {
       return { recurringPreviewItems: [], avulsoPreviewItems: [] };
@@ -476,7 +492,7 @@ export function ComprasCustosTab({
     },
     {
       id: 'avulsos_pix',
-      label: 'Avulsos / Pix',
+      label: 'Avulsos / Boleto / Pix',
       count: payableBreakdown?.avulsosPix.count,
       masterOnly: true,
     },
@@ -852,6 +868,7 @@ export function ComprasCustosTab({
           onBulkEditTransactions={onBulkEditTransactions}
           onBulkDeleteTransactions={onBulkDeleteTransactions}
           bulkModeSignal={bulkModeSignal}
+          focusDueAlertsSignal={focusDueAlertsSignal}
           externalEditTx={pendingEditBillTx}
           onClearExternalEditTx={() => setPendingEditBillTx(null)}
           onOpenAuditDrawer={onOpenAuditDrawer}
@@ -893,12 +910,52 @@ export function ComprasCustosTab({
             onOpenBillForEdit={isMaster ? handleOpenExistingBillForEdit : undefined}
             includeAllTypesInTodos={isMaster && costForm === 'todos' && effectiveFilter === 'Todos'}
             bulkModeSignal={bulkModeSignal}
+            focusDueAlertsSignal={focusDueAlertsSignal}
             onNavigateTab={onNavigateTab}
             onNotify={onNotify}
             openImportSignal={openImportSignal}
           />
 
-          {/* Compact Split Overview inside "Todos": Recorrentes (Séries + Zeu) & Avulsos / Pix */}
+          {/* Discreet Non-Summing Origin Trail for Post-Dated Boletos purchased in this cycle */}
+          {isMaster && originBoletoTrails.length > 0 && (
+            <section
+              aria-label="Rastro de compras a prazo com vencimento futuro"
+              className="rounded-2xl border border-dashed border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F172A]/60 px-4 py-3 space-y-1.5"
+            >
+              <p className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                Rastro informativo · Compras em {formatCompetenciaShort(selectedCompetencia)} com
+                boleto vencendo em outro mês (não somam neste ciclo):
+              </p>
+              <div className="space-y-1">
+                {originBoletoTrails.map((trail) => (
+                  <div
+                    key={trail.id}
+                    className="flex flex-wrap items-center justify-between gap-2 text-xs py-1"
+                  >
+                    <span className="text-[#334155] dark:text-[#CBD5E1] min-w-0">
+                      <strong className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                        {trail.description}
+                      </strong>{' '}
+                      · Compra {formatISOToBR(trail.purchaseDate)} → Venc.{' '}
+                      {formatISOToBR(trail.dueDate || trail.purchaseDate)} (
+                      {formatCompetenciaShort(trail.competencia)}) ·{' '}
+                      <strong className="num-value">{formatMoney(trail.amount, hideValues)}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeCompetencia(trail.competencia)}
+                      className="text-[11px] font-bold text-[#0F766E] dark:text-[#2DD4BF] hover:underline inline-flex items-center gap-1 shrink-0"
+                    >
+                      <span>Ver em {formatCompetenciaShort(trail.competencia)}</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Compact Split Overview inside "Todos": Recorrentes (Séries + Zeu) & Avulsos / Boleto / Pix */}
           {isMaster && costForm === 'todos' && billsBreakdown && payableBreakdown && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Recorrentes Preview */}
@@ -999,21 +1056,21 @@ export function ComprasCustosTab({
                 )}
               </section>
 
-              {/* Avulsos / Pix Preview */}
+              {/* Avulsos / Boleto / Pix Preview */}
               <section className="bg-white dark:bg-[#1E293B] border border-[#0F766E]/25 dark:border-[#2A384C] rounded-2xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
                       <span className="w-2.5 h-2.5 rounded-full bg-[#0F766E] dark:bg-[#2DD4BF] shrink-0" />
                       <span>
-                        Avulsos / Pix ({avulsoPreviewItems.length}) ·{' '}
+                        Avulsos / Boleto / Pix ({avulsoPreviewItems.length}) ·{' '}
                         <span className="num-value">
                           {formatMoney(payableBreakdown.avulsosPix.total, hideValues)}
                         </span>
                       </span>
                     </h2>
                     <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                      Compras manuais / sazonais (Picolé, Marmitas, Manutenção, Diversos)
+                      Compras manuais / sazonais e boletos a prazo (Picolé, Marmitas, Manutenção, Diversos)
                     </p>
                   </div>
                   <button
@@ -1022,7 +1079,7 @@ export function ComprasCustosTab({
                     className="min-h-[34px] px-3 rounded-xl bg-[#F0FDFA] dark:bg-[#163338] text-[#115E59] dark:text-[#99F6E4] border border-[#0F766E]/30 text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
                   >
                     <Receipt className="w-3.5 h-3.5" />
-                    <span>Abrir Avulsos / Pix</span>
+                    <span>Abrir Avulsos / Boleto / Pix</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>

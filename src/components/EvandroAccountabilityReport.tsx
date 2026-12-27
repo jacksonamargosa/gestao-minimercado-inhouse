@@ -14,6 +14,7 @@ import {
   addMonthsToCompetencia,
   formatBRL,
   formatCompetenciaLong,
+  formatCompetenciaMMYYYY,
   formatISOToBR,
   formatMoney,
 } from '../utils/format';
@@ -40,6 +41,9 @@ export function EvandroAccountabilityReport({
   const [copied, setCopied] = useState(false);
   const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
 
+  const reportTitle = `Relatório Fechamento Palm Ville — ${formatCompetenciaMMYYYY(snapshot.competencia)}`;
+  const isPreview = snapshot.status !== 'Consolidado';
+  const statusBadgeText = isPreview ? 'PRÉVIA' : 'Consolidado';
   const hasProfit = snapshot.netProfit > 0;
   const salesRefComp =
     snapshot.salesCompetencia || addMonthsToCompetencia(snapshot.competencia, -1);
@@ -91,17 +95,17 @@ export function EvandroAccountabilityReport({
           <div className="space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-                <FileText className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6]" />
-                <span>Prestação de Contas — Evandro</span>
+                <FileText className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+                <span>{reportTitle}</span>
               </h2>
               <span
-                className={`text-xs font-bold ${
-                  snapshot.status === 'Consolidado'
-                    ? 'text-[#047857] dark:text-[#10B981]'
-                    : 'text-[#B45309] dark:text-[#F59E0B]'
+                className={`text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border ${
+                  !isPreview
+                    ? 'border-[#047857]/35 bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
+                    : 'border-[#B45309]/40 bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]'
                 }`}
               >
-                · {snapshot.status}
+                {statusBadgeText}
               </span>
             </div>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
@@ -134,7 +138,7 @@ export function EvandroAccountabilityReport({
               type="button"
               onClick={() => {
                 onSaveSnapshot(snapshot);
-                onNotify('Snapshot da Prestação de Contas salvo no histórico e backup.');
+                onNotify('Snapshot do Relatório Fechamento Palm Ville salvo no histórico e backup.');
               }}
               className="min-h-[44px] px-3 rounded-xl border border-[#E2E8F0] dark:border-[#243044] text-xs font-semibold text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] inline-flex items-center gap-1.5"
               title="Salvar snapshot do relatório"
@@ -406,7 +410,7 @@ export function EvandroAccountabilityReport({
           className="evandro-print-overlay fixed inset-0 z-[80] flex items-center justify-center p-0 sm:p-6 bg-black/70 backdrop-blur-xs overflow-y-auto"
           role="dialog"
           aria-modal="true"
-          aria-label="Prévia A4 — Prestação de Contas Evandro"
+          aria-label={`Prévia A4 — ${reportTitle}`}
           onClick={() => setPdfPreviewOpen(false)}
         >
           <div
@@ -417,7 +421,7 @@ export function EvandroAccountabilityReport({
             <div className="print:hidden px-5 py-3.5 bg-[#0F172A] text-white flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-sm font-bold truncate">
-                  Prévia Executiva A4 — Prestação de Contas ({snapshot.status})
+                  {reportTitle} ({statusBadgeText})
                 </p>
                 <p className="text-[11px] text-slate-300">
                   Use "Salvar como PDF" na janela de impressão do navegador
@@ -460,7 +464,7 @@ export function EvandroAccountabilityReport({
                     Minimercado InHouse · Palm Ville
                   </p>
                   <h1 className="text-xl font-extrabold text-[#0F172A] mt-0.5">
-                    Relatório de Prestação de Contas — Evandro
+                    {reportTitle}
                   </h1>
                   <p className="text-xs text-[#475569] mt-1">
                     Ciclo de referência: <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>{' '}
@@ -470,12 +474,12 @@ export function EvandroAccountabilityReport({
                 <div className="text-right shrink-0">
                   <span
                     className={`inline-block px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wider border ${
-                      snapshot.status === 'Consolidado'
+                      !isPreview
                         ? 'border-[#047857] text-[#047857] bg-[#ECFDF5]'
                         : 'border-[#B45309] text-[#B45309] bg-[#FFFBEB]'
                     }`}
                   >
-                    {snapshot.status}
+                    {statusBadgeText}
                   </span>
                 </div>
               </div>

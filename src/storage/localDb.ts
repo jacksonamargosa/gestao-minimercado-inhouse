@@ -52,6 +52,7 @@ import {
   clampDateInCompetencia,
   formatBRL,
   formatCompetenciaLong,
+  formatCompetenciaMMYYYY,
   formatCompetenciaShort,
   formatISOToBR,
   generateId,
@@ -1691,6 +1692,7 @@ export function createBillOrPixTransactions(params: {
   paymentMethod: BillPaymentMethod;
   amount: number;
   dueDate: string;
+  purchaseDate?: string;
   totalInstallments: number;
   isRecurring: boolean;
   category?: ExpenseCategory;
@@ -1708,6 +1710,9 @@ export function createBillOrPixTransactions(params: {
   const normalizedDesc = normalizeLeneToZeuText(params.description.trim());
   const cleanDescription = normalizedDesc.normalized || params.description.trim();
   const normalizedDate = normalizeToISODate(params.dueDate) || getTodayISO();
+  const normalizedPurchaseDate = params.purchaseDate
+    ? normalizeToISODate(params.purchaseDate)
+    : '';
   const rawDay = Number.parseInt(normalizedDate.slice(8, 10), 10) || 10;
   const startCompetencia =
     params.forcedCompetencia && /^\d{4}-\d{2}$/.test(params.forcedCompetencia)
@@ -1751,7 +1756,7 @@ export function createBillOrPixTransactions(params: {
       description: rule.description,
       originalDescriptionAudit: normalizedDesc.originalAudit,
       note: params.note?.trim() || undefined,
-      purchaseDate: txDate,
+      purchaseDate: normalizedPurchaseDate || txDate,
       competencia: startCompetencia,
       amount: rule.amount,
       paidAmount: 0,
@@ -1792,7 +1797,10 @@ export function createBillOrPixTransactions(params: {
   const transactions: FinanceTransaction[] = Array.from({ length: count }, (_, idx) => {
     const installmentNumber = idx + 1;
     const competencia = addMonthsToCompetencia(startCompetencia, idx);
-    const txDate = clampDateInCompetencia(competencia, dayOfMonth);
+    const txDate =
+      idx === 0 && normalizedDate.slice(0, 7) === competencia
+        ? normalizedDate
+        : clampDateInCompetencia(competencia, dayOfMonth);
     return {
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
@@ -1807,7 +1815,7 @@ export function createBillOrPixTransactions(params: {
       description: cleanDescription,
       originalDescriptionAudit: normalizedDesc.originalAudit,
       note: params.note?.trim() || undefined,
-      purchaseDate: txDate,
+      purchaseDate: normalizedPurchaseDate || txDate,
       competencia,
       amount: eachAmount,
       paidAmount: 0,
@@ -4397,8 +4405,8 @@ export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'w
   const pwaEntry = snap.pwaInhouseEntry || 0;
 
   const lines: string[] = [
-    `📊 *Prestação de Contas — InHouse Palm Ville*`,
-    `🗓️ Ciclo de Caixa/Pagamentos: *${periodTitle}* (${snap.status})`,
+    `📊 *Relatório Fechamento Palm Ville — ${formatCompetenciaMMYYYY(snap.competencia)}*`,
+    `🗓️ Ciclo de Caixa/Pagamentos: *${periodTitle}* (${snap.status === 'Consolidado' ? 'Consolidado' : 'PRÉVIA'})`,
     `📌 *Referência / Defasagem:* Venda bruta, Retenção e Entradas refletem as vendas de *${salesPeriodTitle}* (repasse do mês anterior entrando no caixa de ${periodTitle}).`,
     `📅 Emissão: ${emittedBR}`,
     ``,
@@ -4806,9 +4814,9 @@ export function computeRestockCeilingSummary(
  * Classifies due dates for Boletos e Pix:
  * - 'pago' if already checked
  * - 'vencido' if dueDate < today
- * - 'hoje' if dueDate === today
- * - 'proximos_3_dias' if dueDate is 1..3 days ahead
- * - 'futuro' if > 3 days ahead
+ * - 'hoje' if dueDate === today (D-0)
+ * - 'proximos_3_dias' if dueDate is 1..5 days ahead (D-5 / D-2 soft alert window)
+ * - 'futuro' if > 5 days ahead
  */
 export function classifyDueDateStatus(
   dueDateISO?: string,
@@ -4827,8 +4835,98 @@ export function classifyDueDateStatus(
 
   if (diffDays < 0) return 'vencido';
   if (diffDays === 0) return 'hoje';
-  if (diffDays <= 3) return 'proximos_3_dias';
+  if (diffDays <= 5) return 'proximos_3_dias';
   return 'futuro';
+}
+
+export interface DueDateAlertTierResult {
+  tier: 'pago' | 'vencido' | 'hoje' | 'd2' | 'd5' | 'futuro' | 'sem_vencimento';
+  diffDays: number | null;
+  label: string;
+  isDueSoonOrOverdue: boolean;
+  severity: 'none' | 'soft' | 'highlight';
+}
+
+/**
+ * Granular due-date alert helper for open boletos/bills:
+ * - D-5 / D-2 => soft visual alert
+ * - D-0 / Vencido => highlight visual alert
+ */
+export function getDueDateAlertTier(
+  dueDateISO?: string,
+  checked?: boolean,
+  todayISO = getTodayISO()
+): DueDateAlertTierResult {
+  if (checked) {
+    return {
+      tier: 'pago',
+      diffDays: null,
+      label: 'Pago',
+      isDueSoonOrOverdue: false,
+      severity: 'none',
+    };
+  }
+  const norm = normalizeToISODate(dueDateISO);
+  const mDue = /^(\d{4})-(\d{2})-(\d{2})$/.exec(norm);
+  const mToday = /^(\d{4})-(\d{2})-(\d{2})$/.exec(todayISO);
+  if (!mDue || !mToday) {
+    return {
+      tier: 'sem_vencimento',
+      diffDays: null,
+      label: 'Sem vencimento',
+      isDueSoonOrOverdue: false,
+      severity: 'none',
+    };
+  }
+
+  const tDue = Date.UTC(Number(mDue[1]), Number(mDue[2]) - 1, Number(mDue[3]));
+  const tToday = Date.UTC(Number(mToday[1]), Number(mToday[2]) - 1, Number(mToday[3]));
+  const diffDays = Math.round((tDue - tToday) / 86400000);
+
+  if (diffDays < 0) {
+    const overdueDays = Math.abs(diffDays);
+    return {
+      tier: 'vencido',
+      diffDays,
+      label: overdueDays === 1 ? 'Vencido há 1d' : `Vencido há ${overdueDays}d`,
+      isDueSoonOrOverdue: true,
+      severity: 'highlight',
+    };
+  }
+  if (diffDays === 0) {
+    return {
+      tier: 'hoje',
+      diffDays: 0,
+      label: 'Vence hoje',
+      isDueSoonOrOverdue: true,
+      severity: 'highlight',
+    };
+  }
+  if (diffDays <= 2) {
+    return {
+      tier: 'd2',
+      diffDays,
+      label: diffDays === 1 ? 'Vence amanhã (D-1)' : `Vence em ${diffDays}d (D-${diffDays})`,
+      isDueSoonOrOverdue: true,
+      severity: 'soft',
+    };
+  }
+  if (diffDays <= 5) {
+    return {
+      tier: 'd5',
+      diffDays,
+      label: `Vence em ${diffDays}d (D-${diffDays})`,
+      isDueSoonOrOverdue: true,
+      severity: 'soft',
+    };
+  }
+  return {
+    tier: 'futuro',
+    diffDays,
+    label: 'Em aberto',
+    isDueSoonOrOverdue: false,
+    severity: 'none',
+  };
 }
 
 export function getPaymentChannelLabel(tx: Pick<FinanceTransaction, 'kind' | 'cardName' | 'paymentMethod' | 'boletoPixType'>): string {
@@ -7741,7 +7839,7 @@ export function computeCyclePayableBreakdown(
     },
     avulsosPix: {
       key: 'avulsos_pix',
-      label: 'Avulsos / Pix',
+      label: 'Avulsos / Boleto / Pix',
       total: safeAvulsos,
       count: avulsosItems.length,
       pct: pctOf(safeAvulsos),
@@ -7755,6 +7853,27 @@ export function computeCyclePayableBreakdown(
         ? Number(histRec.totalCompromissos.toFixed(2))
         : null,
   };
+}
+
+/**
+ * Returns discreet non-summing trails of post-dated Boletos purchased in `competencia`
+ * whose dueDate / real competence lands in another month (e.g., Picolé bought in Nov
+ * with +20d boleto maturing in Dez). Never summed in the origin month totals.
+ */
+export function getOriginMonthPostDatedBoletoTrails(
+  db: LocalFinanceDB,
+  competencia: string
+): FinanceTransaction[] {
+  return (db.transactions || [])
+    .filter((tx) => {
+      if (tx.kind === 'cartao' || Boolean(tx.cardName)) return false;
+      if (tx.excludedFromMonthCost) return false;
+      if (isInternalTransferMirrorTransaction(tx)) return false;
+      const pDate = normalizeToISODate(tx.purchaseDate);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(pDate)) return false;
+      return pDate.slice(0, 7) === competencia && tx.competencia !== competencia;
+    })
+    .sort((a, b) => (a.purchaseDate || '').localeCompare(b.purchaseDate || ''));
 }
 
 

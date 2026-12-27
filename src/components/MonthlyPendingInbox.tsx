@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import {
   ArrowRight,
+  CalendarClock,
   CheckCheck,
   CreditCard,
   Inbox,
@@ -13,8 +14,8 @@ import type {
   OfficialPaymentFilter,
 } from '../types/finance';
 import {
-  classifyDueDateStatus,
   classifyTransactionFlow,
+  getDueDateAlertTier,
   getEffectiveTransactionsForCompetencia,
   getInterTransfersForCompetencia,
   isCycleLocked,
@@ -32,6 +33,7 @@ interface MonthlyPendingInboxProps {
   onConfirmInterTransfer: (transferId: string) => void;
   onNavigate: (tab: MainTab, paymentFilter?: OfficialPaymentFilter) => void;
   onOpenInvoiceConference?: () => void;
+  onFilterDueBoletos?: () => void;
 }
 
 export function MonthlyPendingInbox({
@@ -41,6 +43,7 @@ export function MonthlyPendingInbox({
   onConfirmInterTransfer,
   onNavigate,
   onOpenInvoiceConference,
+  onFilterDueBoletos,
 }: MonthlyPendingInboxProps) {
   const locked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
@@ -53,7 +56,9 @@ export function MonthlyPendingInbox({
         pendingTransfers: [],
         pendingTransfersTotal: 0,
         openBillsCount: 0,
-        overdueBillsCount: 0,
+        overdueOrTodayBillsCount: 0,
+        dueSoonBillsCount: 0,
+        dueAlertTotal: 0,
         openBillsTotal: 0,
         unverifiedCardsCount: 0,
         unverifiedCardItemsCount: 0,
@@ -81,7 +86,9 @@ export function MonthlyPendingInbox({
     );
 
     let openBillsCount = 0;
-    let overdueBillsCount = 0;
+    let overdueOrTodayBillsCount = 0;
+    let dueSoonBillsCount = 0;
+    let dueAlertTotal = 0;
     let openBillsTotal = 0;
 
     const unverifiedCards = new Set<string>();
@@ -98,8 +105,13 @@ export function MonthlyPendingInbox({
       } else {
         openBillsCount += 1;
         openBillsTotal += tx.amount;
-        if (classifyDueDateStatus(tx.dueDate || tx.purchaseDate, false, today) === 'vencido') {
-          overdueBillsCount += 1;
+        const dueTier = getDueDateAlertTier(tx.dueDate || tx.purchaseDate, false, today);
+        if (dueTier.tier === 'vencido' || dueTier.tier === 'hoje') {
+          overdueOrTodayBillsCount += 1;
+          dueAlertTotal += tx.amount;
+        } else if (dueTier.tier === 'd2' || dueTier.tier === 'd5') {
+          dueSoonBillsCount += 1;
+          dueAlertTotal += tx.amount;
         }
       }
     }
@@ -113,7 +125,9 @@ export function MonthlyPendingInbox({
       pendingTransfers,
       pendingTransfersTotal,
       openBillsCount,
-      overdueBillsCount,
+      overdueOrTodayBillsCount,
+      dueSoonBillsCount,
+      dueAlertTotal: Number(dueAlertTotal.toFixed(2)),
       openBillsTotal: Number(openBillsTotal.toFixed(2)),
       unverifiedCardsCount: unverifiedCards.size,
       unverifiedCardItemsCount,
@@ -125,6 +139,8 @@ export function MonthlyPendingInbox({
   if (locked || summary.totalPendingBuckets === 0) {
     return null;
   }
+
+  const totalDueAlertCount = summary.overdueOrTodayBillsCount + summary.dueSoonBillsCount;
 
   const handleConfirmAllPendingTransfers = () => {
     for (const trf of summary.pendingTransfers) {
@@ -157,19 +173,38 @@ export function MonthlyPendingInbox({
           </span>
         )}
 
-        {summary.openBillsCount > 0 && (
+        {totalDueAlertCount > 0 && (
           <span
-            className={`inline-flex items-center gap-1 font-semibold ${
-              summary.overdueBillsCount > 0
-                ? 'text-[#B91C1C] dark:text-[#F87171]'
-                : 'text-[#334155] dark:text-[#CBD5E1]'
+            className={`inline-flex items-center gap-1 font-bold px-2 py-0.5 rounded-lg border ${
+              summary.overdueOrTodayBillsCount > 0
+                ? 'bg-[#FEE2E2]/70 dark:bg-[#EF4444]/15 border-[#B91C1C]/35 text-[#B91C1C] dark:text-[#FCA5A5]'
+                : 'bg-[#E0F2FE]/70 dark:bg-[#0284C7]/15 border-[#0284C7]/35 text-[#0369A1] dark:text-[#7DD3FC]'
             }`}
           >
+            <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {summary.overdueOrTodayBillsCount > 0
+                ? `${summary.overdueOrTodayBillsCount} venc./hoje`
+                : ''}
+              {summary.overdueOrTodayBillsCount > 0 && summary.dueSoonBillsCount > 0 ? ' · ' : ''}
+              {summary.dueSoonBillsCount > 0
+                ? `${summary.dueSoonBillsCount} a vencer (D-5)`
+                : ''}{' '}
+              (
+              <strong className="num-value">
+                {formatMoney(summary.dueAlertTotal, hideValues)}
+              </strong>
+              )
+            </span>
+          </span>
+        )}
+
+        {summary.openBillsCount > 0 && (
+          <span className="inline-flex items-center gap-1 font-semibold text-[#334155] dark:text-[#CBD5E1]">
             <Receipt className="w-3.5 h-3.5 shrink-0" />
             <span>
               {summary.openBillsCount}{' '}
-              {summary.openBillsCount === 1 ? 'conta em aberto' : 'contas em aberto'}
-              {summary.overdueBillsCount > 0 ? ` (${summary.overdueBillsCount} venc.)` : ''} (
+              {summary.openBillsCount === 1 ? 'conta em aberto' : 'contas em aberto'} (
               <strong className="num-value">
                 {formatMoney(summary.openBillsTotal, hideValues)}
               </strong>
@@ -210,7 +245,28 @@ export function MonthlyPendingInbox({
           </button>
         )}
 
-        {summary.openBillsCount > 0 && (
+        {totalDueAlertCount > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              if (onFilterDueBoletos) {
+                onFilterDueBoletos();
+              } else {
+                onNavigate('compras_custos', 'Boletos e Pix');
+              }
+            }}
+            className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+              summary.overdueOrTodayBillsCount > 0
+                ? 'border-[#B91C1C]/40 bg-[#FEE2E2]/65 dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] hover:border-[#B91C1C]'
+                : 'border-[#0284C7]/40 bg-[#E0F2FE]/65 dark:bg-[#0284C7]/15 text-[#0369A1] dark:text-[#7DD3FC] hover:border-[#0284C7]'
+            }`}
+          >
+            <span>Filtrar vencimentos</span>
+            <ArrowRight className="w-3 h-3" />
+          </button>
+        )}
+
+        {summary.openBillsCount > 0 && totalDueAlertCount === 0 && (
           <button
             type="button"
             onClick={() => onNavigate('compras_custos', 'Boletos e Pix')}

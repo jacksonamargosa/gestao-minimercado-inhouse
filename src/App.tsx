@@ -332,6 +332,7 @@ export default function App() {
   const [quickCapturePreset, setQuickCapturePreset] = useState<QuickCapturePreset>('default');
   const [invoiceImportSignal, setInvoiceImportSignal] = useState(0);
   const [fechamentoProjectionSignal, setFechamentoProjectionSignal] = useState(0);
+  const [dueAlertsFilterSignal, setDueAlertsFilterSignal] = useState(0);
   const [invoiceConferenceOpen, setInvoiceConferenceOpen] = useState(false);
   const [invoiceConferenceCard, setInvoiceConferenceCard] = useState<string | null>(null);
   const [justResetCache, setJustResetCache] = useState(false);
@@ -4143,6 +4144,11 @@ export default function App() {
               setInvoiceConferenceCard(null);
               setInvoiceConferenceOpen(true);
             }}
+            onFilterDueBoletos={() => {
+              setSelectedPaymentFilter('Todos');
+              setActiveTab('compras_custos');
+              setDueAlertsFilterSignal((n) => n + 1);
+            }}
           />
         )}
 
@@ -4313,6 +4319,7 @@ export default function App() {
               setInvoiceConferenceCard(cardName || null);
               setInvoiceConferenceOpen(true);
             }}
+            focusDueAlertsSignal={dueAlertsFilterSignal}
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />

@@ -998,7 +998,7 @@ export function FechamentoConfigTab({
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {isHistoricalFallback
                 ? 'Modo Histórico/Consolidado (Historico_Fechamento) · protegido contra sobrescrita'
-                : 'Consolidação mensal, regra 70/30 e Prestação de Contas Evandro'}
+                : 'Consolidação mensal, regra 70/30 e Relatório Fechamento Palm Ville'}
             </p>
           </div>
 
@@ -2276,7 +2276,7 @@ export function FechamentoConfigTab({
             <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between">
               <span className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
                 {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
-                  ? 'Líquido Operacional (sem Crystian)'
+                  ? 'Líquido Operacional Ajustado'
                   : 'Líquido Total do Ciclo'}
               </span>
               <span
@@ -2297,15 +2297,16 @@ export function FechamentoConfigTab({
               </span>
             </div>
 
-            {/* Discreet Crystian Withdrawal Notice below Resultado Líquido when > 0 */}
+            {/* Discreet investment withdrawal notice below Resultado Líquido when > 0 */}
             {currentCycleRetiradaCrystian > 0 && (
               <div className="rounded-xl bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/12 border border-[#B45309]/30 dark:border-[#F59E0B]/30 px-3 py-2 text-[11px] text-[#92400E] dark:text-[#FCD34D] space-y-0.5">
                 <p className="font-bold">
-                  Retirada Investimento Crystian: {formatMoney(currentCycleRetiradaCrystian, hideValues)}
+                  Retirada de Investimento registrada no histórico:{' '}
+                  {formatMoney(currentCycleRetiradaCrystian, hideValues)}
                 </p>
                 <p>
                   Caixa Real: <strong>{formatMoney(netProfit, hideValues)}</strong> · Operacional
-                  Limpa (sem Crystian):{' '}
+                  Ajustado:{' '}
                   <strong>{formatMoney(liquidoOperacionalLimpo, hideValues)}</strong>
                 </p>
               </div>

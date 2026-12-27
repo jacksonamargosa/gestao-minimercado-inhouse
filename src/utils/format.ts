@@ -199,6 +199,26 @@ export function formatCompetenciaLong(competencia: string): string {
   return `${MONTH_LONG_PT[idx]} ${match[1]}`;
 }
 
+export function formatCompetenciaMMYYYY(competencia: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec((competencia || '').trim());
+  if (!match) return competencia;
+  return `${match[2]}/${match[1]}`;
+}
+
+export function addDaysToISO(isoDate: string, days: number): string {
+  const normalized = normalizeToISODate(isoDate);
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(normalized);
+  if (!match) return normalized || getTodayISO();
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  const target = new Date(Date.UTC(year, month - 1, day + Math.round(days)));
+  const y = target.getUTCFullYear();
+  const m = String(target.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(target.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function addMonthsToCompetencia(competencia: string, deltaMonths: number): string {
   const match = /^(\d{4})-(\d{2})$/.exec((competencia || '').trim());
   const base = match ? competencia.trim() : getCurrentCompetencia();

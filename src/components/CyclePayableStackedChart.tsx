@@ -113,7 +113,7 @@ export function CyclePayableStackedChart({
             )}
           </div>
           <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-            Cartões + Recorrentes + Avulsos / Pix · clique em qualquer fatia para filtrar a lista
+            Cartões + Recorrentes + Avulsos / Boleto / Pix · clique em qualquer fatia para filtrar a lista
           </p>
         </div>
 
@@ -245,7 +245,7 @@ export function CyclePayableStackedChart({
                   breakdown.historicalFallbackTotal,
                   hideValues
                 )}), sem detalhamento itemizado por fatia.`
-              : `Nenhum compromisso operacional (Cartões, Recorrentes ou Avulsos/Pix) registrado em ${curLabel}.`}
+              : `Nenhum compromisso operacional (Cartões, Recorrentes ou Avulsos / Boleto / Pix) registrado em ${curLabel}.`}
           </span>
         </div>
       )}

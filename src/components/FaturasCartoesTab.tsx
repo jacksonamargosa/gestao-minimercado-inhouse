@@ -49,6 +49,7 @@ import {
   getActiveCards,
   getCardCycle,
   getCategories,
+  getDueDateAlertTier,
   getEffectiveTransactionsForCompetencia,
   getTransactionCategory,
   getTransactionOriginBadge,
@@ -92,7 +93,13 @@ import {
   parseBRL,
 } from '../utils/format';
 
-type DynamicLaunchTypeKey = 'cartao' | 'boleto' | 'pix_avulso' | 'recorrente' | 'parcela';
+type DynamicLaunchTypeKey =
+  | 'cartao'
+  | 'boleto'
+  | 'pix_avulso'
+  | 'recorrente'
+  | 'parcela'
+  | 'vence_breve_vencido';
 
 const DYNAMIC_TYPE_CHIP_META: {
   key: DynamicLaunchTypeKey;
@@ -129,9 +136,19 @@ const DYNAMIC_TYPE_CHIP_META: {
     activeClass:
       'bg-[#EFF6FF] dark:bg-[#1E3A5F] text-[#1D4ED8] dark:text-[#DBEAFE] border-[#2563EB]/60 dark:border-[#60A5FA]/65',
   },
+  {
+    key: 'vence_breve_vencido',
+    label: 'Vence em breve / Vencido',
+    activeClass:
+      'bg-[#FEE2E2] dark:bg-[#EF4444]/20 text-[#B91C1C] dark:text-[#FCA5A5] border-[#B91C1C]/50 dark:border-[#EF4444]/55',
+  },
 ];
 
-function matchesDynamicLaunchType(tx: FinanceTransaction, key: DynamicLaunchTypeKey): boolean {
+function matchesDynamicLaunchType(
+  tx: FinanceTransaction,
+  key: DynamicLaunchTypeKey,
+  options?: { cycleLocked?: boolean; competencia?: string }
+): boolean {
   if (key === 'cartao') return tx.kind === 'cartao' || Boolean(tx.cardName);
   if (key === 'boleto') {
     return (
@@ -143,6 +160,13 @@ function matchesDynamicLaunchType(tx: FinanceTransaction, key: DynamicLaunchType
   if (key === 'pix_avulso') return isAvulsoPixBill(tx);
   if (key === 'recorrente') return isRecurringMonthlySeriesBill(tx);
   if (key === 'parcela') return (tx.totalInstallments || 1) > 1;
+  if (key === 'vence_breve_vencido') {
+    if (options?.cycleLocked) return false;
+    if (tx.kind === 'cartao' || Boolean(tx.cardName)) return false;
+    if (tx.checked) return false;
+    if (classifyTransactionFlow(tx, options?.competencia || tx.competencia).isNaoSaida) return false;
+    return getDueDateAlertTier(tx.dueDate || tx.purchaseDate, tx.checked).isDueSoonOrOverdue;
+  }
   return true;
 }
 
@@ -209,6 +233,7 @@ interface FaturasCartoesTabProps {
   onOpenBillForEdit?: (tx: FinanceTransaction) => void;
   includeAllTypesInTodos?: boolean;
   bulkModeSignal?: number;
+  focusDueAlertsSignal?: number;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
   openImportSignal?: number;
@@ -240,6 +265,7 @@ export function FaturasCartoesTab({
   onOpenBillForEdit,
   includeAllTypesInTodos = false,
   bulkModeSignal = 0,
+  focusDueAlertsSignal = 0,
   onNavigateTab,
   onNotify,
   openImportSignal = 0,
@@ -331,9 +357,18 @@ export function FaturasCartoesTab({
     setBulkMarkPaidModalOpen(false);
   }, [selectedCompetencia]);
 
+  const handledDueAlertsSignalRef = useRef<number>(focusDueAlertsSignal);
+
   useEffect(() => {
     setActiveTypeChips([]);
   }, [selectedPaymentFilter, includeAllTypesInTodos]);
+
+  useEffect(() => {
+    if (focusDueAlertsSignal > handledDueAlertsSignalRef.current) {
+      handledDueAlertsSignalRef.current = focusDueAlertsSignal;
+      setActiveTypeChips(['vence_breve_vencido']);
+    }
+  }, [focusDueAlertsSignal]);
 
   const openInvoiceImporter = () => {
     if (!isMaster) return;
@@ -454,18 +489,20 @@ export function FaturasCartoesTab({
   }, [db, selectedCompetencia, selectedPaymentFilter, originFilter, includeAllTypesInTodos]);
 
   const availableTypeChips = useMemo(() => {
+    const opts = { cycleLocked, competencia: selectedCompetencia };
     return DYNAMIC_TYPE_CHIP_META.map((meta) => ({
       ...meta,
-      count: baseMonthPool.filter((tx) => matchesDynamicLaunchType(tx, meta.key)).length,
+      count: baseMonthPool.filter((tx) => matchesDynamicLaunchType(tx, meta.key, opts)).length,
     })).filter((chip) => chip.count > 0);
-  }, [baseMonthPool]);
+  }, [baseMonthPool, cycleLocked, selectedCompetencia]);
 
   const monthCardTxs = useMemo(() => {
+    const opts = { cycleLocked, competencia: selectedCompetencia };
     return baseMonthPool
       .filter((tx) => {
         if (
           activeTypeChips.length > 0 &&
-          !activeTypeChips.some((chip) => matchesDynamicLaunchType(tx, chip))
+          !activeTypeChips.some((chip) => matchesDynamicLaunchType(tx, chip, opts))
         ) {
           return false;
         }
@@ -2640,6 +2677,13 @@ export function FaturasCartoesTab({
                 const isInCost = !tx.excludedFromMonthCost && !isLinked && !isAdvance && !isNaoSaida;
                 const isCardTx = tx.kind === 'cartao' || Boolean(tx.cardName);
                 const originMismatch = detectCardOriginMismatch(tx);
+                const dueTier =
+                  !isCardTx && !cycleLocked && !isNaoSaida
+                    ? getDueDateAlertTier(tx.dueDate || tx.purchaseDate, tx.checked)
+                    : null;
+                const hasSeparatePurchaseDate = Boolean(
+                  !isCardTx && tx.purchaseDate && tx.dueDate && tx.purchaseDate !== tx.dueDate
+                );
                 const isRowSelected = selectedIds.has(tx.id);
                 const canDeleteTx =
                   !cycleLocked &&
@@ -2734,6 +2778,19 @@ export function FaturasCartoesTab({
                           >
                             {originBadge}
                           </span>
+                          {dueTier && dueTier.isDueSoonOrOverdue && (
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                                dueTier.severity === 'highlight'
+                                  ? dueTier.tier === 'vencido'
+                                    ? 'bg-[#FEE2E2] dark:bg-[#EF4444]/20 text-[#B91C1C] dark:text-[#FCA5A5]'
+                                    : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D]'
+                                  : 'bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC]'
+                              }`}
+                            >
+                              {dueTier.label}
+                            </span>
+                          )}
                           {originMismatch && (
                             <span
                               title={`Divergência detectada: ${originMismatch} (cartão atual: ${tx.cardName})`}
@@ -2752,8 +2809,11 @@ export function FaturasCartoesTab({
 
                         {/* Line 2: Single Compact Metadata Line */}
                         <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] truncate">
-                          {formatISOToBR(tx.dueDate || tx.purchaseDate)} ·{' '}
-                          {tx.cardName || tx.boletoPixType || tx.paymentMethod || 'Pix'} · {cat} / {sub}
+                          {hasSeparatePurchaseDate
+                            ? `Compra ${formatISOToBR(tx.purchaseDate)} · Venc. ${formatISOToBR(tx.dueDate || tx.purchaseDate)}`
+                            : formatISOToBR(tx.dueDate || tx.purchaseDate)}{' '}
+                          · {tx.cardName || tx.boletoPixType || tx.paymentMethod || 'Pix'} · {cat} /{' '}
+                          {sub}
                           {tx.totalInstallments > 1
                             ? ` · ${tx.installmentNumber}/${tx.totalInstallments}`
                             : ''}
