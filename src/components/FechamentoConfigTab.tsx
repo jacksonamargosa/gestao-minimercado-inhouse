@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calculator,
@@ -80,6 +80,7 @@ import { EvandroAccountabilityReport } from './EvandroAccountabilityReport';
 import { BusinessAnalysisCard } from './BusinessAnalysisCard';
 import { CycleNavigationBar } from './CycleNavigationBar';
 import { CycleVisualAnalysisAccordion } from './CycleVisualAnalysisAccordion';
+import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 
@@ -138,6 +139,7 @@ interface FechamentoConfigTabProps {
   onAddInvoiceAdjustmentLine?: (competencia: string, cardName: string, diffBRL: number) => void;
   onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
   onOpenGlobalSearch?: () => void;
+  focusProjectionSignal?: number;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -175,8 +177,19 @@ export function FechamentoConfigTab({
   onAddInvoiceAdjustmentLine,
   onOpenQuickCapture,
   onOpenGlobalSearch,
+  focusProjectionSignal = 0,
   onNotify,
 }: FechamentoConfigTabProps) {
+  const projectionSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (focusProjectionSignal > 0) {
+      window.setTimeout(() => {
+        projectionSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 80);
+    }
+  }, [focusProjectionSignal]);
+
   const totals = useMemo(
     () => computeMonthTotals(db, selectedCompetencia),
     [db, selectedCompetencia]
@@ -2534,6 +2547,20 @@ export function FechamentoConfigTab({
             </button>
           </div>
         </section>
+      </div>
+
+      {/* Projeção de Comprometimento (Próximos 3 Meses) — movida de Saídas para manter o topo operacional limpo */}
+      <div
+        id="projecao-comprometimento"
+        ref={projectionSectionRef}
+        className="print:hidden scroll-mt-20"
+      >
+        <FutureCommitmentThermometer
+          db={db}
+          selectedCompetencia={selectedCompetencia}
+          hideValues={hideValues}
+          onSelectCompetencia={onChangeCompetencia}
+        />
       </div>
 
       {/* Gaveta Recolhível 1: Detalhes Técnicos & Conciliação (App vs. Planilha, Bloco Zeu 50/20/30, Tolerância e Auditoria/Logs) */}

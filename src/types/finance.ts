@@ -552,6 +552,7 @@ export type PurchaseOriginFilter =
   | 'todos'
   | 'faturas_fechadas'
   | 'recorrentes'
+  | 'avulsos_pix'
   | 'manuais'
   | 'parcelas'
   | 'saidas'

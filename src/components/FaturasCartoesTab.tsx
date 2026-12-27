@@ -54,12 +54,18 @@ import {
   getTransactionSubcategory,
   inferCategoryAndSubcategory,
   isCycleLocked,
+  isPartnerAdvanceTransaction,
   looksLikeConsolidatedInvoiceTx,
   matchesPurchaseOriginFilter,
   type ManualInvoiceLinkPatch,
 } from '../storage/localDb';
 import type { ThemeMode } from '../hooks/useTheme';
-import { CardsRecurringChart } from './CardsRecurringChart';
+import {
+  CategoryFilterControl,
+  INITIAL_CATEGORY_FILTER_STATE,
+  matchesCategoryFilter,
+  type CategoryFilterState,
+} from './CategoryFilterControl';
 import {
   BulkDeleteTransactionsModal,
   BulkEditTransactionsModal,
@@ -186,6 +192,9 @@ export function FaturasCartoesTab({
   const [categoryOverride, setCategoryOverride] = useState<string>('');
   const [subcategoryOverride, setSubcategoryOverride] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilterState>(
+    INITIAL_CATEGORY_FILTER_STATE
+  );
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
 
   // Edit Card / Future Projection Modal State
@@ -340,6 +349,9 @@ export function FaturasCartoesTab({
         if (!matchesPurchaseOriginFilter(tx, originFilter)) {
           return false;
         }
+        if (!matchesCategoryFilter(tx, categoryFilter)) {
+          return false;
+        }
         if (searchQuery.trim()) {
           const q = searchQuery.trim().toLowerCase();
           const haystack = `${tx.description} ${tx.cardName || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${getTransactionOriginBadge(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
@@ -348,7 +360,7 @@ export function FaturasCartoesTab({
         return true;
       })
       .sort((a, b) => b.purchaseDate.localeCompare(a.purchaseDate));
-  }, [db, selectedCompetencia, selectedPaymentFilter, originFilter, searchQuery]);
+  }, [db, selectedCompetencia, selectedPaymentFilter, originFilter, categoryFilter, searchQuery]);
 
   useEffect(() => {
     if (bulkModeSignal > handledBulkSignalRef.current) {
@@ -402,8 +414,8 @@ export function FaturasCartoesTab({
     };
   }, [db, selectedCompetencia, selectedPaymentFilter]);
 
-  // Per-card totals for the month (excluding items already linked/conciliated into a closed invoice)
-  const cardTotals = useMemo(() => {
+  // Per-card operational totals for the month (excluding linked items and partner advances)
+  const { cardTotals, allCardsTotal, allCardsCount, evandroAdvancesOnCard } = useMemo(() => {
     const allMonth = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
       (tx) => (tx.kind === 'cartao' || Boolean(tx.cardName)) && !tx.linkedInvoiceId
     );
@@ -411,15 +423,31 @@ export function FaturasCartoesTab({
     for (const card of activeCards) {
       map.set(card.name, { total: 0, paid: 0, count: 0 });
     }
+    let totalSum = 0;
+    let totalCount = 0;
+    let evandroAdv = 0;
     for (const tx of allMonth) {
+      if (isPartnerAdvanceTransaction(tx)) {
+        if (tx.cardName === 'Cartão Evandro') {
+          evandroAdv = Number((evandroAdv + tx.amount).toFixed(2));
+        }
+        continue;
+      }
       const key = tx.cardName || 'Cartão Atacadão';
       const cur = map.get(key) || { total: 0, paid: 0, count: 0 };
       cur.total = Number((cur.total + tx.amount).toFixed(2));
       if (tx.checked) cur.paid = Number((cur.paid + (tx.paidAmount || tx.amount)).toFixed(2));
       cur.count += 1;
       map.set(key, cur);
+      totalSum = Number((totalSum + tx.amount).toFixed(2));
+      totalCount += 1;
     }
-    return map;
+    return {
+      cardTotals: map,
+      allCardsTotal: totalSum,
+      allCardsCount: totalCount,
+      evandroAdvancesOnCard: evandroAdv,
+    };
   }, [db, selectedCompetencia, activeCards]);
 
   const filteredTotal = useMemo(
@@ -1096,11 +1124,18 @@ export function FaturasCartoesTab({
         </section>
       )}
 
-      {/* Per-Card Summary Strip (Master sees full totals; Usuário sees operational card counts/totals) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      {/* Grouped Cards Strip: Cartão Atacadão, Banco Inter, Cartão Evandro + Total Cartões */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {activeCards.slice(0, 3).map((card) => {
           const stat = cardTotals.get(card.name) || { total: 0, paid: 0, count: 0 };
           const active = selectedPaymentFilter === card.name;
+          const isEvandro = card.name === 'Cartão Evandro';
+          const dotColor =
+            card.name === 'Cartão Atacadão'
+              ? 'bg-[#059669] dark:bg-[#34D399]'
+              : card.name === 'Banco Inter'
+                ? 'bg-[#D97706] dark:bg-[#FB923C]'
+                : 'bg-[#0284C7] dark:bg-[#38BDF8]';
           return (
             <button
               key={card.id}
@@ -1110,29 +1145,74 @@ export function FaturasCartoesTab({
                   active ? 'Todos' : (card.name as OfficialPaymentFilter)
                 )
               }
-              className={`text-left bg-white dark:bg-[#141B29] border rounded-2xl p-3.5 transition-colors ${
+              className={`text-left bg-white dark:bg-[#1E293B] border rounded-2xl p-3.5 transition-colors flex flex-col justify-between ${
                 active
-                  ? 'border-[#0057B8] dark:border-[#3B82F6] ring-1 ring-[#0057B8]/30'
-                  : 'border-[#E2E8F0] dark:border-[#243044] hover:border-[#94A3B8]'
+                  ? 'border-[#2563EB] dark:border-[#60A5FA] bg-[#EFF6FF]/60 dark:bg-[#1E3A5F]/50 ring-1 ring-[#2563EB]/25'
+                  : 'border-[#E2E8F0] dark:border-[#2A384C] hover:border-[#94A3B8] dark:hover:border-[#475569]'
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                  {card.name}
-                </span>
-                <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] shrink-0">
-                  Fecha dia {card.closingDay}
-                </span>
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+                    <span className="truncate">{card.name}</span>
+                  </span>
+                  <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] shrink-0">
+                    Fecha dia {card.closingDay}
+                  </span>
+                </div>
+                <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+                  {formatMoney(stat.total, hideValues)}
+                </p>
+                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  {stat.count} lançamento(s) · Vence dia {card.dueDay}
+                </p>
               </div>
-              <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
-                {formatMoney(stat.total, hideValues)}
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                {stat.count} lançamento(s) · Vence dia {card.dueDay}
-              </p>
+              {isEvandro && (
+                <p className="mt-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#2A384C] text-[10px] leading-snug text-[#92400E] dark:text-[#FCD34D]">
+                  Adiantamentos/acertos de sócio ficam fora do Custo Operacional antes do 70/30
+                  {evandroAdvancesOnCard > 0
+                    ? ` (à parte: ${formatMoney(evandroAdvancesOnCard, hideValues)})`
+                    : ''}.
+                </p>
+              )}
             </button>
           );
         })}
+
+        {/* Final Summary Card: Total Cartões */}
+        <button
+          type="button"
+          onClick={() => onChangePaymentFilter('Todos')}
+          className={`text-left rounded-2xl border p-3.5 transition-colors flex flex-col justify-between ${
+            selectedPaymentFilter === 'Todos'
+              ? 'bg-[#EFF6FF] dark:bg-[#1E3A5F]/65 border-[#2563EB]/55 dark:border-[#60A5FA]/60'
+              : 'bg-[#F8FAFC] dark:bg-[#1E293B] border-[#2563EB]/30 dark:border-[#2A384C] hover:border-[#2563EB]/60'
+          }`}
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1D4ED8] dark:text-[#93C5FD]">
+                <span className="w-2 h-2 rounded-full bg-[#2563EB] dark:bg-[#60A5FA] shrink-0" />
+                <span>Total Cartões</span>
+              </span>
+              <span className="text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8]">
+                Soma do ciclo
+              </span>
+            </div>
+            <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+              {formatMoney(allCardsTotal, hideValues)}
+            </p>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+              {allCardsCount} item(ns) · Atacadão + Inter + Evandro
+            </p>
+          </div>
+          <p className="mt-2 pt-1.5 border-t border-[#2563EB]/15 dark:border-[#60A5FA]/20 text-[10px] font-medium text-[#1D4ED8] dark:text-[#93C5FD]">
+            {selectedPaymentFilter !== 'Todos'
+              ? 'Clique para ver todos os cartões'
+              : 'Exibindo soma operacional dos cartões'}
+          </p>
+        </button>
       </div>
 
       {/* 3-Bucket Separation Strip (Fatura Fechada vs. Parcelas/Avulsos vs. Projeção Futura) */}
@@ -1215,16 +1295,7 @@ export function FaturasCartoesTab({
         </div>
       )}
 
-      {/* Master-Only Comparison Chart: Faturas por Cartão × Recorrentes (Ciclo Atual vs. Próximo) */}
-      {isMaster && (
-        <CardsRecurringChart
-          db={db}
-          selectedCompetencia={selectedCompetencia}
-          onChangeCompetencia={onChangeCompetencia}
-          theme={theme}
-          hideValues={hideValues}
-        />
-      )}
+      {/* Unified Total a Pagar no Ciclo chart now lives in ComprasCustosTab above */}
 
       {/* Desktop 2-column layout: Fast Card Launch Form + Card Transactions List */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -2175,6 +2246,12 @@ export function FaturasCartoesTab({
               />
             </div>
           </div>
+
+          <CategoryFilterControl
+            categories={categories}
+            value={categoryFilter}
+            onChange={setCategoryFilter}
+          />
 
           {/* Master Bulk Selection Bar for Cards */}
           {isMaster && monthCardTxs.length > 0 && (() => {

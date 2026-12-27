@@ -6719,7 +6719,8 @@ export function matchesPurchaseOriginFilter(
   const isNaoSaida = classifyTransactionFlow(tx, tx.competencia).isNaoSaida;
   if (filter === 'faturas_fechadas') return badge === 'Fatura Fechada';
   if (filter === 'parcelas') return badge === 'Parcela k/N';
-  if (filter === 'recorrentes') return badge === 'Recorrente Herdado';
+  if (filter === 'recorrentes') return isRecurringMonthlySeriesBill(tx);
+  if (filter === 'avulsos_pix') return isAvulsoPixBill(tx);
   if (filter === 'manuais') return badge === 'Manual';
   if (filter === 'adiantamento_socio') return isAdvance && !isNaoSaida;
   if (filter === 'saidas') return !isNaoSaida && !isAdvance;
@@ -7498,6 +7499,264 @@ export function buildHistoricalRecurringCatalog(
     return a.displayName.localeCompare(b.displayName, 'pt-BR');
   });
 }
+
+export type AvulsoSubcategoryGroup =
+  | 'Picolé / Sorvetes'
+  | 'Marmitas'
+  | 'Manutenção'
+  | 'Diversos';
+
+/**
+ * Domain rule: Picolé / Sorvetes is ALWAYS treated as a manual/seasonal purchase,
+ * never as a fixed monthly recurring series.
+ */
+export function isPicoleSeasonalTransaction(tx: FinanceTransaction): boolean {
+  const hay = `${tx.description || ''} ${tx.subcategory || ''} ${tx.note || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return /\b(picoles?|sorvetes?)\b/.test(hay);
+}
+
+/**
+ * Guards against internal cash transfers (e.g. PagBank -> Inter, Zeu -> Inter, Shoppbud -> Inter)
+ * ever leaking into Avulsos / Pix operational outflows.
+ */
+export function isInternalTransferMirrorTransaction(tx: FinanceTransaction): boolean {
+  const hay = `${tx.description || ''} ${tx.note || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return (
+    /(pagbank|zeu|lene|shoppbud|pwa\s*inhouse)\s*(->|→|para|p\/)\s*inter/.test(hay) ||
+    /transferencia\s+interna/.test(hay)
+  );
+}
+
+/**
+ * Monthly recurring series bills (Fixos/Pix) — strictly monthly series and the 2-line Zeu
+ * link (`repasseZeuId`: comissão 20% + fixo mensal). Excludes cards, partner advances,
+ * internal transfers, and seasonal Picolé entries.
+ */
+export function isRecurringMonthlySeriesBill(tx: FinanceTransaction): boolean {
+  if (tx.kind === 'cartao' || Boolean(tx.cardName)) return false;
+  if (isPartnerAdvanceTransaction(tx)) return false;
+  if (isInternalTransferMirrorTransaction(tx)) return false;
+  if (isPicoleSeasonalTransaction(tx)) return false;
+  if (inferZeuLineType(tx) !== null || Boolean(tx.repasseZeuId)) return true;
+  return Boolean(
+    tx.isRecurring ||
+      tx.recurringRuleId ||
+      tx.serieRecorrenciaId ||
+      tx.source === 'recurring' ||
+      tx.origemLancamento === 'recorrente'
+  );
+}
+
+/**
+ * Manual / seasonal Avulsos & Pix operational outflows (e.g. Picolé, Marmitas, Manutenção,
+ * Diversos). Excludes cards, monthly recurring series, partner advances, Não saída, and
+ * internal transfers (PagBank -> Inter, Zeu -> Inter, etc.).
+ */
+export function isAvulsoPixBill(tx: FinanceTransaction): boolean {
+  if (tx.kind === 'cartao' || Boolean(tx.cardName)) return false;
+  if (isPartnerAdvanceTransaction(tx)) return false;
+  if (isInternalTransferMirrorTransaction(tx)) return false;
+  if (classifyTransactionFlow(tx, tx.competencia).isNaoSaida) return false;
+  return !isRecurringMonthlySeriesBill(tx);
+}
+
+export function classifyAvulsoSubcategory(tx: FinanceTransaction): AvulsoSubcategoryGroup {
+  const hay = `${tx.description || ''} ${tx.subcategory || ''} ${tx.category || ''} ${tx.note || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (/\b(picoles?|sorvetes?|geladinhos?|acai)\b/.test(hay)) {
+    return 'Picolé / Sorvetes';
+  }
+  if (/\b(marmitas?|almocos?|refeic|lanches?|quentinhas?)\b/.test(hay)) {
+    return 'Marmitas';
+  }
+  if (
+    /\b(manutenc|reparos?|consertos?|eletric|hidraul|pintur|limpez|pedreir|freezer|geladeira|equipament|oficina)\b/.test(
+      hay
+    )
+  ) {
+    return 'Manutenção';
+  }
+  return 'Diversos';
+}
+
+export interface CyclePayableSliceItem {
+  id: string;
+  label: string;
+  amount: number;
+  sublabel: string;
+  cardName?: string;
+  avulsoGroup?: AvulsoSubcategoryGroup;
+  isZeuLinked?: boolean;
+}
+
+export interface CyclePayableSlice {
+  key: 'cartoes' | 'recorrentes' | 'avulsos_pix';
+  label: string;
+  total: number;
+  count: number;
+  pct: number;
+  items: CyclePayableSliceItem[];
+}
+
+export interface CyclePayableBreakdown {
+  competencia: string;
+  totalToPay: number;
+  cartoes: CyclePayableSlice;
+  recorrentes: CyclePayableSlice;
+  avulsosPix: CyclePayableSlice;
+  adiantamentoSocioTotal: number;
+  adiantamentoSocioCount: number;
+  avulsoGroupTotals: Record<AvulsoSubcategoryGroup, { total: number; count: number }>;
+  historicalFallbackTotal: number | null;
+}
+
+/**
+ * Computes the single unified "Total a Pagar no Ciclo" 3-slice breakdown
+ * (Cartões + Recorrentes + Avulsos / Pix) without altering any existing accounting formulas.
+ */
+export function computeCyclePayableBreakdown(
+  db: LocalFinanceDB,
+  competencia: string
+): CyclePayableBreakdown {
+  const effectiveTxs = getEffectiveTransactionsForCompetencia(db, competencia);
+
+  const cartoesItems: CyclePayableSliceItem[] = [];
+  const recorrentesItems: CyclePayableSliceItem[] = [];
+  const avulsosItems: CyclePayableSliceItem[] = [];
+
+  const avulsoGroupTotals: Record<AvulsoSubcategoryGroup, { total: number; count: number }> = {
+    'Picolé / Sorvetes': { total: 0, count: 0 },
+    Marmitas: { total: 0, count: 0 },
+    Manutenção: { total: 0, count: 0 },
+    Diversos: { total: 0, count: 0 },
+  };
+
+  let cartoesTotal = 0;
+  let recorrentesTotal = 0;
+  let avulsosTotal = 0;
+  let adiantamentoSocioTotal = 0;
+  let adiantamentoSocioCount = 0;
+
+  for (const tx of effectiveTxs) {
+    if (classifyTransactionFlow(tx, competencia).isNaoSaida) continue;
+    if (isInternalTransferMirrorTransaction(tx)) continue;
+
+    const val = Number(tx.amount) || 0;
+    if (val <= 0) continue;
+
+    if (isPartnerAdvanceTransaction(tx)) {
+      adiantamentoSocioTotal += val;
+      adiantamentoSocioCount += 1;
+      continue;
+    }
+
+    if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
+      if (tx.linkedInvoiceId) continue;
+      cartoesTotal += val;
+      const cardLabel = tx.cardName || 'Cartão';
+      const parcLabel =
+        (tx.totalInstallments || 1) > 1
+          ? ` · ${tx.installmentNumber}/${tx.totalInstallments}`
+          : '';
+      cartoesItems.push({
+        id: tx.id,
+        label: normalizeLeneToZeuText(tx.description).normalized || tx.description,
+        amount: Number(val.toFixed(2)),
+        sublabel: `${cardLabel.replace('Cartão ', '').replace('Banco ', '')}${parcLabel}`,
+        cardName: cardLabel,
+      });
+      continue;
+    }
+
+    if (isRecurringMonthlySeriesBill(tx)) {
+      recorrentesTotal += val;
+      const isZeuLinked = inferZeuLineType(tx) !== null || Boolean(tx.repasseZeuId);
+      const zeuSuffix =
+        inferZeuLineType(tx) === 'comissao_20'
+          ? 'Zeu · Comissão 20%'
+          : inferZeuLineType(tx) === 'fixo_mensal'
+            ? 'Zeu · Fixo mensal'
+            : tx.boletoPixType || tx.paymentMethod || 'Recorrente';
+      recorrentesItems.push({
+        id: tx.id,
+        label: normalizeLeneToZeuText(tx.description).normalized || tx.description,
+        amount: Number(val.toFixed(2)),
+        sublabel: zeuSuffix,
+        isZeuLinked,
+      });
+      continue;
+    }
+
+    const group = classifyAvulsoSubcategory(tx);
+    avulsosTotal += val;
+    avulsoGroupTotals[group].total = Number((avulsoGroupTotals[group].total + val).toFixed(2));
+    avulsoGroupTotals[group].count += 1;
+    avulsosItems.push({
+      id: tx.id,
+      label: normalizeLeneToZeuText(tx.description).normalized || tx.description,
+      amount: Number(val.toFixed(2)),
+      sublabel: `${group} · ${tx.boletoPixType || tx.paymentMethod || 'Pix'}`,
+      avulsoGroup: group,
+    });
+  }
+
+  cartoesItems.sort((a, b) => b.amount - a.amount);
+  recorrentesItems.sort((a, b) => b.amount - a.amount);
+  avulsosItems.sort((a, b) => b.amount - a.amount);
+
+  const safeCartoes = Number(cartoesTotal.toFixed(2));
+  const safeRecorrentes = Number(recorrentesTotal.toFixed(2));
+  const safeAvulsos = Number(avulsosTotal.toFixed(2));
+  const totalToPay = Number((safeCartoes + safeRecorrentes + safeAvulsos).toFixed(2));
+
+  const pctOf = (v: number) => (totalToPay > 0 ? Math.round((v / totalToPay) * 1000) / 10 : 0);
+  const histRec = getCycleHistoricalFallback(db, competencia).record;
+
+  return {
+    competencia,
+    totalToPay,
+    cartoes: {
+      key: 'cartoes',
+      label: 'Cartões',
+      total: safeCartoes,
+      count: cartoesItems.length,
+      pct: pctOf(safeCartoes),
+      items: cartoesItems,
+    },
+    recorrentes: {
+      key: 'recorrentes',
+      label: 'Recorrentes',
+      total: safeRecorrentes,
+      count: recorrentesItems.length,
+      pct: pctOf(safeRecorrentes),
+      items: recorrentesItems,
+    },
+    avulsosPix: {
+      key: 'avulsos_pix',
+      label: 'Avulsos / Pix',
+      total: safeAvulsos,
+      count: avulsosItems.length,
+      pct: pctOf(safeAvulsos),
+      items: avulsosItems,
+    },
+    adiantamentoSocioTotal: Number(adiantamentoSocioTotal.toFixed(2)),
+    adiantamentoSocioCount,
+    avulsoGroupTotals,
+    historicalFallbackTotal:
+      totalToPay <= 0.005 && histRec && histRec.totalCompromissos > 0
+        ? Number(histRec.totalCompromissos.toFixed(2))
+        : null,
+  };
+}
+
 
 
 

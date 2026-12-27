@@ -32,9 +32,11 @@ import {
   type RecurringExpenseRule,
 } from '../types/finance';
 import {
+  classifyAvulsoSubcategory,
   classifyDueDateStatus,
   classifyTransactionFlow,
   computeCycleBillsBreakdown,
+  computeCyclePayableBreakdown,
   createBillOrPixTransactions,
   detectBillDomainException,
   findSameMonthRecurringDuplicate,
@@ -47,9 +49,11 @@ import {
   inferCategoryAndSubcategory,
   isBillPartOfSeries,
   isCycleLocked,
+  isPicoleSeasonalTransaction,
   matchesPurchaseOriginFilter,
   normalizeDescriptionForKey,
   normalizeLeneToZeuText,
+  type AvulsoSubcategoryGroup,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
@@ -66,6 +70,12 @@ import {
   BulkDeleteTransactionsModal,
   BulkEditTransactionsModal,
 } from './BulkMonthActionsModals';
+import {
+  CategoryFilterControl,
+  INITIAL_CATEGORY_FILTER_STATE,
+  matchesCategoryFilter,
+  type CategoryFilterState,
+} from './CategoryFilterControl';
 
 interface BoletosPixTabProps {
   db: LocalFinanceDB;
@@ -194,13 +204,33 @@ export function BoletosPixTab({
     setBlockFeedback(null);
   }, [selectedCompetencia]);
 
+  // Adapt quick form defaults cleanly to the active cost-form slice (Avulsos / Pix vs Recorrentes vs Adiantamento Sócio)
+  useEffect(() => {
+    if (originFilter === 'avulsos_pix') {
+      setBoletoPixType('Pix');
+      setIsRecurring(false);
+      setMarkAsPartnerAdvance(false);
+    } else if (originFilter === 'recorrentes') {
+      setIsRecurring(true);
+      setMarkAsPartnerAdvance(false);
+    } else if (originFilter === 'adiantamento_socio') {
+      setIsRecurring(false);
+      setMarkAsPartnerAdvance(true);
+    }
+  }, [originFilter]);
+
   const applyDescriptionAutoFill = (rawDesc: string) => {
     setDescription(rawDesc);
     setBlockFeedback(null);
     const trimmed = rawDesc.trim();
     if (trimmed.length < 2) {
-      setMarkAsPartnerAdvance(false);
+      setMarkAsPartnerAdvance(originFilter === 'adiantamento_socio');
       return;
+    }
+    // Domain rule: Picolé is ALWAYS a manual/seasonal purchase, never a recurring series
+    if (/\bpicol[eé]s?\b/i.test(trimmed)) {
+      setIsRecurring(false);
+      if (!userPickedTypeRef.current) setBoletoPixType('Pix');
     }
     const normalizedText = normalizeLeneToZeuText(trimmed).normalized;
     const norm = normalizeDescriptionForKey(normalizedText);
@@ -264,6 +294,10 @@ export function BoletosPixTab({
 
   // List filter & multi-selection state
   const [subFilter, setSubFilter] = useState<StatusSubFilter>('todos');
+  const [avulsoSubGroupFilter, setAvulsoSubGroupFilter] = useState<AvulsoSubcategoryGroup | 'todos'>('todos');
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilterState>(
+    INITIAL_CATEGORY_FILTER_STATE
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<FinanceTransaction | null>(null);
   const [alertsExpanded, setAlertsExpanded] = useState(false);
@@ -279,6 +313,12 @@ export function BoletosPixTab({
     setBulkEditModalOpen(false);
     setBulkDeleteModalOpen(false);
   }, [selectedCompetencia]);
+
+  useEffect(() => {
+    if (originFilter !== 'avulsos_pix') {
+      setAvulsoSubGroupFilter('todos');
+    }
+  }, [originFilter]);
 
   // Edit modal state
   const [editingTx, setEditingTx] = useState<FinanceTransaction | null>(null);
@@ -311,6 +351,11 @@ export function BoletosPixTab({
   // Unified source of truth shared with Fechamento (avulsos do mês + recorrentes herdados)
   const billsBreakdown = useMemo(
     () => computeCycleBillsBreakdown(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
+  const payableBreakdown = useMemo(
+    () => computeCyclePayableBreakdown(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
 
@@ -374,14 +419,24 @@ export function BoletosPixTab({
         return false;
       }
 
+      if (originFilter === 'avulsos_pix' && avulsoSubGroupFilter !== 'todos') {
+        if (classifyAvulsoSubcategory(tx) !== avulsoSubGroupFilter) {
+          return false;
+        }
+      }
+
+      if (!matchesCategoryFilter(tx, categoryFilter)) {
+        return false;
+      }
+
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
-        const hay = `${tx.description} ${tx.paymentMethod} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)}`.toLowerCase();
+        const hay = `${tx.description} ${tx.paymentMethod} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${classifyAvulsoSubcategory(tx)}`.toLowerCase();
         return hay.includes(q);
       }
       return true;
     });
-  }, [allCycleBills, subFilter, originFilter, searchQuery]);
+  }, [allCycleBills, subFilter, originFilter, avulsoSubGroupFilter, categoryFilter, searchQuery]);
 
   // Multi-selection scoped strictly to the currently filtered + searched list (WYSIWYG safety)
   const selectedVisibleBills = useMemo(
@@ -535,6 +590,8 @@ export function BoletosPixTab({
       selectedCompetencia,
       10
     );
+    const effectiveIsRecurring =
+      isRecurring && !isPicoleSeasonalTransaction({ description: params.desc, subcategory: effectiveSubcategory, note } as FinanceTransaction);
     const created = createBillOrPixTransactions({
       description: params.desc,
       paymentMethod: boletoPixType,
@@ -542,7 +599,7 @@ export function BoletosPixTab({
       dueDate: clampedDate,
       forcedCompetencia: selectedCompetencia,
       totalInstallments: 1,
-      isRecurring,
+      isRecurring: effectiveIsRecurring,
       isPartnerAdvance: markAsPartnerAdvance,
       excludedFromMonthCost: markAsPartnerAdvance,
       category: effectiveCategory,
@@ -844,24 +901,55 @@ export function BoletosPixTab({
           </div>
         </div>
       ) : (
-        <div className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+        <div
+          className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+            originFilter === 'avulsos_pix'
+              ? 'bg-[#F0FDFA]/70 dark:bg-[#163338]/70 border-[#0F766E]/35 dark:border-[#2DD4BF]/35'
+              : originFilter === 'recorrentes'
+                ? 'bg-[#F5F3FF]/70 dark:bg-[#2B2242]/70 border-[#6D28D9]/35 dark:border-[#A78BFA]/35'
+                : originFilter === 'adiantamento_socio'
+                  ? 'bg-[#FFFBEB]/80 dark:bg-[#332718]/70 border-[#B45309]/35 dark:border-[#F59E0B]/35'
+                  : 'bg-white dark:bg-[#1E293B] border-[#E2E8F0] dark:border-[#2A384C]'
+          }`}
+        >
           <div>
             <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Fixos, Boletos e Pix — {formatCompetenciaLong(selectedCompetencia)}
+              {originFilter === 'avulsos_pix'
+                ? `Avulsos / Pix (Manuais & Sazonais) — ${formatCompetenciaLong(selectedCompetencia)}`
+                : originFilter === 'recorrentes'
+                  ? `Recorrentes (Séries Mensais & Zeu 2 Linhas) — ${formatCompetenciaLong(selectedCompetencia)}`
+                  : originFilter === 'adiantamento_socio'
+                    ? `Adiantamento Sócio (Evandro) — ${formatCompetenciaLong(selectedCompetencia)}`
+                    : `Fixos, Boletos e Pix — ${formatCompetenciaLong(selectedCompetencia)}`}
             </p>
             <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-              {billsBreakdown.originSummaryText}
+              {originFilter === 'avulsos_pix'
+                ? 'Compras manuais/sazonais confirmadas (Picolé, Marmitas, Manutenção, Diversos) · exclui transferências internas (PagBank → Inter e Zeu → Inter).'
+                : originFilter === 'recorrentes'
+                  ? 'Apenas séries mensais fixas e o vínculo de 2 linhas repasseZeuId (comissão 20% + fixo mensal). Picolé fica em Avulsos / Pix.'
+                  : originFilter === 'adiantamento_socio'
+                    ? 'Lançamentos fora do Custo_Operacional_Saidas — deduzidos somente após o rateio 70/30 do sócio.'
+                    : billsBreakdown.originSummaryText}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-3 num-value">
+          <div className="flex flex-wrap items-center gap-3 num-value shrink-0">
             <span className="text-[#475569] dark:text-[#94A3B8]">
-              Total:{' '}
+              Recorte:{' '}
               <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(totals.total, hideValues)}
+                {formatMoney(
+                  originFilter === 'avulsos_pix'
+                    ? payableBreakdown.avulsosPix.total
+                    : originFilter === 'recorrentes'
+                      ? payableBreakdown.recorrentes.total
+                      : originFilter === 'adiantamento_socio'
+                        ? payableBreakdown.adiantamentoSocioTotal
+                        : totals.total,
+                  hideValues
+                )}
               </strong>
             </span>
             <span className="text-[#047857] dark:text-[#10B981]">
-              Pago: <strong>{formatMoney(totals.paid, hideValues)}</strong>
+              Pago (ciclo): <strong>{formatMoney(totals.paid, hideValues)}</strong>
             </span>
             <span className="text-[#B45309] dark:text-[#F59E0B]">
               Em aberto: <strong>{formatMoney(totals.pending, hideValues)}</strong>
@@ -1364,19 +1452,67 @@ export function BoletosPixTab({
         <section className="lg:col-span-7 bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-              Contas, Boletos e Pix ({filteredBills.length})
+              {originFilter === 'avulsos_pix'
+                ? `Avulsos / Pix (${filteredBills.length})`
+                : originFilter === 'recorrentes'
+                  ? `Recorrentes (${filteredBills.length})`
+                  : originFilter === 'adiantamento_socio'
+                    ? `Adiantamento Sócio (${filteredBills.length})`
+                    : `Contas, Boletos e Pix (${filteredBills.length})`}
             </h2>
-            <div className="relative sm:w-52">
+            <div className="relative sm:w-56">
               <Search className="w-4 h-4 text-[#475569] dark:text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar..."
+                placeholder="Buscar lançamento..."
                 className="w-full min-h-[38px] pl-9 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
               />
             </div>
           </div>
+
+          {/* Dedicated Avulsos / Pix Subcategory Strip (Picolé/Sorvetes, Marmitas, Manutenção, Diversos) */}
+          {originFilter === 'avulsos_pix' && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  'todos',
+                  'Picolé / Sorvetes',
+                  'Marmitas',
+                  'Manutenção',
+                  'Diversos',
+                ] as const
+              ).map((grp) => {
+                const active = avulsoSubGroupFilter === grp;
+                const grpStat = grp === 'todos' ? null : payableBreakdown.avulsoGroupTotals[grp];
+                return (
+                  <button
+                    key={grp}
+                    type="button"
+                    onClick={() => setAvulsoSubGroupFilter(grp)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-[#0F766E] dark:bg-[#14B8A6] text-white dark:text-[#0B0F17] border-transparent'
+                        : 'bg-[#F0FDFA] dark:bg-[#163338]/70 text-[#115E59] dark:text-[#99F6E4] border-[#0F766E]/30 dark:border-[#2DD4BF]/35'
+                    }`}
+                  >
+                    {grp === 'todos' ? 'Todos Avulsos' : grp}
+                    {grpStat && grpStat.count > 0
+                      ? ` (${grpStat.count} · ${formatMoney(grpStat.total, hideValues)})`
+                      : ''}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Category / Subcategory Filter (Single + Combined OR/AND) */}
+          <CategoryFilterControl
+            categories={categories}
+            value={categoryFilter}
+            onChange={setCategoryFilter}
+          />
 
           {/* Sub-filters */}
           <div className="flex items-center gap-1.5 overflow-x-auto scroll-strip pb-0.5">

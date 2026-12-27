@@ -330,6 +330,7 @@ export default function App() {
   const [quickCaptureMode, setQuickCaptureMode] = useState<QuickCaptureMode>('manual');
   const [quickCapturePreset, setQuickCapturePreset] = useState<QuickCapturePreset>('default');
   const [invoiceImportSignal, setInvoiceImportSignal] = useState(0);
+  const [fechamentoProjectionSignal, setFechamentoProjectionSignal] = useState(0);
   const [justResetCache, setJustResetCache] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [toastTone, setToastTone] = useState<'success' | 'warning'>('success');
@@ -4292,6 +4293,14 @@ export default function App() {
             onOpenAuditDrawer={
               effectiveRole === 'master' ? () => openAuditDrawer('logs') : undefined
             }
+            onOpenProjectionInFechamento={
+              effectiveRole === 'master'
+                ? () => {
+                    setActiveTab('fechamento');
+                    setFechamentoProjectionSignal((n) => n + 1);
+                  }
+                : undefined
+            }
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -4339,6 +4348,7 @@ export default function App() {
             onNavigateTab={setActiveTab}
             onOpenInterExtract={() => setActiveTab('entradas')}
             onOpenAuditDrawer={openAuditDrawer}
+            focusProjectionSignal={fechamentoProjectionSignal}
             onSaveClosing={handleSaveClosing}
             onSaveReportSnapshot={handleSaveReportSnapshot}
             onToggleCycleLock={handleToggleCycleLock}
