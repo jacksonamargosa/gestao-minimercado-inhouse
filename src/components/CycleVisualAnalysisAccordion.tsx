@@ -42,6 +42,10 @@ import {
   formatMoney,
 } from '../utils/format';
 import type { ThemeMode } from '../hooks/useTheme';
+import {
+  resolverConfigVisaoCiclo,
+  sanitizarModoVisao,
+} from '../utils/fechamentoGovernanca';
 
 interface OutflowBreakdown {
   fixas: number;
@@ -124,9 +128,13 @@ export function CycleVisualAnalysisAccordion({
   const colors = theme === 'dark' ? PALETTE.dark : PALETTE.light;
 
   const [selectedYear, selectedMonth] = selectedCompetencia.split('-');
-  const isPreEvandroCycle = selectedCompetencia < PARTNERSHIP_START_COMPETENCIA;
+  const visaoConfig = useMemo(
+    () => resolverConfigVisaoCiclo(selectedCompetencia),
+    [selectedCompetencia]
+  );
+  const isPreEvandroCycle = visaoConfig.mostrarToggleSemCrystian;
   const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
-    ? cashViewMode
+    ? sanitizarModoVisao(selectedCompetencia, cashViewMode)
     : 'caixa_real';
   const liquidoOperacional = Number((liquidoReal + retiradaCrystian).toFixed(2));
   const activeLiquido =
@@ -733,7 +741,7 @@ export function CycleVisualAnalysisAccordion({
                   : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
               }`}
             >
-              Operacional Limpa (sem Crystian)
+              {visaoConfig.labelAlternativo}
             </button>
           </div>
         ) : (
@@ -1125,9 +1133,7 @@ export function CycleVisualAnalysisAccordion({
               <span className="text-[10px] font-semibold text-[#64748B]">
                 Cálculo determinístico ·{' '}
                 {effectiveCashViewMode === 'operacional_limpa'
-                  ? isPreEvandroCycle
-                    ? 'Operacional Limpa (sem Crystian)'
-                    : 'Visão Operacional'
+                  ? visaoConfig.labelAlternativo
                   : 'Caixa Real'}
               </span>
             </div>

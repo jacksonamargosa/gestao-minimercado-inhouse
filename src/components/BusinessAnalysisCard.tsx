@@ -12,11 +12,13 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { HistoricalCashViewMode, LocalFinanceDB } from '../types/finance';
-import {
-  computeHistoricalBusinessAnalysis,
-  PARTNERSHIP_START_COMPETENCIA,
-} from '../storage/localDb';
+import { computeHistoricalBusinessAnalysis } from '../storage/localDb';
 import { formatCompetenciaShort, formatMoney } from '../utils/format';
+import {
+  PARCERIA_EVANDRO_CORTE,
+  resolverConfigVisaoCiclo,
+  sanitizarModoVisao,
+} from '../utils/fechamentoGovernanca';
 
 interface BusinessAnalysisCardProps {
   db: LocalFinanceDB;
@@ -46,15 +48,26 @@ export function BusinessAnalysisCard({
   cashViewMode = 'caixa_real',
   selectedCompetencia,
   partnershipOnly = false,
-  defaultCollapsed = false,
+  defaultCollapsed,
   onSelectCompetencia,
 }: BusinessAnalysisCardProps) {
-  const [expanded, setExpanded] = useState(!defaultCollapsed);
+  const visaoConfig = useMemo(
+    () => (selectedCompetencia ? resolverConfigVisaoCiclo(selectedCompetencia) : null),
+    [selectedCompetencia]
+  );
+  const initialExpanded =
+    defaultCollapsed !== undefined
+      ? !defaultCollapsed
+      : partnershipOnly
+        ? (visaoConfig?.governancaExpandidaPorPadrao ?? false)
+        : true;
+  const [expanded, setExpanded] = useState(initialExpanded);
   const isPreEvandroCycle =
-    !partnershipOnly &&
-    (!selectedCompetencia || selectedCompetencia < PARTNERSHIP_START_COMPETENCIA);
+    !partnershipOnly && (visaoConfig ? visaoConfig.mostrarToggleSemCrystian : true);
   const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
-    ? cashViewMode
+    ? selectedCompetencia
+      ? sanitizarModoVisao(selectedCompetencia, cashViewMode)
+      : cashViewMode
     : 'caixa_real';
 
   const analysis = useMemo(
@@ -62,9 +75,11 @@ export function BusinessAnalysisCard({
       computeHistoricalBusinessAnalysis(
         db,
         effectiveCashViewMode,
-        partnershipOnly ? { minCompetencia: PARTNERSHIP_START_COMPETENCIA } : undefined
+        partnershipOnly
+          ? { minCompetencia: visaoConfig?.corteGovernancaInicio || PARCERIA_EVANDRO_CORTE }
+          : undefined
       ),
-    [db, effectiveCashViewMode, partnershipOnly]
+    [db, effectiveCashViewMode, partnershipOnly, visaoConfig]
   );
 
   if (analysis.totalCycles === 0) {
@@ -333,9 +348,7 @@ export function BusinessAnalysisCard({
             </strong>{' '}
             ({analysis.totalCycles} ciclo(s) consolidados de Historico_Fechamento
             {effectiveCashViewMode === 'operacional_limpa'
-              ? isPreEvandroCycle
-                ? ' · Operacional Limpa (sem Crystian)'
-                : ' · Visão Operacional'
+              ? ` · ${visaoConfig ? visaoConfig.labelAlternativo : 'Operacional Limpa (sem Crystian)'}`
               : ''}
             )
           </p>
@@ -343,7 +356,7 @@ export function BusinessAnalysisCard({
         <div className="flex flex-wrap items-center gap-2">
           {effectiveCashViewMode === 'operacional_limpa' && (
             <span className="px-2 py-0.5 rounded-md bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] text-[10px] font-bold">
-              {isPreEvandroCycle ? 'Operacional Limpa (sem Crystian)' : 'Visão Operacional'}
+              {visaoConfig ? visaoConfig.labelAlternativo : 'Operacional Limpa (sem Crystian)'}
             </span>
           )}
           <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">

@@ -83,6 +83,10 @@ import { CycleNavigationBar } from './CycleNavigationBar';
 import { FutureCashRadarCard } from './FutureCashRadarCard';
 import { GlobalFinanceSearch } from './GlobalFinanceSearch';
 import { HistoricalAnalyticsSection } from './HistoricalAnalyticsSection';
+import {
+  resolverConfigVisaoCiclo,
+  sanitizarModoVisao,
+} from '../utils/fechamentoGovernanca';
 
 export type FluxoViewMode = 'balanco' | 'entradas';
 
@@ -160,9 +164,13 @@ export function FluxoCaixaTab({
     'todos'
   );
   const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
-  const isPreEvandroCycle = selectedCompetencia < PARTNERSHIP_START_COMPETENCIA;
+  const visaoConfig = useMemo(
+    () => resolverConfigVisaoCiclo(selectedCompetencia),
+    [selectedCompetencia]
+  );
+  const isPreEvandroCycle = visaoConfig.mostrarToggleSemCrystian;
   const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
-    ? cashViewMode
+    ? sanitizarModoVisao(selectedCompetencia, cashViewMode)
     : 'caixa_real';
 
   useEffect(() => {
@@ -1156,7 +1164,7 @@ export function FluxoCaixaTab({
                       : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
                   }`}
                 >
-                  Operacional Limpa (sem Crystian)
+                  {visaoConfig.labelAlternativo}
                 </button>
               </div>
             ) : (

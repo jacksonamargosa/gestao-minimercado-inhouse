@@ -83,6 +83,10 @@ import { CycleVisualAnalysisAccordion } from './CycleVisualAnalysisAccordion';
 import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
+import {
+  resolverConfigVisaoCiclo,
+  sanitizarModoVisao,
+} from '../utils/fechamentoGovernanca';
 
 function formatCurrencyInputValue(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '';
@@ -309,19 +313,23 @@ export function FechamentoConfigTab({
   const [showLagTooltip, setShowLagTooltip] = useState(false);
   const [activeTooltipKey, setActiveTooltipKey] = useState<string | null>(null);
   const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
-  const isPreEvandroCycle = selectedCompetencia < PARTNERSHIP_START_COMPETENCIA;
+  const visaoConfig = useMemo(
+    () => resolverConfigVisaoCiclo(selectedCompetencia),
+    [selectedCompetencia]
+  );
+  const isPreEvandroCycle = visaoConfig.mostrarToggleSemCrystian;
   const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
-    ? cashViewMode
+    ? sanitizarModoVisao(selectedCompetencia, cashViewMode)
     : 'caixa_real';
   const [showRawConsolidatedBreakdown, setShowRawConsolidatedBreakdown] = useState(false);
   const [categoriesDrawerOpen, setCategoriesDrawerOpen] = useState(false);
 
   useEffect(() => {
     setShowRawConsolidatedBreakdown(false);
-    if (selectedCompetencia >= PARTNERSHIP_START_COMPETENCIA) {
+    if (!visaoConfig.mostrarToggleSemCrystian) {
       setCashViewMode('caixa_real');
     }
-  }, [selectedCompetencia]);
+  }, [selectedCompetencia, visaoConfig.mostrarToggleSemCrystian]);
   const [techDrawerOpen, setTechDrawerOpen] = useState(false);
   const [lockedDupDetailsOpen, setLockedDupDetailsOpen] = useState(false);
   const [copiedWhatsapp7030, setCopiedWhatsapp7030] = useState(false);
@@ -3030,7 +3038,7 @@ export function FechamentoConfigTab({
         selectedCompetencia={selectedCompetencia}
         cashViewMode={effectiveCashViewMode}
         partnershipOnly={true}
-        defaultCollapsed={true}
+        defaultCollapsed={!visaoConfig.governancaExpandidaPorPadrao}
         onSelectCompetencia={onChangeCompetencia}
       />
 

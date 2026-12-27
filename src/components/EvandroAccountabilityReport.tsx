@@ -18,6 +18,7 @@ import {
   formatISOToBR,
   formatMoney,
 } from '../utils/format';
+import { montarNotaConciliacaoZeu } from '../utils/fechamentoGovernanca';
 
 interface EvandroAccountabilityReportProps {
   snapshot: EvandroReportSnapshot;
@@ -51,6 +52,11 @@ export function EvandroAccountabilityReport({
   const totalEntradasCiclo = Number(
     (snapshot.totalEntradasCiclo ?? snapshot.interShoppbudPlusPagbank + snapshot.zeuGross).toFixed(2)
   );
+  const notaConciliacaoZeu = montarNotaConciliacaoZeu({
+    entradasInter: snapshot.interShoppbudPlusPagbank,
+    blocoZeu: snapshot.zeuGross,
+    totalEntradasCiclo,
+  });
   const hasActiveCeiling = snapshot.restockCeilingActive > 0;
   const restockPctBar = hasActiveCeiling
     ? Math.min(100, Math.max(0, snapshot.restockPctUsed))
@@ -159,14 +165,18 @@ export function EvandroAccountabilityReport({
             <p className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
               1. Resumo Financeiro do Ciclo
             </p>
-            <div className="rounded-lg bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/20 px-2.5 py-1.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0]">
-              <strong>Referência / Defasagem &amp; Conciliação:</strong> Venda Bruta, Retenção e
-              Entradas no Inter refletem as vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong>{' '}
-              recebidas no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>. O{' '}
-              <strong>Bloco Zeu bruto ({formatMoney(snapshot.zeuGross, hideValues)})</strong> recebido
-              no mês soma-se às Entradas no Inter para compor o{' '}
-              <strong>Total de Entradas ({formatMoney(totalEntradasCiclo, hideValues)})</strong> do
-              resultado líquido (comissão 20% e fixo da Zeu constam nos Compromissos / Saídas).
+            <div className="rounded-lg bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/20 px-2.5 py-1.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0] space-y-1">
+              <p>
+                <strong>Referência / Defasagem:</strong> Venda Bruta, Retenção e Entradas no Inter
+                refletem as vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong> recebidas
+                no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>.
+              </p>
+              <p>
+                <strong>Conciliação de Entradas:</strong>{' '}
+                {hideValues
+                  ? 'Entradas no Inter + Bloco Zeu compõem o Total de Entradas do ciclo.'
+                  : notaConciliacaoZeu}
+              </p>
             </div>
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
@@ -504,17 +514,17 @@ export function EvandroAccountabilityReport({
                 <h2 className="text-xs font-bold uppercase tracking-wider text-[#475569]">
                   Resumo Financeiro do Ciclo
                 </h2>
-                <p className="text-[11px] text-[#334155] bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg px-3 py-1.5">
-                  <strong>Nota de defasagem e conciliação:</strong> Venda Bruta, Retenção e Entradas
-                  no Inter ({pwaInhouseEntry > 0 ? 'PWA + ' : ''}Shoppbud + PagBank) referem-se às
-                  vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong> recebidas no caixa
-                  de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>. O{' '}
-                  <strong>Bloco Zeu bruto ({formatBRL(snapshot.zeuGross)})</strong> recebido no ciclo
-                  soma-se às Entradas no Inter para formar o{' '}
-                  <strong>Total de Entradas ({formatBRL(totalEntradasCiclo)})</strong> utilizado no
-                  Resultado Líquido (enquanto a comissão 20% e o fixo da Zeu entram nos Compromissos /
-                  Despesas).
-                </p>
+                <div className="text-[11px] text-[#334155] bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg px-3 py-2 space-y-1">
+                  <p>
+                    <strong>Nota de defasagem:</strong> Venda Bruta, Retenção e Entradas no Inter (
+                    {pwaInhouseEntry > 0 ? 'PWA + ' : ''}Shoppbud + PagBank) referem-se às vendas de{' '}
+                    <strong>{formatCompetenciaLong(salesRefComp)}</strong> recebidas no caixa de{' '}
+                    <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>.
+                  </p>
+                  <p>
+                    <strong>Conciliação Bloco Zeu:</strong> {notaConciliacaoZeu}
+                  </p>
+                </div>
                 <table className="w-full text-xs border-collapse">
                   <tbody className="divide-y divide-[#E2E8F0]">
                     <tr>

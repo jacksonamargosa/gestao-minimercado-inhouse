@@ -329,6 +329,17 @@ export function FaturasCartoesTab({
   const [parsedItems, setParsedItems] = useState<ParsedInvoiceItem[]>([]);
   const [parseResult, setParseResult] = useState<InvoiceParseResult | null>(null);
   const [includeCurrentLine, setIncludeCurrentLine] = useState(true);
+  const [importFilterSuspectsOnly, setImportFilterSuspectsOnly] = useState(false);
+  const [editingPreviewItemId, setEditingPreviewItemId] = useState<string | null>(null);
+  const [previewEditDesc, setPreviewEditDesc] = useState('');
+  const [previewEditAmount, setPreviewEditAmount] = useState('');
+  const [previewEditCurrInst, setPreviewEditCurrInst] = useState('1');
+  const [previewEditTotalInst, setPreviewEditTotalInst] = useState('1');
+  const [removingPreviewItemId, setRemovingPreviewItemId] = useState<string | null>(null);
+  const [showAdjustmentComposer, setShowAdjustmentComposer] = useState(false);
+  const [adjDescription, setAdjDescription] = useState('');
+  const [adjAmountInput, setAdjAmountInput] = useState('');
+  const [adjKind, setAdjKind] = useState<'encargo' | 'abatimento'>('encargo');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importSectionRef = useRef<HTMLElement | null>(null);
   const handledImportSignalRef = useRef<number>(openImportSignal);
@@ -904,6 +915,16 @@ export function FaturasCartoesTab({
 
     if (built.transactions.length > 0 || built.replaceTransactionIds.length > 0) {
       const enriched = built.transactions.map((tx) => {
+        const isExplicitAdjustmentOrCharge =
+          tx.category === 'Impostos, Taxas e Bancos' ||
+          /ajuste\s*\/?\s*(encargos|abatimento|cr[eé]dito)|encargos?\s+fatura/i.test(tx.description);
+        if (isExplicitAdjustmentOrCharge) {
+          return {
+            ...tx,
+            category: 'Impostos, Taxas e Bancos' as ExpenseCategory,
+            subcategory: 'Ajustes / Encargos de Fatura',
+          };
+        }
         const inf = inferCategoryAndSubcategory(tx.description, 'cartao', undefined, categories);
         return {
           ...tx,
@@ -984,37 +1005,71 @@ export function FaturasCartoesTab({
     setParsedItems([]);
     setParseResult(null);
     setImportText('');
+    setImportFilterSuspectsOnly(false);
+    setEditingPreviewItemId(null);
+    setRemovingPreviewItemId(null);
+    setShowAdjustmentComposer(false);
     lastImportSourceRef.current = null;
     setShowImport(false);
   };
 
-  const handleAddResumoAdjustmentLine = () => {
-    if (importSummary.pdfTotal === null || importSummary.pdfDiff === null) return;
-    const missingFromResumo = Number((importSummary.pdfTotal - importSummary.selectedDebitsTotal).toFixed(2));
-    if (Math.abs(missingFromResumo) <= 0.01) return;
-    const absAmount = Number(Math.abs(missingFromResumo).toFixed(2));
+  const resetPreviewAuxiliaryState = () => {
+    setImportFilterSuspectsOnly(false);
+    setEditingPreviewItemId(null);
+    setRemovingPreviewItemId(null);
+    setShowAdjustmentComposer(false);
+  };
+
+  const handleOpenAdjustmentComposer = () => {
+    const missingFromResumo =
+      importSummary.pdfTotal !== null
+        ? Number((importSummary.pdfTotal - importSummary.selectedDebitsTotal).toFixed(2))
+        : 0;
+    const isAbatimento = missingFromResumo < -0.01;
+    const absSuggested = Number(Math.abs(missingFromResumo).toFixed(2));
+    setAdjKind(isAbatimento ? 'abatimento' : 'encargo');
+    setAdjDescription(
+      isAbatimento
+        ? `Ajuste/Abatimento Fatura ${importCard} (Resumo vs. Lançamentos)`
+        : `Ajuste/Encargos Fatura ${importCard} (Resumo vs. Lançamentos)`
+    );
+    setAdjAmountInput(
+      absSuggested > 0 ? absSuggested.toFixed(2).replace('.', ',') : ''
+    );
+    setShowAdjustmentComposer(true);
+  };
+
+  const handleConfirmAddAdjustment = (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    const parsedAbs = Math.abs(parseBRL(adjAmountInput));
+    if (!Number.isFinite(parsedAbs) || parsedAbs < 0.01) {
+      onNotify('Informe um valor válido (> R$ 0,00) para o ajuste/encargo.', 'warning');
+      return;
+    }
+    const signedAmount = Number((adjKind === 'abatimento' ? -parsedAbs : parsedAbs).toFixed(2));
     const desc =
-      missingFromResumo > 0
-        ? `Ajuste/Encargos Fatura ${importCard} (Resumo vs. Lançamentos)`
-        : `Ajuste/Crédito Fatura ${importCard} (Resumo vs. Lançamentos)`;
+      adjDescription.trim() ||
+      (adjKind === 'abatimento'
+        ? `Ajuste/Abatimento Fatura ${importCard}`
+        : `Ajuste/Encargos Fatura ${importCard}`);
     const dueDate = parseResult?.detectedDueDate || `${importCompetencia}-10`;
     const newItem: ParsedInvoiceItem = {
       tempId: `ADJ-${Date.now()}`,
       selected: true,
       cardName: importCard,
-      category: missingFromResumo > 0 ? 'encargo' : 'desconto',
+      category: 'encargo',
       expenseCategory: 'Impostos, Taxas e Bancos',
       description: desc,
       normalizedDescription: desc.toLowerCase().replace(/[^a-z0-9]/g, ''),
       purchaseDate: dueDate,
       dueDate,
       invoiceCompetencia: importCompetencia,
-      installmentAmount: absAmount,
+      installmentAmount: signedAmount,
       currentInstallment: 1,
       totalInstallments: 1,
       isLastInstallment: true,
-      canonicalKey: `adj|${importCard}|${importCompetencia}|${Math.round(absAmount * 100)}`,
-      antiDuplicateKey: `${importCard}|${dueDate}|${absAmount.toFixed(2)}|1/1`,
+      canonicalKey: `adj|${importCard}|${importCompetencia}|${Math.round(signedAmount * 100)}|${Date.now()}`,
+      antiDuplicateKey: `${importCard}|${dueDate}|${signedAmount.toFixed(2)}|1/1`,
       isDuplicate: false,
       importClassification: 'novo',
       futureInstallmentsToCreate: 0,
@@ -1023,7 +1078,82 @@ export function FaturasCartoesTab({
       rawLine: desc,
     };
     setParsedItems((prev) => [...prev, newItem]);
-    onNotify(`Linha "${desc}" (${formatMoney(absAmount, hideValues)}) adicionada para fechar com o Resumo.`);
+    setShowAdjustmentComposer(false);
+    onNotify(
+      `Linha "${desc}" (${signedAmount < 0 ? '− ' : ''}${formatMoney(Math.abs(signedAmount), hideValues)}) adicionada fora de Compras de Reposição.`
+    );
+  };
+
+  const handleStartEditPreviewItem = (item: ParsedInvoiceItem) => {
+    setRemovingPreviewItemId(null);
+    setEditingPreviewItemId(item.tempId);
+    setPreviewEditDesc(item.description);
+    setPreviewEditAmount(
+      Math.abs(item.installmentAmount).toFixed(2).replace('.', ',')
+    );
+    setPreviewEditCurrInst(String(item.currentInstallment || 1));
+    setPreviewEditTotalInst(String(item.totalInstallments || 1));
+  };
+
+  const handleSaveEditPreviewItem = () => {
+    if (!editingPreviewItemId) return;
+    const target = parsedItems.find((p) => p.tempId === editingPreviewItemId);
+    if (!target) {
+      setEditingPreviewItemId(null);
+      return;
+    }
+    const rawTrimmed = previewEditAmount.trim();
+    const isNegativeInput =
+      rawTrimmed.startsWith('-') || rawTrimmed.startsWith('−') || target.installmentAmount < 0;
+    const parsedAbs = Math.abs(parseBRL(rawTrimmed.replace(/^[−-]/, '')));
+    if (!Number.isFinite(parsedAbs) || parsedAbs < 0.01) {
+      onNotify('Informe um valor válido (> R$ 0,00) para a linha da fatura.', 'warning');
+      return;
+    }
+    const nextAmount = Number((isNegativeInput && rawTrimmed.match(/^[−-]/) ? -parsedAbs : parsedAbs).toFixed(2));
+    const nextDesc = previewEditDesc.trim() || target.description;
+    const nextTotal = Math.max(1, Math.min(48, Number.parseInt(previewEditTotalInst, 10) || 1));
+    const nextCurr = Math.max(1, Math.min(nextTotal, Number.parseInt(previewEditCurrInst, 10) || 1));
+    const remainingFuture = Math.max(0, nextTotal - nextCurr);
+    const nextProjectedCycles: string[] = [];
+    for (let step = 1; step <= remainingFuture; step += 1) {
+      nextProjectedCycles.push(addMonthsToCompetencia(importCompetencia, step));
+    }
+
+    setParsedItems((prev) =>
+      prev.map((p) =>
+        p.tempId === editingPreviewItemId
+          ? {
+              ...p,
+              description: nextDesc,
+              normalizedDescription: nextDesc.toLowerCase().replace(/[^a-z0-9]/g, ''),
+              installmentAmount: nextAmount,
+              currentInstallment: nextCurr,
+              totalInstallments: nextTotal,
+              isLastInstallment: nextCurr >= nextTotal,
+              futureInstallmentsToCreate: remainingFuture,
+              projectedTargetCycles: nextProjectedCycles,
+              antiDuplicateKey: `${p.cardName}|${p.purchaseDate}|${nextAmount.toFixed(2)}|${nextCurr}/${nextTotal}`,
+            }
+          : p
+      )
+    );
+    setEditingPreviewItemId(null);
+    onNotify('Linha atualizada na prévia da fatura.');
+  };
+
+  const handleUncheckPreviewItem = (tempId: string) => {
+    setParsedItems((prev) =>
+      prev.map((p) => (p.tempId === tempId ? { ...p, selected: false } : p))
+    );
+    setRemovingPreviewItemId(null);
+  };
+
+  const handleRemovePreviewItem = (tempId: string) => {
+    setParsedItems((prev) => prev.filter((p) => p.tempId !== tempId));
+    if (editingPreviewItemId === tempId) setEditingPreviewItemId(null);
+    setRemovingPreviewItemId(null);
+    onNotify('Linha removida da prévia de importação.');
   };
 
   const handleExportCleanCsv = () => {
@@ -1101,6 +1231,91 @@ export function FaturasCartoesTab({
       linkedCount,
     };
   }, [parsedItems, parseResult]);
+
+  // Deterministic difference diagnostics when |Total Calculado - Total Impresso| > R$ 0,01
+  const importDiagnostics = useMemo(() => {
+    const hasDiff =
+      importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.01;
+    const absDiff = importSummary.pdfDiff !== null ? Math.abs(importSummary.pdfDiff) : 0;
+    const suspectReasonsByTempId = new Map<string, string[]>();
+
+    if (!hasDiff) {
+      return {
+        hasDiff: false,
+        absDiff: 0,
+        suspectReasonsByTempId,
+        suspectCount: 0,
+        creditsMatchHint: false,
+        saldoAnteriorMatchHint: false,
+      };
+    }
+
+    // Detect in-preview duplicate fingerprints (normalized description + amount + purchaseDate)
+    const fpCount = new Map<string, number>();
+    for (const item of importSummary.debitItems) {
+      const fp = `${item.normalizedDescription}|${Math.abs(item.installmentAmount).toFixed(2)}|${item.purchaseDate}`;
+      fpCount.set(fp, (fpCount.get(fp) || 0) + 1);
+    }
+
+    const twoMonthsBeforeCycle = addMonthsToCompetencia(importCompetencia, -2);
+
+    for (const item of importSummary.debitItems) {
+      const reasons: string[] = [];
+      const itemAbs = Math.abs(item.installmentAmount);
+
+      if (Math.abs(itemAbs - absDiff) <= 0.02) {
+        reasons.push('Valor = delta');
+      } else if (absDiff >= 5 && Math.abs(itemAbs - absDiff) <= Math.max(2, absDiff * 0.12)) {
+        reasons.push('Próximo ao delta');
+      }
+
+      const fp = `${item.normalizedDescription}|${itemAbs.toFixed(2)}|${item.purchaseDate}`;
+      if (item.isDuplicate || (fpCount.get(fp) || 0) > 1) {
+        reasons.push('Duplicidade provável');
+      }
+
+      const purchaseYM = (item.purchaseDate || '').slice(0, 7);
+      const invalidInstallment =
+        item.currentInstallment < 1 || item.currentInstallment > item.totalInstallments;
+      const dateAfterCycle = /^\d{4}-\d{2}$/.test(purchaseYM) && purchaseYM > importCompetencia;
+      const singleOldDate =
+        item.totalInstallments === 1 &&
+        /^\d{4}-\d{2}$/.test(purchaseYM) &&
+        purchaseYM < twoMonthsBeforeCycle;
+      if (invalidInstallment || dateAfterCycle || singleOldDate) {
+        reasons.push('Data/parcela fora do ciclo');
+      }
+
+      if (reasons.length > 0) {
+        suspectReasonsByTempId.set(item.tempId, reasons);
+      }
+    }
+
+    const creditsMatchHint =
+      importSummary.creditsAndDiscountsTotal > 0 &&
+      Math.abs(importSummary.creditsAndDiscountsTotal - absDiff) <= 0.05;
+    const saldoAnteriorMatchHint =
+      importSummary.saldoAnteriorTotal > 0 &&
+      Math.abs(importSummary.saldoAnteriorTotal - absDiff) <= 0.05;
+
+    return {
+      hasDiff,
+      absDiff,
+      suspectReasonsByTempId,
+      suspectCount: suspectReasonsByTempId.size,
+      creditsMatchHint,
+      saldoAnteriorMatchHint,
+    };
+  }, [importSummary, importCompetencia]);
+
+  const visiblePreviewDebitItems = useMemo(() => {
+    if (!importFilterSuspectsOnly || !importDiagnostics.hasDiff) {
+      return importSummary.debitItems;
+    }
+    return importSummary.debitItems.filter((item) =>
+      importDiagnostics.suspectReasonsByTempId.has(item.tempId)
+    );
+  }, [importFilterSuspectsOnly, importDiagnostics, importSummary.debitItems]);
 
   const handleFilterClick = (filter: OfficialPaymentFilter) => {
     if (filter === 'Boletos e Pix') {
@@ -1671,6 +1886,7 @@ export function FaturasCartoesTab({
                           onClick={() => {
                             setParsedItems([]);
                             setParseResult(null);
+                            resetPreviewAuxiliaryState();
                           }}
                           aria-label="Fechar prévia"
                           className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-[#475569] hover:bg-[#E2E8F0]/60 dark:hover:bg-[#1E293B]"
@@ -1733,29 +1949,121 @@ export function FaturasCartoesTab({
                       </div>
                     </div>
 
-                    {/* Divergence / Manual-Match Warnings */}
+                    {/* Divergence Diagnostics / Adjustment Composer / Manual-Match Warnings */}
                     <div className="px-5 pt-3 space-y-2">
-                      {importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.01 && (
-                        <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-start gap-2 min-w-0 flex-1">
-                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                            <span>
-                              <strong>Atenção à divergência (&gt; R$ 0,01):</strong> o total oficial do Resumo difere em{' '}
-                              <strong className="num-value">
-                                {formatMoney(Math.abs(importSummary.pdfDiff), hideValues)}
-                              </strong>{' '}
-                              da soma dos Lançamentos. Adicione uma linha explícita de <strong>Ajuste/Encargos</strong> ou confirme o ajuste antes de travar o ciclo.
-                            </span>
+                      {importDiagnostics.hasDiff && importSummary.pdfDiff !== null && (
+                        <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-start gap-2 min-w-0 flex-1">
+                              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                              <div>
+                                <p className="font-bold">
+                                  Possível origem da diferença ({importSummary.pdfDiff > 0 ? '+' : '−'}{' '}
+                                  {formatMoney(importDiagnostics.absDiff, hideValues)}):
+                                </p>
+                                <p className="text-[11px] mt-0.5">
+                                  {importSummary.pdfDiff > 0
+                                    ? 'A soma dos Lançamentos está acima do Total Impresso — revise duplicidades, itens fora do ciclo ou lance um ajuste/abatimento.'
+                                    : 'A soma dos Lançamentos está abaixo do Total Impresso — encargos/juros/IOF ou item ausente podem explicar a diferença.'}
+                                  {importDiagnostics.creditsMatchHint
+                                    ? ` Dica: Créditos/Descontos separados (${formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}) batem com o delta.`
+                                    : ''}
+                                  {importDiagnostics.saldoAnteriorMatchHint
+                                    ? ` Dica: Saldo Anterior separado (${formatMoney(importSummary.saldoAnteriorTotal, hideValues)}) bate com o delta.`
+                                    : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setImportFilterSuspectsOnly((v) => !v)}
+                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold border transition-colors ${
+                                  importFilterSuspectsOnly
+                                    ? 'bg-[#0F172A] text-white border-transparent dark:bg-[#F8FAFC] dark:text-[#0F172A]'
+                                    : 'bg-white/90 dark:bg-[#141B29] text-[#92400E] dark:text-[#FCD34D] border-[#B45309]/40 hover:bg-white'
+                                }`}
+                              >
+                                <Search className="w-3.5 h-3.5" />
+                                <span>
+                                  Suspeitos / Delta ({importDiagnostics.suspectCount})
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleOpenAdjustmentComposer}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#B45309] text-white px-2.5 py-1.5 text-[11px] font-bold hover:bg-[#92400E]"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>
+                                  + Adicionar Ajuste / Encargos (
+                                  {formatMoney(importDiagnostics.absDiff, hideValues)})
+                                </span>
+                              </button>
+                            </div>
                           </div>
-                          {importSummary.pdfDiff < -0.01 && (
-                            <button
-                              type="button"
-                              onClick={handleAddResumoAdjustmentLine}
-                              className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#B45309] text-white px-2.5 py-1.5 text-[11px] font-bold hover:bg-[#92400E]"
+
+                          {showAdjustmentComposer && (
+                            <form
+                              onSubmit={handleConfirmAddAdjustment}
+                              className="pt-2 border-t border-[#B45309]/25 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
                             >
-                              <Plus className="w-3.5 h-3.5" />
-                              Adicionar Ajuste/Encargos ({formatMoney(Math.abs(importSummary.pdfDiff), hideValues)})
-                            </button>
+                              <div className="sm:col-span-5">
+                                <label className="block text-[10px] font-bold uppercase tracking-wider mb-0.5">
+                                  Descrição (fora de Compras de Reposição)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={adjDescription}
+                                  onChange={(e) => setAdjDescription(e.target.value)}
+                                  className="w-full min-h-[34px] px-2.5 rounded-lg border border-[#B45309]/40 bg-white dark:bg-[#141B29] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+                                  placeholder="Ex.: Ajuste/Encargos Fatura"
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="block text-[10px] font-bold uppercase tracking-wider mb-0.5">
+                                  Tipo do Ajuste
+                                </label>
+                                <select
+                                  value={adjKind}
+                                  onChange={(e) =>
+                                    setAdjKind(e.target.value as 'encargo' | 'abatimento')
+                                  }
+                                  className="w-full min-h-[34px] px-2 rounded-lg border border-[#B45309]/40 bg-white dark:bg-[#141B29] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                                >
+                                  <option value="encargo">Encargo / Taxa (+)</option>
+                                  <option value="abatimento">Abatimento / Estorno (−)</option>
+                                </select>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block text-[10px] font-bold uppercase tracking-wider mb-0.5">
+                                  Valor (R$)
+                                </label>
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  value={adjAmountInput}
+                                  onChange={(e) => setAdjAmountInput(e.target.value)}
+                                  className="w-full min-h-[34px] px-2.5 rounded-lg border border-[#B45309]/40 bg-white dark:bg-[#141B29] text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                                  placeholder="0,00"
+                                />
+                              </div>
+                              <div className="sm:col-span-2 flex items-center gap-1.5">
+                                <button
+                                  type="submit"
+                                  className="flex-1 min-h-[34px] px-2.5 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-[11px] font-bold"
+                                >
+                                  Incluir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAdjustmentComposer(false)}
+                                  className="min-h-[34px] px-2 rounded-lg border border-[#B45309]/35 bg-white/80 dark:bg-[#141B29] text-[11px] font-semibold"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </form>
                           )}
                         </div>
                       )}
@@ -1786,6 +2094,15 @@ export function FaturasCartoesTab({
                               Possível match manual: {importSummary.manualMatchCount}
                             </span>
                           )}
+                          {importFilterSuspectsOnly && importDiagnostics.hasDiff && (
+                            <button
+                              type="button"
+                              onClick={() => setImportFilterSuspectsOnly(false)}
+                              className="px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] font-bold text-[11px] hover:underline"
+                            >
+                              Filtro: Suspeitos / Delta · Mostrar todos ({importSummary.debitItems.length})
+                            </button>
+                          )}
                         </div>
                         <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#475569] dark:text-[#94A3B8] cursor-pointer">
                           <input
@@ -1802,18 +2119,37 @@ export function FaturasCartoesTab({
                     {/* Scrollable Items List */}
                     <div className="flex-1 overflow-y-auto px-5 py-3 space-y-3">
                       <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl overflow-hidden">
-                        {importSummary.debitItems.map((item) => {
+                        {visiblePreviewDebitItems.length === 0 && (
+                          <div className="px-4 py-6 text-center text-xs text-[#64748B] dark:text-[#94A3B8] space-y-2">
+                            <p>Nenhuma linha sinalizada no filtro Suspeitos / Delta.</p>
+                            <button
+                              type="button"
+                              onClick={() => setImportFilterSuspectsOnly(false)}
+                              className="px-3 py-1 rounded-lg bg-[#0057B8] text-white text-[11px] font-bold"
+                            >
+                              Mostrar todos os lançamentos ({importSummary.debitItems.length})
+                            </button>
+                          </div>
+                        )}
+                        {visiblePreviewDebitItems.map((item) => {
                           const isManualMatch =
                             item.importClassification === 'possivel_match_manual';
+                          const suspectReasons =
+                            importDiagnostics.suspectReasonsByTempId.get(item.tempId) || [];
+                          const isSuspect = suspectReasons.length > 0;
+                          const isEditingRow = editingPreviewItemId === item.tempId;
+                          const isRemovingRow = removingPreviewItemId === item.tempId;
                           return (
                             <div
                               key={item.tempId}
                               className={`px-3.5 py-2.5 flex flex-col gap-2 text-xs ${
-                                isManualMatch
-                                  ? 'bg-[#7C3AED]/5 dark:bg-[#8B5CF6]/10'
-                                  : item.isDuplicate
-                                    ? 'bg-[#F8FAFC] dark:bg-[#0B0F17]/70 opacity-80'
-                                    : 'bg-white dark:bg-[#141B29]'
+                                isSuspect
+                                  ? 'border-l-4 border-l-[#D97706] dark:border-l-[#F59E0B] bg-[#FEF3C7]/25 dark:bg-[#F59E0B]/8'
+                                  : isManualMatch
+                                    ? 'bg-[#7C3AED]/5 dark:bg-[#8B5CF6]/10'
+                                    : item.isDuplicate || !item.selected
+                                      ? 'bg-[#F8FAFC] dark:bg-[#0B0F17]/70 opacity-75'
+                                      : 'bg-white dark:bg-[#141B29]'
                               }`}
                             >
                               <div className="flex items-start justify-between gap-3">
@@ -1841,7 +2177,13 @@ export function FaturasCartoesTab({
                                   />
                                   <div className="min-w-0">
                                     <div className="flex flex-wrap items-center gap-1.5">
-                                      <p className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                                      <p
+                                        className={`font-bold truncate ${
+                                          item.selected
+                                            ? 'text-[#0F172A] dark:text-[#F8FAFC]'
+                                            : 'text-[#64748B] line-through'
+                                        }`}
+                                      >
                                         {item.description}
                                       </p>
                                       {item.importClassification === 'novo' && (
@@ -1859,12 +2201,26 @@ export function FaturasCartoesTab({
                                           Possível match manual
                                         </span>
                                       )}
+                                      {item.expenseCategory === 'Impostos, Taxas e Bancos' &&
+                                        item.category === 'encargo' && (
+                                          <span className="px-1.5 py-0.5 rounded bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC] text-[10px] font-bold">
+                                            Ajuste / Encargo (fora Reposição)
+                                          </span>
+                                        )}
+                                      {suspectReasons.map((reason) => (
+                                        <span
+                                          key={reason}
+                                          className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/25 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold"
+                                        >
+                                          {reason}
+                                        </span>
+                                      ))}
                                     </div>
-                                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                                    <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
                                       {formatISOToBR(item.purchaseDate)} · Parcela{' '}
                                       {item.currentInstallment}/{item.totalInstallments}
                                       {item.category === 'tarifa_anuidade' ? ' · Anuidade/Tarifa' : ''}
-                                      {item.category === 'encargo' ? ' · Encargo' : ''}
+                                      {item.category === 'encargo' ? ' · Encargo/Ajuste' : ''}
                                       {item.futureInstallmentsToCreate > 0 &&
                                       item.projectedTargetCycles &&
                                       item.projectedTargetCycles.length > 0
@@ -1918,10 +2274,164 @@ export function FaturasCartoesTab({
                                     )}
                                   </div>
                                 </label>
-                                <span className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
-                                  {formatMoney(item.installmentAmount, hideValues)}
-                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span
+                                    className={`font-extrabold num-value ${
+                                      item.installmentAmount < 0
+                                        ? 'text-[#047857] dark:text-[#10B981]'
+                                        : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                                    }`}
+                                  >
+                                    {item.installmentAmount < 0 ? '− ' : ''}
+                                    {formatMoney(Math.abs(item.installmentAmount), hideValues)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditPreviewItem(item)}
+                                    title="Editar linha na prévia"
+                                    aria-label={`Editar ${item.description}`}
+                                    className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0057B8] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B] transition-colors"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingPreviewItemId(null);
+                                      setRemovingPreviewItemId((cur) =>
+                                        cur === item.tempId ? null : item.tempId
+                                      );
+                                    }}
+                                    title="Desmarcar ou remover linha da prévia"
+                                    aria-label={`Excluir ou desmarcar ${item.description}`}
+                                    className="p-1.5 rounded-lg text-[#64748B] hover:text-[#B91C1C] hover:bg-[#FEE2E2]/60 dark:hover:bg-[#EF4444]/15 transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </div>
+
+                              {/* Inline Row Editor (descrição, valor, parcela k/N) */}
+                              {isEditingRow && (
+                                <div className="pl-6 pt-2 border-t border-[#E2E8F0] dark:border-[#243044] grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                                  <div className="sm:col-span-5">
+                                    <label className="block text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8] mb-0.5">
+                                      Descrição
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={previewEditDesc}
+                                      onChange={(e) => setPreviewEditDesc(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          handleSaveEditPreviewItem();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingPreviewItemId(null);
+                                        }
+                                      }}
+                                      className="w-full min-h-[32px] px-2 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0B0F17] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
+                                    />
+                                  </div>
+                                  <div className="sm:col-span-2">
+                                    <label className="block text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8] mb-0.5">
+                                      Valor (R$)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={previewEditAmount}
+                                      onChange={(e) => setPreviewEditAmount(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          handleSaveEditPreviewItem();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingPreviewItemId(null);
+                                        }
+                                      }}
+                                      className="w-full min-h-[32px] px-2 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0B0F17] text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                                    />
+                                  </div>
+                                  <div className="sm:col-span-3 flex items-center gap-1">
+                                    <div className="flex-1">
+                                      <label className="block text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8] mb-0.5">
+                                        Parc. (k)
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={48}
+                                        value={previewEditCurrInst}
+                                        onChange={(e) => setPreviewEditCurrInst(e.target.value)}
+                                        className="w-full min-h-[32px] px-2 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0B0F17] text-xs num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                                      />
+                                    </div>
+                                    <span className="pt-4 text-[#64748B] font-bold">/</span>
+                                    <div className="flex-1">
+                                      <label className="block text-[10px] font-semibold text-[#475569] dark:text-[#94A3B8] mb-0.5">
+                                        Total (N)
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={48}
+                                        value={previewEditTotalInst}
+                                        onChange={(e) => setPreviewEditTotalInst(e.target.value)}
+                                        className="w-full min-h-[32px] px-2 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0B0F17] text-xs num-value text-[#0F172A] dark:text-[#F8FAFC]"
+                                      />
+                                    </div>
+                                  </div>
+                                  <div className="sm:col-span-2 flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={handleSaveEditPreviewItem}
+                                      className="flex-1 min-h-[32px] px-2 rounded-lg bg-[#0057B8] text-white text-[11px] font-bold hover:bg-[#004694]"
+                                    >
+                                      Salvar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingPreviewItemId(null)}
+                                      className="min-h-[32px] px-2 rounded-lg border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1]"
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Inline Remove / Uncheck Choice */}
+                              {isRemovingRow && (
+                                <div className="pl-6 pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-[#475569] dark:text-[#94A3B8] font-medium">
+                                    Ação para esta linha na prévia:
+                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUncheckPreviewItem(item.tempId)}
+                                      className="px-2.5 py-1 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-[#0F172A] dark:text-[#F8FAFC] font-semibold hover:border-[#0057B8]"
+                                    >
+                                      Desmarcar da importação
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemovePreviewItem(item.tempId)}
+                                      className="px-2.5 py-1 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white font-bold"
+                                    >
+                                      Remover da lista
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRemovingPreviewItemId(null)}
+                                      className="px-2 py-1 rounded-lg text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+                                    >
+                                      Cancelar
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
 
                               {/* Explicit resolution buttons for Possível match manual */}
                               {isManualMatch && item.selected && (
@@ -2033,6 +2543,7 @@ export function FaturasCartoesTab({
                           onClick={() => {
                             setParsedItems([]);
                             setParseResult(null);
+                            resetPreviewAuxiliaryState();
                           }}
                           className="min-h-[42px] px-4 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1]"
                         >

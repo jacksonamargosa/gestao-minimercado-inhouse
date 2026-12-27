@@ -31,6 +31,7 @@ import {
   formatMoney,
 } from '../utils/format';
 import type { ThemeMode } from '../hooks/useTheme';
+import { resolverConfigVisaoCiclo } from '../utils/fechamentoGovernanca';
 
 type ChartViewMode = 'conjunto' | 'fases' | 'anual';
 
@@ -153,9 +154,7 @@ export function HistoricalAnalyticsSection({
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {rangeSubtitle} · Corte da Parceria 70/30 em Mar/26
               {cashViewMode === 'operacional_limpa'
-                ? selectedCompetencia < PARTNERSHIP_START_COMPETENCIA
-                  ? ' · Modo Operacional Limpa (sem Crystian)'
-                  : ' · Visão Operacional'
+                ? ` · ${resolverConfigVisaoCiclo(selectedCompetencia).labelAlternativo}`
                 : ''}
             </p>
           </div>

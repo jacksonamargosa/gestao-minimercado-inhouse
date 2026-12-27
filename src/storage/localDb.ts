@@ -61,6 +61,7 @@ import {
   normalizeToISODate,
 } from '../utils/format';
 import { saveDBToIndexedDB } from './indexedDbMirror';
+import { montarNotaConciliacaoZeu } from '../utils/fechamentoGovernanca';
 
 export const DB_STORAGE_KEY = 'inhouse_minimercado_db_v2';
 export const PRE_MIGRATION_BACKUP_KEY = 'inhouse_pre_migration_backup_v1';
@@ -4406,11 +4407,16 @@ export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'w
   const totalEntradasCiclo = Number(
     (snap.totalEntradasCiclo ?? snap.interShoppbudPlusPagbank + snap.zeuGross).toFixed(2)
   );
+  const notaConciliacaoZeu = montarNotaConciliacaoZeu({
+    entradasInter: snap.interShoppbudPlusPagbank,
+    blocoZeu: snap.zeuGross,
+    totalEntradasCiclo,
+  });
 
   const lines: string[] = [
     `📊 *Relatório Fechamento Palm Ville — ${formatCompetenciaMMYYYY(snap.competencia)}*`,
     `🗓️ Ciclo de Caixa/Pagamentos: *${periodTitle}* (${snap.status === 'Consolidado' ? 'Consolidado' : 'PRÉVIA'})`,
-    `📌 *Referência / Defasagem:* Venda bruta, Retenção e Entradas no Inter refletem as vendas de *${salesPeriodTitle}* recebidas no caixa de ${periodTitle}, somadas ao *Bloco Zeu bruto (${formatBRL(snap.zeuGross)})* do ciclo para compor o *Total de Entradas (${formatBRL(totalEntradasCiclo)})* usado no resultado líquido.`,
+    `📌 *Referência / Defasagem:* Venda bruta, Retenção e Entradas no Inter refletem as vendas de *${salesPeriodTitle}* recebidas no caixa de ${periodTitle}. ${notaConciliacaoZeu}`,
     `📅 Emissão: ${emittedBR}`,
     ``,
     `💰 *Entradas no Banco Inter & Conciliação*`,

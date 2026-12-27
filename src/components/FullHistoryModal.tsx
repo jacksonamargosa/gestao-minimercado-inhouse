@@ -24,6 +24,7 @@ import {
   type HistoricalPhaseKey,
 } from '../storage/localDb';
 import { formatCompetenciaShort, formatMoney, parseBRL } from '../utils/format';
+import { resolverConfigVisaoCiclo } from '../utils/fechamentoGovernanca';
 
 interface FullHistoryModalProps {
   open: boolean;
@@ -432,7 +433,7 @@ export function FullHistoryModal({
           {/* Cash View Mode Toggle: Caixa Real vs Operacional Limpa (sem Crystian — apenas ciclos pré-2026-03) */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             {phaseFilter !== 'parceria' &&
-            (selectedCompetencia < PARTNERSHIP_START_COMPETENCIA ||
+            (resolverConfigVisaoCiclo(selectedCompetencia).mostrarToggleSemCrystian ||
               phaseFilter === 'legado' ||
               phaseFilter === 'pre_parceria' ||
               filteredTotals.retiradaCrystianTotal > 0) ? (
