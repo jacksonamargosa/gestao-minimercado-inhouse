@@ -9,6 +9,8 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Copy,
+  History,
   Lock,
   Pencil,
   Plus,
@@ -34,6 +36,8 @@ import {
   classifyTransactionFlow,
   computeCycleBillsBreakdown,
   createBillOrPixTransactions,
+  detectBillDomainException,
+  findSameMonthRecurringDuplicate,
   getActiveCards,
   getCategories,
   getLockedCyclesForBillEdit,
@@ -45,10 +49,13 @@ import {
   isCycleLocked,
   matchesPurchaseOriginFilter,
   normalizeDescriptionForKey,
+  normalizeLeneToZeuText,
 } from '../storage/localDb';
 import {
   addMonthsToCompetencia,
+  clampDateInCompetencia,
   formatCompetenciaLong,
+  formatCompetenciaShort,
   formatISOToBR,
   formatMoney,
   getTodayISO,
@@ -98,12 +105,22 @@ interface BoletosPixTabProps {
     }
   ) => void;
   bulkModeSignal?: number;
+  externalEditTx?: FinanceTransaction | null;
+  onClearExternalEditTx?: () => void;
+  onOpenAuditDrawer?: () => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
   originFilter?: PurchaseOriginFilter;
   embedded?: boolean;
 }
 
 type StatusSubFilter = 'todos' | 'alertas' | 'Boleto' | 'Pix' | 'recorrentes' | 'pendentes' | 'pagos';
+
+function clampRawDateToActiveCompetencia(rawDate: string, competencia: string, fallbackDay = 10): string {
+  const parsedDay = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+    ? Number.parseInt(rawDate.slice(8, 10), 10)
+    : fallbackDay;
+  return clampDateInCompetencia(competencia, parsedDay || fallbackDay);
+}
 
 export function BoletosPixTab({
   db,
@@ -121,6 +138,9 @@ export function BoletosPixTab({
   onBulkEditTransactions,
   onBulkDeleteTransactions,
   bulkModeSignal = 0,
+  externalEditTx = null,
+  onClearExternalEditTx,
+  onOpenAuditDrawer,
   onNotify,
   originFilter = 'todos',
   embedded = false,
@@ -132,28 +152,63 @@ export function BoletosPixTab({
     [db, selectedCompetencia]
   );
 
-  // Form State (Boletos e Pix)
+  const monthMinDate = `${selectedCompetencia}-01`;
+  const monthMaxDate = clampDateInCompetencia(selectedCompetencia, 31);
+
+  // Form State (Boletos e Pix) — dueDate ALWAYS clamped inside selectedCompetencia
   const [boletoPixType, setBoletoPixType] = useState<'Boleto' | 'Pix'>('Boleto');
   const [description, setDescription] = useState('');
   const [amountInput, setAmountInput] = useState('');
-  const [dueDate, setDueDate] = useState(getTodayISO);
+  const [dueDate, setDueDate] = useState(() => {
+    const todayDay = Number.parseInt(getTodayISO().slice(8, 10), 10) || 10;
+    return clampDateInCompetencia(selectedCompetencia, todayDay);
+  });
   const [isRecurring, setIsRecurring] = useState(false);
+  const [markAsPartnerAdvance, setMarkAsPartnerAdvance] = useState(false);
   const [categoryOverride, setCategoryOverride] = useState('');
   const [subcategoryOverride, setSubcategoryOverride] = useState('');
   const [note, setNote] = useState('');
   const descriptionInputRef = useRef<HTMLInputElement | null>(null);
   const userPickedTypeRef = useRef(false);
 
+  // Explicit 1-line block / anti-duplicity feedback banner state
+  const [blockFeedback, setBlockFeedback] = useState<{
+    kind: 'locked' | 'duplicate';
+    message: string;
+    existingTx?: FinanceTransaction;
+    pendingForcePayload?: {
+      desc: string;
+      val: number;
+      effectiveDate: string;
+    };
+  } | null>(null);
+
+  const domainNotice = useMemo(
+    () => detectBillDomainException(description, isRecurring),
+    [description, isRecurring]
+  );
+
+  // Re-clamp dueDate whenever active cycle changes (prevents posting into 27/12/2026 by mistake)
+  useEffect(() => {
+    setDueDate((prev) => clampRawDateToActiveCompetencia(prev, selectedCompetencia, 10));
+    setBlockFeedback(null);
+  }, [selectedCompetencia]);
+
   const applyDescriptionAutoFill = (rawDesc: string) => {
     setDescription(rawDesc);
+    setBlockFeedback(null);
     const trimmed = rawDesc.trim();
-    if (trimmed.length < 2) return;
-    const norm = normalizeDescriptionForKey(trimmed);
+    if (trimmed.length < 2) {
+      setMarkAsPartnerAdvance(false);
+      return;
+    }
+    const normalizedText = normalizeLeneToZeuText(trimmed).normalized;
+    const norm = normalizeDescriptionForKey(normalizedText);
     if (!norm) return;
 
-    // 1. Match recurring catalog rule
+    // 1. Match recurring catalog rule (normalizing Lene -> Zeu)
     const matchedRule = db.recurringRules.find((r) => {
-      const rNorm = normalizeDescriptionForKey(r.description);
+      const rNorm = normalizeDescriptionForKey(normalizeLeneToZeuText(r.description).normalized);
       return rNorm === norm || rNorm.startsWith(norm) || norm.includes(rNorm);
     });
     if (matchedRule) {
@@ -162,15 +217,21 @@ export function BoletosPixTab({
       }
       if (matchedRule.category) setCategoryOverride(matchedRule.category);
       if (matchedRule.subcategory) setSubcategoryOverride(matchedRule.subcategory);
+      const habitualDay = matchedRule.diaVencimentoPadrao ?? matchedRule.dayOfMonth ?? 10;
+      setDueDate(clampDateInCompetencia(selectedCompetencia, habitualDay));
+      if (!amountInput.trim() && (matchedRule.valorPadrao || matchedRule.amount)) {
+        const refVal = matchedRule.valorPadrao || matchedRule.amount;
+        if (refVal > 0) setAmountInput(refVal.toFixed(2).replace('.', ','));
+      }
       return;
     }
 
-    // 2. Match most recent non-card transaction in history
+    // 2. Match most recent non-card transaction in history (normalizing Lene -> Zeu)
     const matchedTx = [...db.transactions]
       .reverse()
       .find((tx) => {
         if (tx.kind === 'cartao' || tx.cardName) return false;
-        const tNorm = normalizeDescriptionForKey(tx.description);
+        const tNorm = normalizeDescriptionForKey(normalizeLeneToZeuText(tx.description).normalized);
         return tNorm === norm || (norm.length >= 4 && (tNorm.startsWith(norm) || tNorm.includes(norm)));
       });
     if (matchedTx) {
@@ -180,12 +241,20 @@ export function BoletosPixTab({
       }
       setCategoryOverride(getTransactionCategory(matchedTx));
       setSubcategoryOverride(getTransactionSubcategory(matchedTx));
+      const histDate = matchedTx.dueDate || matchedTx.purchaseDate || '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(histDate)) {
+        const habitualDay = Number.parseInt(histDate.slice(8, 10), 10) || 10;
+        setDueDate(clampDateInCompetencia(selectedCompetencia, habitualDay));
+      }
+      if (!amountInput.trim() && matchedTx.amount > 0) {
+        setAmountInput(matchedTx.amount.toFixed(2).replace('.', ','));
+      }
       return;
     }
 
     // 3. Deterministic minimarket keyword hints for Boleto vs Pix
     if (!userPickedTypeRef.current) {
-      if (/\b(pix|zeu|picol[eé]|marmita|limpeza|fret|motoboy|combust|gasolina|etanol)\b/i.test(trimmed)) {
+      if (/\b(pix|zeu|lene|picol[eé]|marmita|limpeza|fret|motoboy|combust|gasolina|etanol)\b/i.test(trimmed)) {
         setBoletoPixType('Pix');
       } else if (/\b(inhouse|palm|mei|das|internet|totem|energia|agua|aluguel|boleto|contabil)\b/i.test(trimmed)) {
         setBoletoPixType('Boleto');
@@ -426,10 +495,93 @@ export function BoletosPixTab({
     [billsBreakdown]
   );
 
+  const commitBillCreation = (params: {
+    desc: string;
+    val: number;
+    effectiveDate: string;
+    bypassDuplicateBanner?: boolean;
+  }) => {
+    if (cycleLocked) {
+      setBlockFeedback({
+        kind: 'locked',
+        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — inserção bloqueada para preservar o histórico.`,
+      });
+      onNotify(
+        `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado. Reabra no Fechamento para alterar.`,
+        'warning'
+      );
+      return;
+    }
+
+    if (!params.bypassDuplicateBanner) {
+      const existingDup = findSameMonthRecurringDuplicate(db, selectedCompetencia, params.desc);
+      if (existingDup) {
+        setBlockFeedback({
+          kind: 'duplicate',
+          message: `Anti-duplicidade: "${existingDup.description}" (${formatMoney(existingDup.amount, hideValues)}) já existe em ${formatCompetenciaShort(selectedCompetencia)}.`,
+          existingTx: existingDup,
+          pendingForcePayload: {
+            desc: params.desc,
+            val: params.val,
+            effectiveDate: params.effectiveDate,
+          },
+        });
+        return;
+      }
+    }
+
+    const clampedDate = clampRawDateToActiveCompetencia(
+      params.effectiveDate,
+      selectedCompetencia,
+      10
+    );
+    const created = createBillOrPixTransactions({
+      description: params.desc,
+      paymentMethod: boletoPixType,
+      amount: params.val,
+      dueDate: clampedDate,
+      forcedCompetencia: selectedCompetencia,
+      totalInstallments: 1,
+      isRecurring,
+      isPartnerAdvance: markAsPartnerAdvance,
+      excludedFromMonthCost: markAsPartnerAdvance,
+      category: effectiveCategory,
+      subcategory: effectiveSubcategory,
+      note,
+      createdBy: currentUserEmail,
+    });
+
+    onRequestAddTransactions(
+      created.transactions,
+      created.recurringRule,
+      markAsPartnerAdvance
+        ? `Adiantamento Sócio "${params.desc}" lançado em ${formatCompetenciaShort(selectedCompetencia)} (fora do custo operacional).`
+        : isRecurring
+          ? `${boletoPixType} recorrente mensal "${params.desc}" salvo em ${formatCompetenciaShort(selectedCompetencia)}.`
+          : `${boletoPixType} "${params.desc}" lançado em ${formatCompetenciaShort(selectedCompetencia)}.`
+    );
+
+    setBlockFeedback(null);
+    setDescription('');
+    setAmountInput('');
+    setNote('');
+    setIsRecurring(false);
+    setMarkAsPartnerAdvance(false);
+    setCategoryOverride('');
+    setSubcategoryOverride('');
+    userPickedTypeRef.current = false;
+    window.setTimeout(() => {
+      descriptionInputRef.current?.focus();
+    }, 20);
+  };
+
   const handleSubmitBillOrPix = (e: FormEvent) => {
     e.preventDefault();
     if (cycleLocked) {
-      onNotify('Este ciclo está travado. Destrave na aba Fechamento para alterar.', 'warning');
+      setBlockFeedback({
+        kind: 'locked',
+        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — inserção bloqueada para preservar o histórico.`,
+      });
       return;
     }
     const val = parseBRL(amountInput);
@@ -443,38 +595,100 @@ export function BoletosPixTab({
       return;
     }
 
-    const effectiveDate = dueDate.trim() || `${selectedCompetencia}-10`;
+    const effectiveDate = clampRawDateToActiveCompetencia(
+      dueDate.trim() || `${selectedCompetencia}-10`,
+      selectedCompetencia,
+      10
+    );
+    commitBillCreation({ desc, val, effectiveDate, bypassDuplicateBanner: false });
+  };
+
+  // Direct 1-click "Incluir no custo" on inherited / excluded / zeroed cards
+  const handleDirectIncludeInCost = (tx: FinanceTransaction) => {
+    if (cycleLocked || isCycleLocked(db, tx.competencia)) {
+      setBlockFeedback({
+        kind: 'locked',
+        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — alteração bloqueada.`,
+      });
+      return;
+    }
+    if (tx.amount <= 0) {
+      openEditModal(tx);
+      onNotify(`Informe o valor de "${tx.description}" para incluir no custo do mês.`, 'warning');
+      return;
+    }
+    if (tx.excludedFromMonthCost && onToggleExcludedFromMonthCost) {
+      onToggleExcludedFromMonthCost(tx);
+      return;
+    }
+    if (tx.id.startsWith('VIRTUAL-')) {
+      const clampedDate = clampRawDateToActiveCompetencia(
+        tx.dueDate || tx.purchaseDate || `${selectedCompetencia}-10`,
+        selectedCompetencia,
+        10
+      );
+      const created = createBillOrPixTransactions({
+        description: tx.description,
+        paymentMethod: tx.boletoPixType === 'Pix' || tx.paymentMethod === 'Pix' ? 'Pix' : 'Boleto',
+        amount: tx.amount,
+        dueDate: clampedDate,
+        forcedCompetencia: selectedCompetencia,
+        totalInstallments: 1,
+        isRecurring: true,
+        recurringRuleId: tx.recurringRuleId || tx.serieRecorrenciaId,
+        category: getTransactionCategory(tx),
+        subcategory: getTransactionSubcategory(tx),
+        note: tx.note,
+        createdBy: currentUserEmail,
+      });
+      onRequestAddTransactions(
+        created.transactions,
+        undefined,
+        `"${tx.description}" incluído no custo de ${formatCompetenciaShort(selectedCompetencia)}.`
+      );
+    }
+  };
+
+  // Direct 1-click "Duplicar" on any card into the active cycle
+  const handleDirectDuplicateCard = (tx: FinanceTransaction) => {
+    if (cycleLocked || isCycleLocked(db, selectedCompetencia)) {
+      setBlockFeedback({
+        kind: 'locked',
+        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — duplicação bloqueada.`,
+      });
+      return;
+    }
+    if (tx.amount <= 0) {
+      openEditModal(tx);
+      onNotify(`Informe um valor maior que R$ 0,00 antes de duplicar "${tx.description}".`, 'warning');
+      return;
+    }
+    const clampedDate = clampRawDateToActiveCompetencia(
+      tx.dueDate || tx.purchaseDate || `${selectedCompetencia}-10`,
+      selectedCompetencia,
+      10
+    );
     const created = createBillOrPixTransactions({
-      description: desc,
-      paymentMethod: boletoPixType,
-      amount: val,
-      dueDate: effectiveDate,
+      description: tx.description,
+      paymentMethod: tx.boletoPixType === 'Pix' || tx.paymentMethod === 'Pix' ? 'Pix' : 'Boleto',
+      amount: tx.amount,
+      dueDate: clampedDate,
+      forcedCompetencia: selectedCompetencia,
       totalInstallments: 1,
-      isRecurring,
-      category: effectiveCategory,
-      subcategory: effectiveSubcategory,
-      note,
+      isRecurring: false,
+      recurringRuleId: tx.recurringRuleId || tx.serieRecorrenciaId,
+      isPartnerAdvance: tx.isPartnerAdvance,
+      excludedFromMonthCost: false,
+      category: getTransactionCategory(tx),
+      subcategory: getTransactionSubcategory(tx),
+      note: tx.note ? `${tx.note} (duplicado)` : `Duplicado em ${formatCompetenciaShort(selectedCompetencia)}`,
       createdBy: currentUserEmail,
     });
-
     onRequestAddTransactions(
       created.transactions,
-      created.recurringRule,
-      isRecurring
-        ? `${boletoPixType} recorrente mensal "${desc}" salvo.`
-        : `${boletoPixType} "${desc}" lançado com sucesso.`
+      undefined,
+      `"${tx.description}" duplicado em ${formatCompetenciaShort(selectedCompetencia)}.`
     );
-
-    setDescription('');
-    setAmountInput('');
-    setNote('');
-    setIsRecurring(false);
-    setCategoryOverride('');
-    setSubcategoryOverride('');
-    userPickedTypeRef.current = false;
-    window.setTimeout(() => {
-      descriptionInputRef.current?.focus();
-    }, 20);
   };
 
   const editingIsSeries = useMemo(
@@ -526,6 +740,14 @@ export function BoletosPixTab({
     setEditIsRecurring(Boolean(tx.isRecurring));
     setEditScope(isBillPartOfSeries(db, tx) ? null : 'single');
   };
+
+  // Allow parent modal ("Puxar do Histórico / Série") to open the Edit modal on an existing item directly
+  useEffect(() => {
+    if (externalEditTx) {
+      openEditModal(externalEditTx);
+      onClearExternalEditTx?.();
+    }
+  }, [externalEditTx]);
 
   const closeEditModal = () => {
     setEditingTx(null);
@@ -644,6 +866,73 @@ export function BoletosPixTab({
             <span className="text-[#B45309] dark:text-[#F59E0B]">
               Em aberto: <strong>{formatMoney(totals.pending, hideValues)}</strong>
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit 1-line block / anti-duplicity feedback banner with Edit & Audit shortcuts */}
+      {blockFeedback && (
+        <div
+          role="alert"
+          className={`rounded-2xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold ${
+            blockFeedback.kind === 'locked'
+              ? 'bg-[#FEF3C7]/75 dark:bg-[#F59E0B]/15 border-[#B45309]/40 text-[#92400E] dark:text-[#FCD34D]'
+              : 'bg-[#E0F2FE]/70 dark:bg-[#0284C7]/15 border-[#0057B8]/35 text-[#0F172A] dark:text-[#F8FAFC]'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            {blockFeedback.kind === 'locked' ? (
+              <Lock className="w-4 h-4 shrink-0 text-[#B45309] dark:text-[#F59E0B]" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 text-[#0057B8] dark:text-[#60A5FA]" />
+            )}
+            <span className="truncate">{blockFeedback.message}</span>
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {blockFeedback.existingTx && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = blockFeedback.existingTx!;
+                  setBlockFeedback(null);
+                  openEditModal(target);
+                }}
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#0057B8] hover:bg-[#004694] text-white text-[11px] font-bold"
+              >
+                Abrir / Editar existente
+              </button>
+            )}
+            {blockFeedback.kind === 'duplicate' && blockFeedback.pendingForcePayload && !cycleLocked && (
+              <button
+                type="button"
+                onClick={() =>
+                  commitBillCreation({
+                    ...blockFeedback.pendingForcePayload!,
+                    bypassDuplicateBanner: true,
+                  })
+                }
+                className="min-h-[30px] px-2.5 rounded-lg border border-[#0057B8]/40 bg-white dark:bg-[#141B29] text-[#0057B8] dark:text-[#60A5FA] text-[11px] font-bold hover:bg-[#0057B8]/10"
+              >
+                Adicionar mesmo assim
+              </button>
+            )}
+            {onOpenAuditDrawer && (
+              <button
+                type="button"
+                onClick={() => onOpenAuditDrawer()}
+                className="min-h-[30px] px-2.5 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#CBD5E1] text-[11px] font-bold hover:text-[#0F172A]"
+              >
+                Ver Auditoria
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBlockFeedback(null)}
+              aria-label="Fechar aviso"
+              className="p-1 text-[#64748B] hover:text-[#0F172A]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       )}
@@ -854,8 +1143,8 @@ export function BoletosPixTab({
                 onClick={onOpenRecurringLauncher}
                 className="min-h-[34px] px-3 rounded-xl bg-[#047857]/10 dark:bg-[#10B981]/15 border border-[#047857]/35 dark:border-[#10B981]/40 text-[11px] font-bold text-[#047857] dark:text-[#34D399] inline-flex items-center gap-1.5 hover:bg-[#047857]/20 transition-colors"
               >
-                <Repeat className="w-3.5 h-3.5" />
-                <span>Lançar Recorrentes do Mês</span>
+                <History className="w-3.5 h-3.5" />
+                <span>Puxar do Histórico / Série</span>
               </button>
             )}
           </div>
@@ -931,17 +1220,26 @@ export function BoletosPixTab({
               </label>
 
               <label className="space-y-1">
-                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1">
-                  <Calendar className="w-3.5 h-3.5" />
-                  <span>
-                    Vencimento {boletoPixType === 'Boleto' ? '*' : '(opcional)'}
+                <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8] flex items-center justify-between gap-1">
+                  <span className="inline-flex items-center gap-1">
+                    <Calendar className="w-3.5 h-3.5" />
+                    <span>Vencimento {boletoPixType === 'Boleto' ? '*' : ''}</span>
+                  </span>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA]">
+                    Trava {formatCompetenciaShort(selectedCompetencia)}
                   </span>
                 </span>
                 <input
                   type="date"
+                  min={monthMinDate}
+                  max={monthMaxDate}
                   required={boletoPixType === 'Boleto'}
                   value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
+                  onChange={(e) =>
+                    setDueDate(
+                      clampRawDateToActiveCompetencia(e.target.value, selectedCompetencia, 10)
+                    )
+                  }
                   className="w-full min-h-[46px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]"
                 />
               </label>
@@ -1011,13 +1309,53 @@ export function BoletosPixTab({
               className="w-full min-h-[42px] px-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
             />
 
+            {/* Domain Exception Short Warning before saving (Zeu / Evandro / Picolé) */}
+            {domainNotice && (
+              <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/15 p-3 space-y-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-bold">{domainNotice.title}</p>
+                    <p className="text-[11px] leading-snug">{domainNotice.message}</p>
+                  </div>
+                </div>
+                {domainNotice.kind === 'evandro' && (
+                  <label className="flex items-center gap-2 pt-1 text-[11px] font-bold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={markAsPartnerAdvance}
+                      onChange={(e) => setMarkAsPartnerAdvance(e.target.checked)}
+                      className="w-4 h-4 rounded accent-[#0057B8]"
+                    />
+                    <span>Marcar como Adiantamento Sócio (fora do Custo Operacional / 70-30)</span>
+                  </label>
+                )}
+                {domainNotice.kind === 'picole' && isRecurring && (
+                  <button
+                    type="button"
+                    onClick={() => setIsRecurring(false)}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#141B29] border border-[#B45309]/40 text-[11px] font-bold text-[#92400E] dark:text-[#FCD34D]"
+                  >
+                    Desmarcar recorrente (lançar como avulso)
+                  </button>
+                )}
+              </div>
+            )}
+
             <button
               type="submit"
-              disabled={cycleLocked}
-              className="w-full min-h-[48px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
+              className={`w-full min-h-[48px] px-4 rounded-xl text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors ${
+                cycleLocked
+                  ? 'bg-[#94A3B8] dark:bg-[#334155] cursor-not-allowed'
+                  : 'bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6]'
+              }`}
             >
-              <Plus className="w-4 h-4" />
-              <span>Salvar {boletoPixType}</span>
+              {cycleLocked ? <Lock className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+              <span>
+                {cycleLocked
+                  ? `Ciclo Travado (${formatCompetenciaShort(selectedCompetencia)})`
+                  : `Salvar ${boletoPixType} em ${formatCompetenciaShort(selectedCompetencia)}`}
+              </span>
             </button>
           </form>
         </section>
@@ -1308,21 +1646,56 @@ export function BoletosPixTab({
                       >
                         {formatMoney(tx.amount, hideValues)}
                       </span>
-                      {onToggleExcludedFromMonthCost && (
+                      {(tx.excludedFromMonthCost ||
+                        tx.amount <= 0 ||
+                        tx.id.startsWith('VIRTUAL-')) ? (
                         <button
                           type="button"
-                          disabled={cycleLocked}
-                          onClick={() => onToggleExcludedFromMonthCost(tx)}
-                          title="Define se este lançamento entra na soma do custo do mês"
-                          className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors disabled:opacity-45 ${
-                            tx.excludedFromMonthCost
-                              ? 'border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#64748B]'
-                              : 'border-[#047857]/30 bg-[#047857]/8 text-[#047857] dark:text-[#34D399]'
+                          onClick={() => handleDirectIncludeInCost(tx)}
+                          title={
+                            cycleLocked
+                              ? 'Ciclo travado — clique para ver motivo'
+                              : 'Incluir diretamente no custo deste mês sem abrir o formulário lateral'
+                          }
+                          className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold border inline-flex items-center gap-1 transition-colors ${
+                            cycleLocked
+                              ? 'opacity-50 border-[#CBD5E1] text-[#64748B]'
+                              : 'border-[#0057B8]/40 bg-[#0057B8]/10 text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#0057B8]/18'
                           }`}
                         >
-                          {tx.excludedFromMonthCost ? 'Fora do custo' : 'No custo'}
+                          <Plus className="w-3 h-3" />
+                          <span>Incluir no custo</span>
                         </button>
+                      ) : (
+                        onToggleExcludedFromMonthCost && (
+                          <button
+                            type="button"
+                            disabled={cycleLocked}
+                            onClick={() => onToggleExcludedFromMonthCost(tx)}
+                            title="Define se este lançamento entra na soma do custo do mês"
+                            className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold border border-[#047857]/30 bg-[#047857]/8 text-[#047857] dark:text-[#34D399] transition-colors disabled:opacity-45"
+                          >
+                            No custo
+                          </button>
+                        )
                       )}
+                      <button
+                        type="button"
+                        onClick={() => handleDirectDuplicateCard(tx)}
+                        title={
+                          cycleLocked
+                            ? 'Ciclo travado — duplicação bloqueada'
+                            : `Duplicar "${tx.description}" em ${formatCompetenciaShort(selectedCompetencia)}`
+                        }
+                        className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold border inline-flex items-center gap-1 transition-colors ${
+                          cycleLocked
+                            ? 'opacity-45 border-[#CBD5E1] dark:border-[#334155] text-[#64748B]'
+                            : 'border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] text-[#475569] dark:text-[#CBD5E1] hover:border-[#0057B8] hover:text-[#0057B8]'
+                        }`}
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span className="hidden sm:inline">Duplicar</span>
+                      </button>
                       <button
                         type="button"
                         disabled={cycleLocked}

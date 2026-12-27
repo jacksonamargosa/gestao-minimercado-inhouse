@@ -57,6 +57,7 @@ import type {
 } from './types/finance';
 import { useTheme } from './hooks/useTheme';
 import {
+  clampDateInCompetencia,
   formatCompetenciaLong,
   formatMoney,
   generateId,
@@ -2722,41 +2723,51 @@ export default function App() {
     }
     const actor = session?.email || 'master';
     const nowIso = new Date().toISOString();
-    const newTxs: FinanceTransaction[] = items.map((item) => ({
-      id: generateId('FIX'),
-      groupId: generateId('GRP'),
-      kind: 'fixo',
-      description: item.description,
-      purchaseDate: item.dueDate,
-      dueDate: item.dueDate,
-      competencia: selectedCompetencia,
-      paymentMethod: item.paymentMethod,
-      boletoPixType: item.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix',
-      category: item.category,
-      subcategory: item.subcategory,
-      amount: Number(item.amount.toFixed(2)),
-      totalPurchaseAmount: Number(item.amount.toFixed(2)),
-      paidAmount: 0,
-      installmentNumber: 1,
-      totalInstallments: 1,
-      isRecurring: true,
-      recurringRuleId: item.ruleId,
-      serieRecorrenciaId: item.ruleId,
-      origemLancamento: 'recorrente',
-      excludedFromMonthCost: item.excludedFromMonthCost,
-      projectedStatus: 'Previsto',
-      checked: false,
-      source: 'recurring',
-      createdAt: nowIso,
-      createdBy: actor,
-    }));
+    const newTxs: FinanceTransaction[] = items.map((item) => {
+      const norm = normalizeLeneToZeuText(item.description);
+      const parsedDay = /^\d{4}-\d{2}-\d{2}$/.test(item.dueDate)
+        ? Number.parseInt(item.dueDate.slice(8, 10), 10) || 10
+        : 10;
+      const clampedDueDate = clampDateInCompetencia(selectedCompetencia, parsedDay);
+      const isRec = item.isRecurring !== false;
+      return {
+        id: generateId('FIX'),
+        groupId: generateId('GRP'),
+        kind: 'fixo',
+        description: norm.normalized || item.description,
+        originalDescriptionAudit: norm.originalAudit,
+        purchaseDate: clampedDueDate,
+        dueDate: clampedDueDate,
+        competencia: selectedCompetencia,
+        paymentMethod: item.paymentMethod,
+        boletoPixType: item.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix',
+        category: item.category,
+        subcategory: item.subcategory,
+        amount: Number(item.amount.toFixed(2)),
+        totalPurchaseAmount: Number(item.amount.toFixed(2)),
+        paidAmount: 0,
+        installmentNumber: 1,
+        totalInstallments: 1,
+        isRecurring: isRec,
+        recurringRuleId: isRec ? item.ruleId : undefined,
+        serieRecorrenciaId: isRec ? item.ruleId : undefined,
+        origemLancamento: isRec ? 'recorrente' : 'manual',
+        isPartnerAdvance: item.isPartnerAdvance ? true : undefined,
+        excludedFromMonthCost: item.excludedFromMonthCost || item.isPartnerAdvance,
+        projectedStatus: 'Previsto',
+        checked: false,
+        source: isRec ? 'recurring' : 'manual',
+        createdAt: nowIso,
+        createdBy: actor,
+      };
+    });
 
     handleAddTransactions(newTxs);
     const totalCounted = newTxs
-      .filter((t) => !t.excludedFromMonthCost)
+      .filter((t) => !t.excludedFromMonthCost && !t.isPartnerAdvance)
       .reduce((s, t) => s + t.amount, 0);
     notify(
-      `${newTxs.length} conta(s) fixa(s) lançada(s) em ${formatCompetenciaLong(
+      `${newTxs.length} conta(s) inserida(s) em ${formatCompetenciaLong(
         selectedCompetencia
       )} como "Em aberto" (${formatMoney(totalCounted, hideValues)} no custo do mês).`
     );
@@ -4278,6 +4289,9 @@ export default function App() {
             onLinkManualInvoiceMatches={handleLinkManualInvoiceMatches}
             onBeforeBatchImportSnapshot={handleCaptureSafetySnapshot}
             onRecordInvoiceReconciliation={handleRecordInvoiceReconciliation}
+            onOpenAuditDrawer={
+              effectiveRole === 'master' ? () => openAuditDrawer('logs') : undefined
+            }
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />

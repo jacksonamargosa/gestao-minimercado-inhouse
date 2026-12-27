@@ -1697,31 +1697,44 @@ export function createBillOrPixTransactions(params: {
   subcategory?: string;
   note?: string;
   createdBy?: string;
+  forcedCompetencia?: string;
+  isPartnerAdvance?: boolean;
+  excludedFromMonthCost?: boolean;
+  recurringRuleId?: string;
 }): {
   transactions: FinanceTransaction[];
   recurringRule?: RecurringExpenseRule;
 } {
+  const normalizedDesc = normalizeLeneToZeuText(params.description.trim());
+  const cleanDescription = normalizedDesc.normalized || params.description.trim();
   const normalizedDate = normalizeToISODate(params.dueDate) || getTodayISO();
-  const startCompetencia = normalizedDate.slice(0, 7);
-  const dayOfMonth = Number.parseInt(normalizedDate.slice(8, 10), 10) || 10;
-  const inferred = inferCategoryAndSubcategory(params.description.trim(), 'fixo');
+  const rawDay = Number.parseInt(normalizedDate.slice(8, 10), 10) || 10;
+  const startCompetencia =
+    params.forcedCompetencia && /^\d{4}-\d{2}$/.test(params.forcedCompetencia)
+      ? params.forcedCompetencia
+      : normalizedDate.slice(0, 7);
+  const dayOfMonth = clampDay(rawDay, 10);
+  const inferred = inferCategoryAndSubcategory(cleanDescription, 'fixo');
   const resolvedCategory = params.category || inferred.category;
   const resolvedSubcategory = params.subcategory || inferred.subcategory;
   const boletoPixType: 'Boleto' | 'Pix' = params.paymentMethod === 'Boleto' ? 'Boleto' : 'Pix';
 
   if (params.isRecurring) {
-    const ruleId = generateId('REC');
+    const ruleId = params.recurringRuleId || generateId('REC');
     const rule: RecurringExpenseRule = {
       id: ruleId,
-      description: params.description.trim(),
+      description: cleanDescription,
       paymentMethod: params.paymentMethod,
       category: resolvedCategory,
       subcategory: resolvedSubcategory,
       note: params.note?.trim() || undefined,
       amount: Number(params.amount.toFixed(2)),
-      dayOfMonth: clampDay(dayOfMonth, 10),
+      valorPadrao: Number(params.amount.toFixed(2)),
+      dayOfMonth,
+      diaVencimentoPadrao: dayOfMonth,
       startCompetencia,
       active: true,
+      inMonthCostDefault: !params.excludedFromMonthCost,
       skippedCompetencias: [],
     };
     const txDate = clampDateInCompetencia(startCompetencia, rule.dayOfMonth);
@@ -1736,6 +1749,7 @@ export function createBillOrPixTransactions(params: {
       boletoPixType,
       dueDate: txDate,
       description: rule.description,
+      originalDescriptionAudit: normalizedDesc.originalAudit,
       note: params.note?.trim() || undefined,
       purchaseDate: txDate,
       competencia: startCompetencia,
@@ -1746,6 +1760,10 @@ export function createBillOrPixTransactions(params: {
       totalInstallments: 1,
       isRecurring: true,
       recurringRuleId: ruleId,
+      serieRecorrenciaId: ruleId,
+      origemLancamento: 'recorrente',
+      isPartnerAdvance: params.isPartnerAdvance ? true : undefined,
+      excludedFromMonthCost: params.excludedFromMonthCost ? true : undefined,
       checked: false,
       createdBy: params.createdBy,
       source: 'recurring',
@@ -1758,7 +1776,10 @@ export function createBillOrPixTransactions(params: {
         amount: rule.amount,
       }),
     };
-    return { transactions: [firstTx], recurringRule: rule };
+    return {
+      transactions: [firstTx],
+      recurringRule: params.recurringRuleId ? undefined : rule,
+    };
   }
 
   const count = Math.max(1, Math.min(24, Math.round(params.totalInstallments)));
@@ -1783,7 +1804,8 @@ export function createBillOrPixTransactions(params: {
       paymentMethod: params.paymentMethod,
       boletoPixType,
       dueDate: params.paymentMethod === 'Boleto' || params.dueDate ? txDate : undefined,
-      description: params.description.trim(),
+      description: cleanDescription,
+      originalDescriptionAudit: normalizedDesc.originalAudit,
       note: params.note?.trim() || undefined,
       purchaseDate: txDate,
       competencia,
@@ -1793,13 +1815,17 @@ export function createBillOrPixTransactions(params: {
       installmentNumber,
       totalInstallments: count,
       isRecurring: false,
+      recurringRuleId: params.recurringRuleId,
+      serieRecorrenciaId: params.recurringRuleId,
+      isPartnerAdvance: params.isPartnerAdvance ? true : undefined,
+      excludedFromMonthCost: params.excludedFromMonthCost ? true : undefined,
       checked: false,
       createdBy: params.createdBy,
       source: 'manual',
       fingerprint: buildCanonicalKey({
         cardName: params.paymentMethod,
         competencia,
-        description: params.description.trim(),
+        description: cleanDescription,
         installmentNumber,
         totalInstallments: count,
         amount: eachAmount,
@@ -7220,6 +7246,259 @@ export function getLastPaidAmountForRule(db: LocalFinanceDB, rule: RecurringExpe
   }
   return Number((rule.valorPadrao ?? rule.amount ?? 0).toFixed(2));
 }
+
+export interface BillDomainExceptionNotice {
+  kind: 'zeu' | 'evandro' | 'picole';
+  title: string;
+  message: string;
+  suggestedActionLabel?: string;
+}
+
+/**
+ * Detects domain-specific recurring/entry exceptions (Zeu, Evandro, Picolé)
+ * before saving so the user receives short, actionable guidance.
+ */
+export function detectBillDomainException(
+  description: string,
+  isRecurring?: boolean
+): BillDomainExceptionNotice | null {
+  const norm = description
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!norm) return null;
+
+  if (/\b(zeu|lene|zelu)\b/.test(norm)) {
+    return {
+      kind: 'zeu',
+      title: 'Regra de domínio · Zeu',
+      message:
+        'Para a Zeu, utilize o vínculo de 2 linhas (repasseZeuId: comissão 20% + fixo mensal) para evitar duplicidade ou divergência no fechamento.',
+    };
+  }
+
+  if (/\bevandro\b/.test(norm)) {
+    return {
+      kind: 'evandro',
+      title: 'Regra de domínio · Evandro (Sócio)',
+      message:
+        'Use a trilha de acerto/adiantamento do sócio (fora de Custo_Operacional_Saidas) para não descontar duas vezes antes da divisão 70/30.',
+      suggestedActionLabel: 'Marcar como Adiantamento Sócio',
+    };
+  }
+
+  if (/\bpicol[e]s?\b/.test(norm)) {
+    return {
+      kind: 'picole',
+      title: 'Regra de domínio · Picolé (Sazonal)',
+      message:
+        'Picolé é reposição sazonal/variável — prefira lançamento avulso em Saídas em vez de série recorrente fixa.',
+      suggestedActionLabel: isRecurring ? 'Lançar como avulso' : undefined,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Finds an existing non-card transaction in the active cycle that matches by
+ * recurringRuleId/serieRecorrenciaId or normalized Lene->Zeu description.
+ */
+export function findSameMonthRecurringDuplicate(
+  db: LocalFinanceDB,
+  competencia: string,
+  description: string,
+  recurringRuleId?: string
+): FinanceTransaction | null {
+  const targetNorm = normalizeDescriptionForKey(normalizeLeneToZeuText(description).normalized);
+  const candidates = db.transactions.filter(
+    (tx) =>
+      tx.competencia === competencia &&
+      tx.kind !== 'cartao' &&
+      !tx.cardName &&
+      !tx.id.startsWith('VIRTUAL-')
+  );
+  for (const tx of candidates) {
+    if (
+      recurringRuleId &&
+      (tx.recurringRuleId === recurringRuleId || tx.serieRecorrenciaId === recurringRuleId)
+    ) {
+      return tx;
+    }
+    const txNorm = normalizeDescriptionForKey(normalizeLeneToZeuText(tx.description).normalized);
+    if (targetNorm && txNorm && txNorm === targetNorm) {
+      return tx;
+    }
+  }
+  return null;
+}
+
+export interface HistoricalRecurringSeriesItem {
+  key: string;
+  ruleId: string;
+  displayName: string;
+  legacyAlias?: string;
+  category: string;
+  subcategory?: string;
+  paymentMethod: BillPaymentMethod;
+  usualDayOfMonth: number;
+  lastPaidAmount: number;
+  lastPaidCompetencia?: string;
+  inMonthCostDefault: boolean;
+  sourceType: 'catalogo' | 'historico';
+  rule?: RecurringExpenseRule;
+  existingInActiveMonth: FinanceTransaction | null;
+}
+
+/**
+ * Builds the unified "Puxar do Histórico / Série" list combining active recurringRules
+ * and historical recurring/fixed bills across all cycles, normalizing "Lene" -> "Zeu"
+ * and flagging items that already exist in the active cycle.
+ */
+export function buildHistoricalRecurringCatalog(
+  db: LocalFinanceDB,
+  activeCompetencia: string
+): HistoricalRecurringSeriesItem[] {
+  const itemsByNormKey = new Map<string, HistoricalRecurringSeriesItem>();
+
+  const nonCardRealTxs = db.transactions.filter(
+    (tx) => tx.kind !== 'cartao' && !tx.cardName && !tx.id.startsWith('VIRTUAL-')
+  );
+
+  const findLastPaidMeta = (
+    ruleId: string | undefined,
+    normKey: string
+  ): { amount: number; competencia?: string; day?: number } => {
+    const matching = nonCardRealTxs
+      .filter((tx) => {
+        if (ruleId && (tx.recurringRuleId === ruleId || tx.serieRecorrenciaId === ruleId)) {
+          return true;
+        }
+        const txNorm = normalizeDescriptionForKey(normalizeLeneToZeuText(tx.description).normalized);
+        return Boolean(normKey && txNorm === normKey);
+      })
+      .sort((a, b) => {
+        if (a.checked !== b.checked) return a.checked ? -1 : 1;
+        return b.competencia.localeCompare(a.competencia);
+      });
+
+    if (matching.length === 0) return { amount: 0 };
+    const preferred = matching.find((m) => m.amount > 0) || matching[0];
+    const dateStr = preferred.dueDate || preferred.purchaseDate || '';
+    const parsedDay = /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+      ? Number.parseInt(dateStr.slice(8, 10), 10)
+      : undefined;
+    return {
+      amount: Number((preferred.amount || 0).toFixed(2)),
+      competencia: preferred.competencia,
+      day: parsedDay && parsedDay >= 1 && parsedDay <= 31 ? parsedDay : undefined,
+    };
+  };
+
+  // 1. Seed from active recurring rules
+  for (const rule of db.recurringRules) {
+    if (rule.active === false) continue;
+    const normLabel = normalizeLeneToZeuText(rule.description);
+    const displayName = normLabel.normalized || rule.description;
+    const normKey = normalizeDescriptionForKey(displayName);
+    if (!normKey) continue;
+
+    const lastMeta = findLastPaidMeta(rule.id, normKey);
+    const lastPaidAmount =
+      lastMeta.amount > 0
+        ? lastMeta.amount
+        : Number((rule.valorPadrao ?? rule.amount ?? 0).toFixed(2));
+    const existing = findSameMonthRecurringDuplicate(db, activeCompetencia, displayName, rule.id);
+
+    itemsByNormKey.set(normKey, {
+      key: rule.id,
+      ruleId: rule.id,
+      displayName,
+      legacyAlias: normLabel.originalAudit,
+      category: rule.category || 'Despesas Fixas',
+      subcategory: rule.subcategory,
+      paymentMethod: rule.paymentMethod === 'Pix' ? 'Pix' : 'Boleto',
+      usualDayOfMonth: clampDay(
+        rule.diaVencimentoPadrao ?? rule.dayOfMonth ?? lastMeta.day ?? 10,
+        10
+      ),
+      lastPaidAmount,
+      lastPaidCompetencia: lastMeta.competencia,
+      inMonthCostDefault: rule.inMonthCostDefault !== false,
+      sourceType: 'catalogo',
+      rule,
+      existingInActiveMonth: existing,
+    });
+  }
+
+  // 2. Discover historical recurring/fixed bills from transactions not yet in recurringRules
+  const txGroups = new Map<string, FinanceTransaction[]>();
+  for (const tx of nonCardRealTxs) {
+    if (tx.isPartnerAdvance || tx.isInvoiceAdjustment) continue;
+    const normLabel = normalizeLeneToZeuText(tx.description);
+    const normKey = normalizeDescriptionForKey(normLabel.normalized);
+    if (!normKey || itemsByNormKey.has(normKey)) continue;
+    const arr = txGroups.get(normKey) || [];
+    arr.push(tx);
+    txGroups.set(normKey, arr);
+  }
+
+  for (const [normKey, group] of txGroups.entries()) {
+    const distinctMonths = new Set(group.map((g) => g.competencia));
+    const hasRecurringFlag = group.some(
+      (g) => g.isRecurring || g.source === 'recurring' || g.origemLancamento === 'recorrente'
+    );
+    // Include if explicitly marked recurring OR appeared in >= 2 distinct months in history
+    if (!hasRecurringFlag && distinctMonths.size < 2) continue;
+
+    const sorted = [...group].sort((a, b) => {
+      if (a.checked !== b.checked) return a.checked ? -1 : 1;
+      return b.competencia.localeCompare(a.competencia);
+    });
+    const latest = sorted.find((t) => t.amount > 0) || sorted[0];
+    const normLabel = normalizeLeneToZeuText(latest.description);
+    const displayName = normLabel.normalized || latest.description;
+    const dateStr = latest.dueDate || latest.purchaseDate || '';
+    const parsedDay = /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+      ? Number.parseInt(dateStr.slice(8, 10), 10)
+      : 10;
+    const inferredRuleId =
+      latest.recurringRuleId || latest.serieRecorrenciaId || `HIST-${normKey.slice(0, 24)}`;
+    const existing = findSameMonthRecurringDuplicate(
+      db,
+      activeCompetencia,
+      displayName,
+      latest.recurringRuleId || latest.serieRecorrenciaId
+    );
+
+    itemsByNormKey.set(normKey, {
+      key: inferredRuleId,
+      ruleId: inferredRuleId,
+      displayName,
+      legacyAlias: normLabel.originalAudit,
+      category: getTransactionCategory(latest),
+      subcategory: getTransactionSubcategory(latest),
+      paymentMethod:
+        latest.boletoPixType === 'Pix' || latest.paymentMethod === 'Pix' ? 'Pix' : 'Boleto',
+      usualDayOfMonth: clampDay(parsedDay, 10),
+      lastPaidAmount: Number((latest.amount || 0).toFixed(2)),
+      lastPaidCompetencia: latest.competencia,
+      inMonthCostDefault: !latest.excludedFromMonthCost,
+      sourceType: 'historico',
+      existingInActiveMonth: existing,
+    });
+  }
+
+  return Array.from(itemsByNormKey.values()).sort((a, b) => {
+    // Pending (not yet in active month) first, then alphabetical
+    const aExists = Boolean(a.existingInActiveMonth);
+    const bExists = Boolean(b.existingInActiveMonth);
+    if (aExists !== bExists) return aExists ? 1 : -1;
+    return a.displayName.localeCompare(b.displayName, 'pt-BR');
+  });
+}
+
 
 
 
