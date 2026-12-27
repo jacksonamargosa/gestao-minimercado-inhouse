@@ -138,6 +138,7 @@ export interface EvandroReportSnapshot {
   zeuRestock50: number;
   zeuCommission20: number;
   zeuSurplus30: number;
+  totalEntradasCiclo?: number;
   totalCommitments: number;
   totalPaid: number;
   totalPending: number;

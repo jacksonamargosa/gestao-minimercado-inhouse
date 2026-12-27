@@ -153,7 +153,9 @@ export function HistoricalAnalyticsSection({
             <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
               {rangeSubtitle} · Corte da Parceria 70/30 em Mar/26
               {cashViewMode === 'operacional_limpa'
-                ? ' · Modo Operacional Limpa (sem Crystian)'
+                ? selectedCompetencia < PARTNERSHIP_START_COMPETENCIA
+                  ? ' · Modo Operacional Limpa (sem Crystian)'
+                  : ' · Visão Operacional'
                 : ''}
             </p>
           </div>

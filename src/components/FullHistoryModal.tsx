@@ -429,41 +429,51 @@ export function FullHistoryModal({
             </div>
           </div>
 
-          {/* Cash View Mode Toggle: Caixa Real vs Operacional Limpa (sem Crystian) */}
+          {/* Cash View Mode Toggle: Caixa Real vs Operacional Limpa (sem Crystian — apenas ciclos pré-2026-03) */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-            <div
-              role="tablist"
-              aria-label="Modo de leitura do saldo histórico"
-              className="inline-flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={cashViewMode === 'caixa_real'}
-                onClick={() => setCashViewMode('caixa_real')}
-                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
-                  cashViewMode === 'caixa_real'
-                    ? 'bg-[#0057B8] text-white'
-                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
-                }`}
+            {phaseFilter !== 'parceria' &&
+            (selectedCompetencia < PARTNERSHIP_START_COMPETENCIA ||
+              phaseFilter === 'legado' ||
+              phaseFilter === 'pre_parceria' ||
+              filteredTotals.retiradaCrystianTotal > 0) ? (
+              <div
+                role="tablist"
+                aria-label="Modo de leitura do saldo histórico"
+                className="inline-flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044]"
               >
-                Caixa Real
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={cashViewMode === 'operacional_limpa'}
-                onClick={() => setCashViewMode('operacional_limpa')}
-                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
-                  cashViewMode === 'operacional_limpa'
-                    ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
-                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
-                }`}
-              >
-                Operacional Limpa (sem Crystian)
-              </button>
-            </div>
-            {filteredTotals.retiradaCrystianTotal > 0 && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={cashViewMode === 'caixa_real'}
+                  onClick={() => setCashViewMode('caixa_real')}
+                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                    cashViewMode === 'caixa_real'
+                      ? 'bg-[#0057B8] text-white'
+                      : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                  }`}
+                >
+                  Caixa Real
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={cashViewMode === 'operacional_limpa'}
+                  onClick={() => setCashViewMode('operacional_limpa')}
+                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                    cashViewMode === 'operacional_limpa'
+                      ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                      : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                  }`}
+                >
+                  Operacional Limpa (sem Crystian)
+                </button>
+              </div>
+            ) : (
+              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA] text-[11px] font-bold">
+                Caixa Real (Parceria Mar/26+)
+              </span>
+            )}
+            {phaseFilter !== 'parceria' && filteredTotals.retiradaCrystianTotal > 0 && (
               <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] num-value">
                 Retirada p/ Crystian no recorte:{' '}
                 <strong className="text-[#0F172A] dark:text-[#F8FAFC]">

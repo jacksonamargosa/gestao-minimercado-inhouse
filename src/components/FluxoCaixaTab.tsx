@@ -160,6 +160,16 @@ export function FluxoCaixaTab({
     'todos'
   );
   const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
+  const isPreEvandroCycle = selectedCompetencia < PARTNERSHIP_START_COMPETENCIA;
+  const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
+    ? cashViewMode
+    : 'caixa_real';
+
+  useEffect(() => {
+    if (!isPreEvandroCycle && cashViewMode !== 'caixa_real') {
+      setCashViewMode('caixa_real');
+    }
+  }, [isPreEvandroCycle, cashViewMode]);
 
   const summary = useMemo(
     () => computeRestockCeilingSummary(db, selectedCompetencia),
@@ -978,7 +988,7 @@ export function FluxoCaixaTab({
     (effectiveNetResult + currentCycleRetiradaCrystian).toFixed(2)
   );
   const displayedNetResult =
-    cashViewMode === 'operacional_limpa' ? operacionalLimpoNetResult : effectiveNetResult;
+    effectiveCashViewMode === 'operacional_limpa' ? operacionalLimpoNetResult : effectiveNetResult;
   // 70/30 distribution ALWAYS stays strictly based on real Liquido_Total (never altered by Crystian)
   const effectiveSplit = computePartnership7030Split(selectedCompetencia, effectiveNetResult);
   const effectiveMaster70 = effectiveSplit.retidoLoja70;
@@ -1007,7 +1017,7 @@ export function FluxoCaixaTab({
     },
     {
       name: histRec
-        ? cashViewMode === 'operacional_limpa'
+        ? effectiveCashViewMode === 'operacional_limpa'
           ? 'Líq. Oper.'
           : 'Líquido'
         : 'Consumido',
@@ -1106,7 +1116,7 @@ export function FluxoCaixaTab({
             onChangeCompetencia={onChangeCompetencia}
             hideValues={hideValues}
             isMaster={isMaster}
-            cashViewMode={cashViewMode}
+            cashViewMode={effectiveCashViewMode}
             onChangeCashViewMode={setCashViewMode}
             onSaveHistoricalCycle={onSaveHistoricalCycle}
             onDeleteHistoricalCycle={onDeleteHistoricalCycle}
@@ -1116,38 +1126,44 @@ export function FluxoCaixaTab({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
           {mode === 'balanco' ? (
-            <div
-              role="tablist"
-              aria-label="Modo de exibição do caixa"
-              className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={cashViewMode === 'caixa_real'}
-                onClick={() => setCashViewMode('caixa_real')}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
-                  cashViewMode === 'caixa_real'
-                    ? 'bg-[#0057B8] text-white'
-                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
-                }`}
+            isPreEvandroCycle ? (
+              <div
+                role="tablist"
+                aria-label="Modo de exibição do caixa"
+                className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]"
               >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveCashViewMode === 'caixa_real'}
+                  onClick={() => setCashViewMode('caixa_real')}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                    effectiveCashViewMode === 'caixa_real'
+                      ? 'bg-[#0057B8] text-white'
+                      : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                  }`}
+                >
+                  Caixa Real
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveCashViewMode === 'operacional_limpa'}
+                  onClick={() => setCashViewMode('operacional_limpa')}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                    effectiveCashViewMode === 'operacional_limpa'
+                      ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                      : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+                  }`}
+                >
+                  Operacional Limpa (sem Crystian)
+                </button>
+              </div>
+            ) : (
+              <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA] text-xs font-bold">
                 Caixa Real
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={cashViewMode === 'operacional_limpa'}
-                onClick={() => setCashViewMode('operacional_limpa')}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
-                  cashViewMode === 'operacional_limpa'
-                    ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
-                    : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
-                }`}
-              >
-                Operacional Limpa (sem Crystian)
-              </button>
-            </div>
+              </span>
+            )
           ) : (
             <span />
           )}
@@ -2017,7 +2033,9 @@ export function FluxoCaixaTab({
             <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col justify-between space-y-3">
               <div>
                 <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                  {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                  {isPreEvandroCycle &&
+                  effectiveCashViewMode === 'operacional_limpa' &&
+                  currentCycleRetiradaCrystian > 0
                     ? 'Resultado Líquido (Operacional Limpo)'
                     : 'Resultado Líquido'}
                 </p>
@@ -2032,7 +2050,9 @@ export function FluxoCaixaTab({
                   {formatMoney(Math.abs(displayedNetResult), hideValues)}
                 </p>
                 <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                  {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                  {isPreEvandroCycle &&
+                  effectiveCashViewMode === 'operacional_limpa' &&
+                  currentCycleRetiradaCrystian > 0
                     ? `Caixa Real: ${effectiveNetResult < 0 ? '− ' : ''}${formatMoney(
                         Math.abs(effectiveNetResult),
                         hideValues
@@ -2043,7 +2063,7 @@ export function FluxoCaixaTab({
                         ? 'Consolidado no fechamento'
                         : 'Entradas (Inter) − Saídas'}
                 </p>
-                {currentCycleRetiradaCrystian > 0 && (
+                {isPreEvandroCycle && currentCycleRetiradaCrystian > 0 && (
                   <p className="text-[11px] font-medium text-[#475569] dark:text-[#CBD5E1] bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] rounded-lg px-2.5 py-1.5 mt-2 num-value">
                     Inclui retirada p/ Crystian:{' '}
                     <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
@@ -2688,7 +2708,8 @@ export function FluxoCaixaTab({
       <BusinessAnalysisCard
         db={db}
         hideValues={hideValues}
-        cashViewMode={cashViewMode}
+        selectedCompetencia={selectedCompetencia}
+        cashViewMode={effectiveCashViewMode}
         onSelectCompetencia={onChangeCompetencia}
       />
 
@@ -2699,7 +2720,7 @@ export function FluxoCaixaTab({
         onSelectCompetencia={onChangeCompetencia}
         theme={theme}
         hideValues={hideValues}
-        cashViewMode={cashViewMode}
+        cashViewMode={effectiveCashViewMode}
       />
 
         </>

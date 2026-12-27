@@ -309,11 +309,18 @@ export function FechamentoConfigTab({
   const [showLagTooltip, setShowLagTooltip] = useState(false);
   const [activeTooltipKey, setActiveTooltipKey] = useState<string | null>(null);
   const [cashViewMode, setCashViewMode] = useState<HistoricalCashViewMode>('caixa_real');
+  const isPreEvandroCycle = selectedCompetencia < PARTNERSHIP_START_COMPETENCIA;
+  const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
+    ? cashViewMode
+    : 'caixa_real';
   const [showRawConsolidatedBreakdown, setShowRawConsolidatedBreakdown] = useState(false);
   const [categoriesDrawerOpen, setCategoriesDrawerOpen] = useState(false);
 
   useEffect(() => {
     setShowRawConsolidatedBreakdown(false);
+    if (selectedCompetencia >= PARTNERSHIP_START_COMPETENCIA) {
+      setCashViewMode('caixa_real');
+    }
   }, [selectedCompetencia]);
   const [techDrawerOpen, setTechDrawerOpen] = useState(false);
   const [lockedDupDetailsOpen, setLockedDupDetailsOpen] = useState(false);
@@ -1009,7 +1016,7 @@ export function FechamentoConfigTab({
               onChangeCompetencia={onChangeCompetencia}
               hideValues={hideValues}
               isMaster={true}
-              cashViewMode={cashViewMode}
+              cashViewMode={effectiveCashViewMode}
               onChangeCashViewMode={setCashViewMode}
               onSaveHistoricalCycle={onSaveHistoricalCycle}
               onDeleteHistoricalCycle={onDeleteHistoricalCycle}
@@ -2275,13 +2282,17 @@ export function FechamentoConfigTab({
             </div>
             <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between">
               <span className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                {cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                {isPreEvandroCycle &&
+                effectiveCashViewMode === 'operacional_limpa' &&
+                currentCycleRetiradaCrystian > 0
                   ? 'Líquido Operacional Ajustado'
                   : 'Líquido Total do Ciclo'}
               </span>
               <span
                 className={`text-xl font-extrabold num-value ${
-                  (cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                  (isPreEvandroCycle &&
+                  effectiveCashViewMode === 'operacional_limpa' &&
+                  currentCycleRetiradaCrystian > 0
                     ? liquidoOperacionalLimpo > 0
                     : hasProfit)
                     ? 'text-[#047857] dark:text-[#10B981]'
@@ -2289,7 +2300,9 @@ export function FechamentoConfigTab({
                 }`}
               >
                 {formatMoney(
-                  cashViewMode === 'operacional_limpa' && currentCycleRetiradaCrystian > 0
+                  isPreEvandroCycle &&
+                    effectiveCashViewMode === 'operacional_limpa' &&
+                    currentCycleRetiradaCrystian > 0
                     ? liquidoOperacionalLimpo
                     : netProfit,
                   hideValues
@@ -2297,8 +2310,8 @@ export function FechamentoConfigTab({
               </span>
             </div>
 
-            {/* Discreet investment withdrawal notice below Resultado Líquido when > 0 */}
-            {currentCycleRetiradaCrystian > 0 && (
+            {/* Discreet investment withdrawal notice below Resultado Líquido when > 0 (apenas ciclos pré-2026-03) */}
+            {isPreEvandroCycle && currentCycleRetiradaCrystian > 0 && (
               <div className="rounded-xl bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/12 border border-[#B45309]/30 dark:border-[#F59E0B]/30 px-3 py-2 text-[11px] text-[#92400E] dark:text-[#FCD34D] space-y-0.5">
                 <p className="font-bold">
                   Retirada de Investimento registrada no histórico:{' '}
@@ -2997,24 +3010,27 @@ export function FechamentoConfigTab({
         selectedCompetencia={selectedCompetencia}
         theme={theme}
         hideValues={hideValues}
-        cashViewMode={cashViewMode}
+        cashViewMode={effectiveCashViewMode}
         onChangeCashViewMode={setCashViewMode}
         vendaBruta={grossSales}
         entradasInter={totalEntradasLiquidas}
         totalSaidas={totalDespesasCiclo}
         liquidoReal={netProfit}
-        retiradaCrystian={currentCycleRetiradaCrystian}
+        retiradaCrystian={isPreEvandroCycle ? currentCycleRetiradaCrystian : 0}
         masterShare70={masterShare70}
         evandroShare30={evandroShare30}
         isHistoricalFallback={isHistoricalFallback}
         outflowBreakdown={outflowBreakdown}
       />
 
-      {/* Caixa Executiva: Análise do Negócio (Histórico) */}
+      {/* Alerta de Governança 70/30 — Recolhido por padrão e filtrado exclusivamente para a parceria (2026-03+) */}
       <BusinessAnalysisCard
         db={db}
         hideValues={hideValues}
-        cashViewMode={cashViewMode}
+        selectedCompetencia={selectedCompetencia}
+        cashViewMode={effectiveCashViewMode}
+        partnershipOnly={true}
+        defaultCollapsed={true}
         onSelectCompetencia={onChangeCompetencia}
       />
 

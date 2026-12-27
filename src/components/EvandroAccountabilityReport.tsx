@@ -48,6 +48,9 @@ export function EvandroAccountabilityReport({
   const salesRefComp =
     snapshot.salesCompetencia || addMonthsToCompetencia(snapshot.competencia, -1);
   const pwaInhouseEntry = snapshot.pwaInhouseEntry || 0;
+  const totalEntradasCiclo = Number(
+    (snapshot.totalEntradasCiclo ?? snapshot.interShoppbudPlusPagbank + snapshot.zeuGross).toFixed(2)
+  );
   const hasActiveCeiling = snapshot.restockCeilingActive > 0;
   const restockPctBar = hasActiveCeiling
     ? Math.min(100, Math.max(0, snapshot.restockPctUsed))
@@ -157,9 +160,13 @@ export function EvandroAccountabilityReport({
               1. Resumo Financeiro do Ciclo
             </p>
             <div className="rounded-lg bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 border border-[#0057B8]/20 px-2.5 py-1.5 text-[11px] text-[#0F172A] dark:text-[#E2E8F0]">
-              <strong>Referência / Defasagem:</strong> Venda Bruta, Retenção e Entradas no Inter
-              refletem as vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong> recebidas
-              no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>.
+              <strong>Referência / Defasagem &amp; Conciliação:</strong> Venda Bruta, Retenção e
+              Entradas no Inter refletem as vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong>{' '}
+              recebidas no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>. O{' '}
+              <strong>Bloco Zeu bruto ({formatMoney(snapshot.zeuGross, hideValues)})</strong> recebido
+              no mês soma-se às Entradas no Inter para compor o{' '}
+              <strong>Total de Entradas ({formatMoney(totalEntradasCiclo, hideValues)})</strong> do
+              resultado líquido (comissão 20% e fixo da Zeu constam nos Compromissos / Saídas).
             </div>
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
@@ -206,27 +213,27 @@ export function EvandroAccountabilityReport({
               <div className="pt-2 mt-1 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                    Bloco Zeu (Bruto recebido)
+                    (+) Bloco Zeu (Bruto recebido no ciclo)
                   </span>
                   <strong className="num-value text-[#0057B8] dark:text-[#3B82F6]">
-                    {formatMoney(snapshot.zeuGross, hideValues)}
+                    + {formatMoney(snapshot.zeuGross, hideValues)}
                   </strong>
                 </div>
                 <div className="pl-3 space-y-0.5 text-[11px] text-[#475569] dark:text-[#94A3B8]">
                   <div className="flex items-center justify-between">
-                    <span>50% Reposição de mercadoria (empresa)</span>
+                    <span>Rateio ref. · 50% Reposição (empresa)</span>
                     <span className="num-value font-semibold">
                       {formatMoney(snapshot.zeuRestock50, hideValues)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span>20% Comissão Zeu (separada do fixo R$ 100)</span>
+                    <span>Rateio ref. · 20% Comissão Zeu (nas Saídas, separada do fixo R$ 100)</span>
                     <span className="num-value font-semibold">
                       {formatMoney(snapshot.zeuCommission20, hideValues)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span>30% Líquido Zeu (soma ao resultado)</span>
+                    <span>Rateio ref. · 30% Saldo Zeu</span>
                     <span className="num-value font-semibold text-[#047857] dark:text-[#10B981]">
                       {formatMoney(snapshot.zeuSurplus30, hideValues)}
                     </span>
@@ -234,11 +241,19 @@ export function EvandroAccountabilityReport({
                 </div>
               </div>
 
-              {/* Compromissos e Resultado */}
+              {/* Total de Entradas (Conciliação Inter + Bloco Zeu), Compromissos e Resultado */}
               <div className="pt-2 mt-1 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1.5">
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-2.5 py-1.5">
+                  <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    (=) Total de Entradas do Ciclo (Inter + Bloco Zeu)
+                  </span>
+                  <strong className="num-value text-[#047857] dark:text-[#10B981]">
+                    {formatMoney(totalEntradasCiclo, hideValues)}
+                  </strong>
+                </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#475569] dark:text-[#94A3B8]">
-                    Compromissos / Despesas (Pago {formatMoney(snapshot.totalPaid, hideValues)})
+                    (−) Compromissos / Despesas (Pago {formatMoney(snapshot.totalPaid, hideValues)})
                   </span>
                   <strong className="num-value text-[#B91C1C] dark:text-[#EF4444]">
                     − {formatMoney(snapshot.totalCommitments, hideValues)}
@@ -490,9 +505,15 @@ export function EvandroAccountabilityReport({
                   Resumo Financeiro do Ciclo
                 </h2>
                 <p className="text-[11px] text-[#334155] bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg px-3 py-1.5">
-                  <strong>Nota de defasagem:</strong> Venda Bruta, Retenção e Entradas no Inter
-                  referem-se às vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong>{' '}
-                  recebidas no caixa de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>.
+                  <strong>Nota de defasagem e conciliação:</strong> Venda Bruta, Retenção e Entradas
+                  no Inter ({pwaInhouseEntry > 0 ? 'PWA + ' : ''}Shoppbud + PagBank) referem-se às
+                  vendas de <strong>{formatCompetenciaLong(salesRefComp)}</strong> recebidas no caixa
+                  de <strong>{formatCompetenciaLong(snapshot.competencia)}</strong>. O{' '}
+                  <strong>Bloco Zeu bruto ({formatBRL(snapshot.zeuGross)})</strong> recebido no ciclo
+                  soma-se às Entradas no Inter para formar o{' '}
+                  <strong>Total de Entradas ({formatBRL(totalEntradasCiclo)})</strong> utilizado no
+                  Resultado Líquido (enquanto a comissão 20% e o fixo da Zeu entram nos Compromissos /
+                  Despesas).
                 </p>
                 <table className="w-full text-xs border-collapse">
                   <tbody className="divide-y divide-[#E2E8F0]">
@@ -539,24 +560,32 @@ export function EvandroAccountabilityReport({
                     </tr>
                     <tr>
                       <td className="py-2 text-[#0F172A] font-semibold">
-                        Bloco Zeu — Valor bruto recebido no Inter
+                        (+) Bloco Zeu — Valor bruto recebido no ciclo
                       </td>
                       <td className="py-2 text-right font-bold num-value text-[#0057B8]">
-                        {formatBRL(snapshot.zeuGross)}
+                        + {formatBRL(snapshot.zeuGross)}
                       </td>
                     </tr>
                     <tr>
                       <td className="py-1.5 pl-4 text-[#475569]">
-                        50% Reposição (empresa): <strong>{formatBRL(snapshot.zeuRestock50)}</strong>{' '}
-                        · 20% Comissão Zeu: <strong>{formatBRL(snapshot.zeuCommission20)}</strong> ·
-                        30% Líquido p/ resultado:{' '}
+                        Rateio informativo: 50% Reposição (empresa):{' '}
+                        <strong>{formatBRL(snapshot.zeuRestock50)}</strong> · 20% Comissão Zeu (nas
+                        Saídas): <strong>{formatBRL(snapshot.zeuCommission20)}</strong> · 30% Saldo:{' '}
                         <strong>{formatBRL(snapshot.zeuSurplus30)}</strong>
                       </td>
                       <td className="py-1.5 text-right text-[#475569] num-value">—</td>
                     </tr>
+                    <tr className="bg-[#ECFDF5]/60">
+                      <td className="py-2 px-2 text-[#0F172A] font-bold">
+                        (=) Total de Entradas do Ciclo (Inter + Bloco Zeu)
+                      </td>
+                      <td className="py-2 px-2 text-right font-extrabold num-value text-[#047857]">
+                        {formatBRL(totalEntradasCiclo)}
+                      </td>
+                    </tr>
                     <tr>
                       <td className="py-2 text-[#475569]">
-                        Compromissos / Despesas do Ciclo (Pago: {formatBRL(snapshot.totalPaid)} ·
+                        (−) Compromissos / Despesas do Ciclo (Pago: {formatBRL(snapshot.totalPaid)} ·
                         Pendente: {formatBRL(snapshot.totalPending)})
                       </td>
                       <td className="py-2 text-right font-bold num-value text-[#B91C1C]">

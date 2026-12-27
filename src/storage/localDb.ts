@@ -4403,17 +4403,20 @@ export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'w
   const emittedBR = formatISOToBR(snap.emittedAt.slice(0, 10));
   const hasProfit = snap.netProfit > 0;
   const pwaEntry = snap.pwaInhouseEntry || 0;
+  const totalEntradasCiclo = Number(
+    (snap.totalEntradasCiclo ?? snap.interShoppbudPlusPagbank + snap.zeuGross).toFixed(2)
+  );
 
   const lines: string[] = [
     `📊 *Relatório Fechamento Palm Ville — ${formatCompetenciaMMYYYY(snap.competencia)}*`,
     `🗓️ Ciclo de Caixa/Pagamentos: *${periodTitle}* (${snap.status === 'Consolidado' ? 'Consolidado' : 'PRÉVIA'})`,
-    `📌 *Referência / Defasagem:* Venda bruta, Retenção e Entradas refletem as vendas de *${salesPeriodTitle}* (repasse do mês anterior entrando no caixa de ${periodTitle}).`,
+    `📌 *Referência / Defasagem:* Venda bruta, Retenção e Entradas no Inter refletem as vendas de *${salesPeriodTitle}* recebidas no caixa de ${periodTitle}, somadas ao *Bloco Zeu bruto (${formatBRL(snap.zeuGross)})* do ciclo para compor o *Total de Entradas (${formatBRL(totalEntradasCiclo)})* usado no resultado líquido.`,
     `📅 Emissão: ${emittedBR}`,
     ``,
-    `💰 *Entradas no Banco Inter & Referência*`,
+    `💰 *Entradas no Banco Inter & Conciliação*`,
     `• Venda bruta (ref. ${salesPeriodTitle} / Shoppbud): *${formatBRL(snap.grossSalesShoppbud)}*`,
     `• Retenção Shoppbud (ref. ${salesPeriodTitle}): ${snap.shoppbudRetentionPct.toFixed(1).replace('.', ',')}%`,
-    `• Entradas principais no Inter: *${formatBRL(snap.interShoppbudPlusPagbank)}*`,
+    `• Entradas no Inter (${pwaEntry > 0 ? 'PWA + ' : ''}Shoppbud + PagBank): *${formatBRL(snap.interShoppbudPlusPagbank)}*`,
   ];
 
   if (pwaEntry > 0) {
@@ -4426,20 +4429,19 @@ export function formatEvandroWhatsAppReport(snap: Omit<EvandroReportSnapshot, 'w
 
   if (snap.zeuGross > 0) {
     lines.push(
-      `• Bloco Zeu confirmado (Bruto ${formatBRL(snap.zeuGross)}):`,
-      `  ◦ 50% Reposição (empresa): ${formatBRL(snap.zeuRestock50)}`,
-      `  ◦ 20% Comissão Zeu: ${formatBRL(snap.zeuCommission20)}`,
-      `  ◦ 30% Saldo p/ o mês (caixa): ${formatBRL(snap.zeuSurplus30)}`
+      `• (+) Bloco Zeu confirmado (Bruto no ciclo): *${formatBRL(snap.zeuGross)}*`,
+      `  ◦ Rateio ref.: 50% Reposição ${formatBRL(snap.zeuRestock50)} | 20% Comissão Zeu ${formatBRL(snap.zeuCommission20)} (nas Saídas) | 30% Saldo ${formatBRL(snap.zeuSurplus30)}`
     );
   } else {
-    lines.push(`• Bloco Zeu confirmado: R$ 0,00`);
+    lines.push(`• (+) Bloco Zeu confirmado (Bruto no ciclo): R$ 0,00`);
   }
 
   lines.push(
+    `• (=) *Total de Entradas do ciclo (Inter + Bloco Zeu):* *${formatBRL(totalEntradasCiclo)}*`,
     ``,
     `🧾 *Compromissos & Resultado*`,
-    `• Compromissos / Saídas do ciclo: *${formatBRL(snap.totalCommitments)}* (Pago: ${formatBRL(snap.totalPaid)} | Pendente: ${formatBRL(snap.totalPending)})`,
-    `• *Líquido Total do ciclo:* *${formatBRL(snap.netProfit)}*`,
+    `• (−) Compromissos / Saídas do ciclo: *${formatBRL(snap.totalCommitments)}* (Pago: ${formatBRL(snap.totalPaid)} | Pendente: ${formatBRL(snap.totalPending)})`,
+    `• (=) *Líquido Total do ciclo:* *${formatBRL(snap.netProfit)}*`,
     ``,
     `🤝 *Divisão 70/30 e Pró-labore*`
   );
@@ -4613,6 +4615,7 @@ export function buildEvandroAccountabilitySnapshot(
     zeuRestock50: zeuSplit.restock50,
     zeuCommission20: zeuSplit.zeuCommission20,
     zeuSurplus30: zeuSplit.surplus30,
+    totalEntradasCiclo: totalCompanyInflows,
     totalCommitments,
     totalPaid,
     totalPending,
@@ -6610,9 +6613,13 @@ function summarizePhase(
  */
 export function computeHistoricalBusinessAnalysis(
   db: LocalFinanceDB,
-  cashViewMode: HistoricalCashViewMode = 'caixa_real'
+  cashViewMode: HistoricalCashViewMode = 'caixa_real',
+  options?: { minCompetencia?: string }
 ): HistoricalBusinessAnalysis {
-  const series = getConsolidatedHistoricalSeries(db, cashViewMode);
+  const fullSeries = getConsolidatedHistoricalSeries(db, cashViewMode);
+  const series = options?.minCompetencia
+    ? fullSeries.filter((pt) => pt.competencia >= options.minCompetencia!)
+    : fullSeries;
   const totalRetiradaCrystian = Number(
     series.reduce((acc, p) => acc + p.retiradaCrystian, 0).toFixed(2)
   );

@@ -124,9 +124,13 @@ export function CycleVisualAnalysisAccordion({
   const colors = theme === 'dark' ? PALETTE.dark : PALETTE.light;
 
   const [selectedYear, selectedMonth] = selectedCompetencia.split('-');
+  const isPreEvandroCycle = selectedCompetencia < PARTNERSHIP_START_COMPETENCIA;
+  const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
+    ? cashViewMode
+    : 'caixa_real';
   const liquidoOperacional = Number((liquidoReal + retiradaCrystian).toFixed(2));
   const activeLiquido =
-    cashViewMode === 'operacional_limpa' ? liquidoOperacional : liquidoReal;
+    effectiveCashViewMode === 'operacional_limpa' ? liquidoOperacional : liquidoReal;
 
   const cycleTotalsForCoverage = useMemo(
     () => computeMonthTotals(db, selectedCompetencia),
@@ -698,39 +702,45 @@ export function CycleVisualAnalysisAccordion({
           </span>
         </button>
 
-        {/* Toggle Caixa Real vs. Operacional Limpa (sem Crystian) */}
-        <div
-          role="tablist"
-          aria-label="Modo de leitura na análise visual do fechamento"
-          className="inline-flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={cashViewMode === 'caixa_real'}
-            onClick={() => onChangeCashViewMode('caixa_real')}
-            className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
-              cashViewMode === 'caixa_real'
-                ? 'bg-[#0057B8] text-white'
-                : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
-            }`}
+        {/* Toggle Caixa Real vs. Operacional Limpa (sem Crystian — apenas ciclos pré-2026-03) */}
+        {isPreEvandroCycle ? (
+          <div
+            role="tablist"
+            aria-label="Modo de leitura na análise visual do fechamento"
+            className="inline-flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044]"
           >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveCashViewMode === 'caixa_real'}
+              onClick={() => onChangeCashViewMode('caixa_real')}
+              className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                effectiveCashViewMode === 'caixa_real'
+                  ? 'bg-[#0057B8] text-white'
+                  : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+              }`}
+            >
+              Caixa Real
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveCashViewMode === 'operacional_limpa'}
+              onClick={() => onChangeCashViewMode('operacional_limpa')}
+              className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                effectiveCashViewMode === 'operacional_limpa'
+                  ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
+                  : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
+              }`}
+            >
+              Operacional Limpa (sem Crystian)
+            </button>
+          </div>
+        ) : (
+          <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA] text-[11px] font-bold shrink-0">
             Caixa Real
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={cashViewMode === 'operacional_limpa'}
-            onClick={() => onChangeCashViewMode('operacional_limpa')}
-            className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
-              cashViewMode === 'operacional_limpa'
-                ? 'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17]'
-                : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white'
-            }`}
-          >
-            Operacional Limpa (sem Crystian)
-          </button>
-        </div>
+          </span>
+        )}
       </div>
 
       {expanded && (
@@ -1114,8 +1124,10 @@ export function CycleVisualAnalysisAccordion({
               </h3>
               <span className="text-[10px] font-semibold text-[#64748B]">
                 Cálculo determinístico ·{' '}
-                {cashViewMode === 'operacional_limpa'
-                  ? 'Operacional Limpa (sem Crystian)'
+                {effectiveCashViewMode === 'operacional_limpa'
+                  ? isPreEvandroCycle
+                    ? 'Operacional Limpa (sem Crystian)'
+                    : 'Visão Operacional'
                   : 'Caixa Real'}
               </span>
             </div>
