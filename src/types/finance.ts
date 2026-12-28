@@ -240,8 +240,33 @@ export interface DuplicateConflictPair {
   invoiceOverlapSummary?: InvoiceOverlapSummary;
 }
 
-export type MainTab = 'balanco' | 'entradas' | 'compras_custos' | 'extrato' | 'fechamento';
+export type MainTab =
+  | 'balanco'
+  | 'lancamento_rapido'
+  | 'entradas'
+  | 'compras_custos'
+  | 'extrato'
+  | 'fechamento';
 export type DisplayMode = 'auto' | 'compact' | 'wide';
+
+export type LancamentoOrigem =
+  | 'manual'
+  | 'voz'
+  | 'foto'
+  | 'sms'
+  | 'planilha'
+  | 'operador_evandro'
+  | 'importado_fatura';
+
+export type EvandroNatureza =
+  | 'custo_operacional_evandro'
+  | 'pro_labore_evandro'
+  | 'liquidacao_pix_evandro';
+
+export type EvandroConferenciaStatus =
+  | 'pendente_conferencia'
+  | 'aprovado_pix'
+  | 'ajuste_solicitado';
 
 export type ConferenceFilter = string;
 
@@ -331,6 +356,16 @@ export interface FinanceTransaction {
   flowClassification?: 'saida' | 'nao_saida'; // Classificação contábil: Saída real vs. Não saída (informativo/crédito/conciliado)
   importedAt?: string; // ISO datetime
   captureOrigin?: 'manual' | 'foto' | 'audio';
+  origem?: LancamentoOrigem; // Origem detalhada do lançamento (manual, voz, foto, sms, planilha, operador_evandro, importado_fatura)
+  chaveNormalizada?: string; // ciclo|meio_ou_final_cartao|data_janela|valor_centavos|parcela_k_N|loja_normalizada
+  cardMask?: string; // Ex.: ****2042
+  evandroNatureza?: EvandroNatureza; // Separação explícita: custo_operacional_evandro | pro_labore_evandro | liquidacao_pix_evandro
+  evandroConferenciaStatus?: EvandroConferenciaStatus; // pendente_conferencia | aprovado_pix | ajuste_solicitado
+  evandroConferenciaNote?: string;
+  evandroConferidoPor?: string;
+  evandroConferidoEm?: string;
+  linkedSettlementTxId?: string; // ID do Pix de liquidação Evandro vinculado a este lançamento
+  settledTransactionIds?: string[]; // IDs de compras/pró-labore liquidados por este Pix (sem duplicar custo)
   fingerprint?: string;
 }
 

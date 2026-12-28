@@ -405,6 +405,17 @@ export function EvandroAccountabilityReport({
                     {formatMoney(snapshot.evandroCardSporadic, hideValues)}
                   </span>
                 </div>
+                <div className="pt-1.5 mt-1 border-t border-[#E2E8F0] dark:border-[#243044] flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-[#047857] dark:text-[#34D399]">
+                    Pix Consolidado (Reembolso Cartão + Pró-labore)
+                  </span>
+                  <strong className="num-value font-extrabold text-[#047857] dark:text-[#34D399]">
+                    {formatMoney(
+                      Number((snapshot.evandroCardTotal + snapshot.evandroFinalToReceive).toFixed(2)),
+                      hideValues
+                    )}
+                  </strong>
+                </div>
               </div>
             </div>
           </div>
@@ -720,6 +731,16 @@ export function EvandroAccountabilityReport({
                   <div className="flex items-center justify-between">
                     <span className="text-[#475569]">Outras compras esporádicas</span>
                     <span className="num-value">{formatBRL(snapshot.evandroCardSporadic)}</span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1.5 mt-1 border-t border-[#E2E8F0]">
+                    <span className="font-semibold text-[#047857]">
+                      Reembolso Cartão + Pró-labore (Pix)
+                    </span>
+                    <strong className="num-value text-[#047857]">
+                      {formatBRL(
+                        Number((snapshot.evandroCardTotal + snapshot.evandroFinalToReceive).toFixed(2))
+                      )}
+                    </strong>
                   </div>
                 </div>
               </div>

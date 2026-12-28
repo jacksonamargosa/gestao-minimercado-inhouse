@@ -23,6 +23,7 @@ import {
   Sun,
   UserCheck,
   Wallet,
+  Zap,
 } from 'lucide-react';
 import type {
   AuthUserSession,
@@ -36,6 +37,7 @@ import type {
   DisplayMode,
   DuplicateConflictPair,
   DuplicateResolutionDecision,
+  EvandroConferenciaStatus,
   EvandroReportSnapshot,
   FinanceTransaction,
   HistoricalClosingSummary,
@@ -62,6 +64,7 @@ import {
   formatMoney,
   generateId,
   getCurrentCompetencia,
+  getTodayISO,
 } from './utils/format';
 import {
   clearCachedAccessToken,
@@ -96,6 +99,7 @@ import {
   buildClonedFixedExpensesFromPreviousMonth,
   cleanupStaleCompletedInstallmentProjections,
   computePartnership7030Split,
+  createEvandroPixSettlementTransaction,
   createInitialDB,
   DB_STORAGE_KEY,
   enqueuePendingSync,
@@ -118,6 +122,7 @@ import { FluxoCaixaTab } from './components/FluxoCaixaTab';
 import { ComprasCustosTab } from './components/ComprasCustosTab';
 import { ExtratoTab } from './components/ExtratoTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
+import { LancamentoRapidoTab } from './components/LancamentoRapidoTab';
 import { InvoiceConferenceDrawer } from './components/InvoiceConferenceDrawer';
 import type { RecurringBatchItemPayload } from './components/RecurringBatchLauncher';
 import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
@@ -165,6 +170,13 @@ const BASE_TABS: Array<{
     userLabel: 'Teto de Compras',
     shortLabel: 'Balanço',
     icon: Wallet,
+  },
+  {
+    id: 'lancamento_rapido',
+    label: 'Lançamento Rápido',
+    userLabel: 'Lançar Rápido',
+    shortLabel: 'Rápido',
+    icon: Zap,
   },
   {
     id: 'entradas',
@@ -2700,6 +2712,130 @@ export default function App() {
     [session?.email]
   );
 
+  const handleUpdateEvandroConferenceStatus = (
+    tx: FinanceTransaction,
+    nextStatus: EvandroConferenciaStatus,
+    note?: string
+  ) => {
+    if (effectiveRole !== 'master') return;
+    if (isCycleLocked(dbRef.current, tx.competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(tx.competencia)} está Travado — conferência bloqueada.`,
+        'warning'
+      );
+      return;
+    }
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    handleCaptureSafetySnapshot(`Conferência Evandro (${nextStatus}) · ${tx.description}`);
+    setDb((prev) => {
+      const updatedTxs = prev.transactions.map((item) =>
+        item.id === tx.id
+          ? {
+              ...item,
+              evandroConferenciaStatus: nextStatus,
+              evandroConferenciaNote:
+                nextStatus === 'ajuste_solicitado'
+                  ? note || item.evandroConferenciaNote || 'Ajuste solicitado pelo Master'
+                  : undefined,
+              evandroConferidoPor: actor,
+              evandroConferidoEm: nowIso,
+            }
+          : item
+      );
+      const nextDb = appendAuditLog(
+        enqueuePendingSync(
+          { ...prev, transactions: updatedTxs },
+          'other',
+          `Conferência Evandro: ${nextStatus}`
+        ),
+        actor,
+        nextStatus === 'aprovado_pix'
+          ? 'Evandro aprovado p/ Pix'
+          : 'Ajuste solicitado ao Evandro',
+        `${tx.description} (${formatMoney(tx.amount, false)})${note ? ` · Nota: ${note}` : ''}`
+      );
+      dbRef.current = nextDb;
+      saveLocalDB(nextDb);
+      return nextDb;
+    });
+    notify(
+      nextStatus === 'aprovado_pix'
+        ? `Item "${tx.description}" aprovado para liquidação via Pix.`
+        : `Solicitação de ajuste registrada em "${tx.description}".`
+    );
+  };
+
+  const handleRegisterEvandroPixSettlement = (params: {
+    competencia: string;
+    reembolsoCartaoOperacional: number;
+    proLaboreAmount: number;
+    settledTransactionIds: string[];
+  }) => {
+    if (effectiveRole !== 'master') return;
+    if (isCycleLocked(dbRef.current, params.competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(params.competencia)} está Travado — liquidação Pix bloqueada.`,
+        'warning'
+      );
+      return;
+    }
+    const totalPix = Number(
+      (params.reembolsoCartaoOperacional + params.proLaboreAmount).toFixed(2)
+    );
+    if (totalPix <= 0) {
+      notify('Nenhum valor pendente para liquidação Pix neste ciclo.', 'warning');
+      return;
+    }
+    const actor = session?.email || 'master';
+    const today = getTodayISO();
+    const dateInCycle = today.startsWith(params.competencia)
+      ? today
+      : `${params.competencia}-28`;
+    handleCaptureSafetySnapshot(`Liquidação Pix Evandro · ${params.competencia}`);
+
+    const pixTx = createEvandroPixSettlementTransaction({
+      competencia: params.competencia,
+      date: dateInCycle,
+      reembolsoCartaoOperacional: params.reembolsoCartaoOperacional,
+      proLaboreAmount: params.proLaboreAmount,
+      totalPixAmount: totalPix,
+      settledTransactionIds: params.settledTransactionIds,
+      createdBy: actor,
+      origem: 'manual',
+    });
+
+    const settledSet = new Set(params.settledTransactionIds);
+    setDb((prev) => {
+      const updatedExisting = prev.transactions.map((tx) =>
+        settledSet.has(tx.id)
+          ? {
+              ...tx,
+              linkedSettlementTxId: pixTx.id,
+              evandroConferenciaStatus:
+                tx.cardName === 'Cartão Evandro' ? ('aprovado_pix' as const) : tx.evandroConferenciaStatus,
+            }
+          : tx
+      );
+      const nextDb = appendAuditLog(
+        enqueuePendingSync(
+          { ...prev, transactions: [pixTx, ...updatedExisting] },
+          'other',
+          `Liquidação Pix Evandro (${params.competencia})`
+        ),
+        actor,
+        'Liquidação Pix Evandro registrada',
+        `Reembolso ${formatMoney(params.reembolsoCartaoOperacional, false)} + Pró-labore ${formatMoney(params.proLaboreAmount, false)} = ${formatMoney(totalPix, false)} (sem duplicar compras)`
+      );
+      dbRef.current = nextDb;
+      saveLocalDB(nextDb);
+      return nextDb;
+    });
+    notify(
+      `Liquidação Pix Evandro (${formatMoney(totalPix, hideValues)}) registrada e vinculada sem duplicar custos.`
+    );
+  };
+
   const handleSaveRecurringRules = (rules: RecurringExpenseRule[], logSummary?: string) => {
     if (accessStatus.role !== 'master') return;
     const actor = session?.email || 'master';
@@ -4243,6 +4379,21 @@ export default function App() {
           />
         )}
 
+        {/* Aba Lançamento Rápido (Voz PT-BR, Manual, SMS, Foto, Planilha + Conferência Evandro) */}
+        {activeTab === 'lancamento_rapido' && (
+          <LancamentoRapidoTab
+            db={db}
+            effectiveRole={effectiveRole}
+            currentUserEmail={session.email}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={setSelectedCompetencia}
+            hideValues={hideValues}
+            onRequestAddTransactions={handleRequestAddTransactions}
+            onNavigateTab={setActiveTab}
+            onNotify={notify}
+          />
+        )}
+
         {/* Aba 2 — Entradas (Exclusivo Master: PWA InHouse dia 01, Shoppbud, PagBank, Zeu 50/20/30) */}
         {activeTab === 'entradas' && effectiveRole === 'master' && (
           <FluxoCaixaTab
@@ -4320,6 +4471,12 @@ export default function App() {
               setInvoiceConferenceOpen(true);
             }}
             focusDueAlertsSignal={dueAlertsFilterSignal}
+            onUpdateEvandroStatus={
+              effectiveRole === 'master' ? handleUpdateEvandroConferenceStatus : undefined
+            }
+            onRegisterEvandroPixSettlement={
+              effectiveRole === 'master' ? handleRegisterEvandroPixSettlement : undefined
+            }
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -4464,6 +4621,8 @@ export default function App() {
               setQuickCaptureOpen(true);
             }}
             onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+            onUpdateEvandroStatus={handleUpdateEvandroConferenceStatus}
+            onRegisterEvandroPixSettlement={handleRegisterEvandroPixSettlement}
             onNotify={notify}
           />
         )}

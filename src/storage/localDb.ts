@@ -21,6 +21,8 @@ import {
   type DuplicateConflictPair,
   type DuplicateReason,
   type EvandroCardSubType,
+  type EvandroConferenciaStatus,
+  type EvandroNatureza,
   type EvandroReportCyclePoint,
   type EvandroReportSnapshot,
   type ExpenseCategory,
@@ -33,6 +35,7 @@ import {
   type InterTransferStatus,
   type InvoiceItemCategory,
   type InvoiceReconciliationRecord,
+  type LancamentoOrigem,
   type LocalFinanceDB,
   type MonthlyClosingRecord,
   type MonthlyPaymentOverride,
@@ -1467,6 +1470,10 @@ export function classifyEvandroCardTx(
  * and deducted ONLY after computing the 30% Evandro share!
  */
 export function isPartnerAdvanceTransaction(tx: FinanceTransaction): boolean {
+  // Explicit Evandro nature takes precedence for unambiguous classification
+  if (tx.evandroNatureza === 'pro_labore_evandro') return true;
+  if (tx.evandroNatureza === 'custo_operacional_evandro') return false;
+  if (tx.evandroNatureza === 'liquidacao_pix_evandro') return false;
   if (tx.isPartnerAdvance) return true;
   // Zeu commission / fixed fee are ALWAYS operational expenses, never partner advances
   if (inferZeuLineType(tx) !== null) return false;
@@ -1536,6 +1543,21 @@ export function createCardPurchaseTransactions(params: {
   attachmentNote?: string;
   urgentRestock?: boolean;
   captureOrigin?: 'manual' | 'foto' | 'audio';
+  origem?: LancamentoOrigem;
+  cardMask?: string;
+  evandroNatureza?: EvandroNatureza;
+  evandroConferenciaStatus?: EvandroConferenciaStatus;
+  isPartnerAdvance?: boolean;
+  chaveNormalizadaBuilder?: (args: {
+    competencia: string;
+    paymentOrCard: string;
+    cardMask?: string;
+    purchaseDate: string;
+    amount: number;
+    installmentNumber: number;
+    totalInstallments: number;
+    description: string;
+  }) => string;
   createdBy?: string;
   existingTransactions?: FinanceTransaction[];
 }): FinanceTransaction[] {
@@ -1595,6 +1617,25 @@ export function createCardPurchaseTransactions(params: {
       return;
     }
 
+    const chaveNormalizada = params.chaveNormalizadaBuilder
+      ? params.chaveNormalizadaBuilder({
+          competencia,
+          paymentOrCard: params.cardName,
+          cardMask: params.cardMask,
+          purchaseDate: params.purchaseDate,
+          amount,
+          installmentNumber,
+          totalInstallments: count,
+          description: params.description.trim(),
+        })
+      : `${competencia}|${normalizeDescriptionForKey(params.cardName).replace(/\s+/g, '_')}|${params.purchaseDate}|${Math.round(amount * 100)}|${installmentNumber}/${count}|${normalizeDescriptionForKey(params.description.trim()).replace(/\s+/g, '_').slice(0, 40)}`;
+
+    const resolvedEvandroNatureza =
+      params.evandroNatureza ||
+      (params.cardName === 'Cartão Evandro' && !params.isPartnerAdvance
+        ? 'custo_operacional_evandro'
+        : undefined);
+
     generated.push({
       id: `${groupId}-P${String(installmentNumber).padStart(2, '0')}`,
       groupId,
@@ -1604,6 +1645,7 @@ export function createCardPurchaseTransactions(params: {
       category: resolvedCategory,
       subcategory: resolvedSubcategory,
       cardName: params.cardName,
+      cardMask: params.cardMask,
       paymentMethod: 'Crédito',
       description: params.description.trim(),
       attachmentNote: params.attachmentNote?.trim() || undefined,
@@ -1618,11 +1660,18 @@ export function createCardPurchaseTransactions(params: {
       installmentNumber,
       totalInstallments: count,
       isRecurring: false,
+      isPartnerAdvance:
+        Boolean(params.isPartnerAdvance) || resolvedEvandroNatureza === 'pro_labore_evandro',
       checked: false,
       urgentRestock: Boolean(params.urgentRestock),
       projectedStatus: idx > 0 || competencia > getCurrentCompetencia() ? 'Previsto' : 'Realizado',
       createdBy: params.createdBy,
       source: 'manual',
+      origemLancamento: 'manual',
+      origem: params.origem || (params.captureOrigin === 'audio' ? 'voz' : params.captureOrigin === 'foto' ? 'foto' : 'manual'),
+      chaveNormalizada,
+      evandroNatureza: resolvedEvandroNatureza,
+      evandroConferenciaStatus: params.evandroConferenciaStatus,
       importOrigin: 'Manual',
       statementType: 'Debito',
       antiDuplicateKey: antiDupKey,
@@ -2183,6 +2232,7 @@ export function buildTransactionsFromImportedInvoice(
               inferExpenseCategory(cleanItemDesc, 'cartao', item.category),
         subcategory: resolvedSubcategory,
         cardName: item.cardName,
+        cardMask: item.cardMask,
         paymentMethod: 'Crédito',
         description: cleanItemDesc,
         originalDescriptionAudit: normItemDesc.originalAudit,
@@ -2200,6 +2250,8 @@ export function buildTransactionsFromImportedInvoice(
         projectedStatus: isFuture ? 'Previsto' : 'Realizado',
         flowClassification: isRecognizedDiscount || effectiveInstallmentAmount < 0 ? 'saida' : undefined,
         origemLancamento: 'fatura_importada',
+        origem: 'importado_fatura',
+        chaveNormalizada: `${competencia}|${normalizeCardIdentity(item.cardName)}${item.cardMask ? `_${item.cardMask.replace(/\D/g, '').slice(-4)}` : ''}|${item.purchaseDate}|${Math.round(Math.abs(effectiveInstallmentAmount) * 100)}|${k}/${effectiveTotalInst}|${normalizeDescriptionForKey(cleanItemDesc).replace(/\s+/g, '_').slice(0, 40)}`,
         isInvoiceAdjustment:
           isRecognizedDiscount ||
           (item.category === 'encargo' && /ajuste\s*\/?\s*(?:encargos|abatimento)/i.test(cleanItemDesc))
@@ -5020,6 +5072,14 @@ export function classifyTransactionFlow(
   tx: FinanceTransaction,
   referenceCompetencia?: string
 ): TransactionFlowClassification {
+  if (tx.evandroNatureza === 'liquidacao_pix_evandro') {
+    return {
+      kind: 'nao_saida',
+      isSaida: false,
+      isNaoSaida: true,
+      reason: 'Liquidação Pix Evandro (vínculo sem duplicidade)',
+    };
+  }
   if (tx.flowClassification === 'nao_saida') {
     return { kind: 'nao_saida', isSaida: false, isNaoSaida: true, reason: 'Marcado como Não saída' };
   }
@@ -5071,6 +5131,201 @@ export function classifyTransactionFlow(
     };
   }
   return { kind: 'saida', isSaida: true, isNaoSaida: false };
+}
+
+export interface EvandroAccountSummary {
+  competencia: string;
+  operacionalItems: FinanceTransaction[];
+  informadoEvandroItems: FinanceTransaction[];
+  informadoEvandroTotal: number;
+  conferidoMasterItems: FinanceTransaction[];
+  conferidoMasterTotal: number;
+  pendenteConferenciaItems: FinanceTransaction[];
+  pendenteConferenciaTotal: number;
+  ajusteSolicitadoItems: FinanceTransaction[];
+  ajusteSolicitadoTotal: number;
+  diferencaConferencia: number;
+  proLaboreItems: FinanceTransaction[];
+  proLaboreLancadoTotal: number;
+  proLaboreReferenciaCiclo: number;
+  reembolsoCartaoOperacional: number;
+  totalPrevistoPix: number;
+  liquidacaoPixItems: FinanceTransaction[];
+  totalTransferidoPix: number;
+  saldoPixPendente: number;
+}
+
+/**
+ * Consolidates Evandro's collaborative conference and account breakdown for a cycle:
+ * - Cartão Evandro — Custo Operacional (reimbursement/cycle operational cost)
+ * - Pró-labore Evandro (partner distribution, strictly outside operational costs & Restock Ceiling)
+ * - Liquidação Pix Evandro (settlement transfer linked without duplicating purchases)
+ * Formula: Reembolso Cartão (Operacional) + Pró-labore = Total Transferido via Pix
+ */
+export function computeEvandroAccountSummary(
+  db: LocalFinanceDB,
+  competencia: string
+): EvandroAccountSummary {
+  const allCycleTxs = getEffectiveTransactionsForCompetencia(db, competencia);
+  const totals = computeMonthTotals(db, competencia);
+  const savedClosing = db.monthlyClosings?.[competencia];
+
+  const operacionalItems: FinanceTransaction[] = [];
+  const proLaboreItems: FinanceTransaction[] = [];
+  const liquidacaoPixItems: FinanceTransaction[] = [];
+
+  for (const tx of allCycleTxs) {
+    if (tx.evandroNatureza === 'liquidacao_pix_evandro') {
+      liquidacaoPixItems.push(tx);
+      continue;
+    }
+    if (classifyTransactionFlow(tx, competencia).isNaoSaida) continue;
+
+    if (tx.evandroNatureza === 'pro_labore_evandro' || isPartnerAdvanceTransaction(tx)) {
+      proLaboreItems.push(tx);
+      continue;
+    }
+
+    if (tx.evandroNatureza === 'custo_operacional_evandro' || tx.cardName === 'Cartão Evandro') {
+      operacionalItems.push(tx);
+    }
+  }
+
+  const informadoEvandroItems = operacionalItems.filter(
+    (tx) => tx.origem === 'operador_evandro' || Boolean(tx.evandroConferenciaStatus)
+  );
+  const pendenteConferenciaItems = operacionalItems.filter(
+    (tx) => tx.evandroConferenciaStatus === 'pendente_conferencia'
+  );
+  const ajusteSolicitadoItems = operacionalItems.filter(
+    (tx) => tx.evandroConferenciaStatus === 'ajuste_solicitado'
+  );
+  const conferidoMasterItems = operacionalItems.filter(
+    (tx) =>
+      tx.evandroConferenciaStatus === 'aprovado_pix' ||
+      (tx.origem !== 'operador_evandro' &&
+        tx.evandroConferenciaStatus !== 'pendente_conferencia' &&
+        tx.evandroConferenciaStatus !== 'ajuste_solicitado')
+  );
+
+  const sumTx = (list: FinanceTransaction[]) =>
+    Number(list.reduce((acc, tx) => acc + Math.abs(Number(tx.amount) || 0), 0).toFixed(2));
+
+  const informadoEvandroTotal = sumTx(informadoEvandroItems);
+  const conferidoMasterTotal = sumTx(conferidoMasterItems);
+  const pendenteConferenciaTotal = sumTx(pendenteConferenciaItems);
+  const ajusteSolicitadoTotal = sumTx(ajusteSolicitadoItems);
+  const diferencaConferencia = Number((informadoEvandroTotal - conferidoMasterTotal).toFixed(2));
+
+  const proLaboreLancadoTotal = sumTx(proLaboreItems);
+  const split = computePartnership7030Split(competencia, totals.saldoLivre);
+  const proLaboreReferenciaCiclo =
+    proLaboreLancadoTotal > 0
+      ? proLaboreLancadoTotal
+      : Number(
+          Math.max(
+            0,
+            savedClosing?.evandroFinalToReceive ??
+              savedClosing?.evandroProLabore30 ??
+              split.repasseEvandro30
+          ).toFixed(2)
+        );
+
+  const reembolsoCartaoOperacional = conferidoMasterTotal;
+  const totalPrevistoPix = Number(
+    (reembolsoCartaoOperacional + proLaboreReferenciaCiclo).toFixed(2)
+  );
+  const totalTransferidoPix = sumTx(liquidacaoPixItems);
+  const saldoPixPendente = Number(Math.max(0, totalPrevistoPix - totalTransferidoPix).toFixed(2));
+
+  return {
+    competencia,
+    operacionalItems,
+    informadoEvandroItems,
+    informadoEvandroTotal,
+    conferidoMasterItems,
+    conferidoMasterTotal,
+    pendenteConferenciaItems,
+    pendenteConferenciaTotal,
+    ajusteSolicitadoItems,
+    ajusteSolicitadoTotal,
+    diferencaConferencia,
+    proLaboreItems,
+    proLaboreLancadoTotal,
+    proLaboreReferenciaCiclo,
+    reembolsoCartaoOperacional,
+    totalPrevistoPix,
+    liquidacaoPixItems,
+    totalTransferidoPix,
+    saldoPixPendente,
+  };
+}
+
+/**
+ * Creates a Pix settlement transaction for Evandro that links operational card reimbursement
+ * + pró-labore without duplicating any underlying operational costs or partner advances.
+ */
+export function createEvandroPixSettlementTransaction(params: {
+  competencia: string;
+  date: string;
+  reembolsoCartaoOperacional: number;
+  proLaboreAmount: number;
+  totalPixAmount?: number;
+  settledTransactionIds?: string[];
+  note?: string;
+  createdBy?: string;
+  origem?: LancamentoOrigem;
+}): FinanceTransaction {
+  const safeReembolso = Number(Math.max(0, params.reembolsoCartaoOperacional).toFixed(2));
+  const safeProLabore = Number(Math.max(0, params.proLaboreAmount).toFixed(2));
+  const totalPix = Number(
+    (
+      params.totalPixAmount !== undefined && params.totalPixAmount > 0
+        ? params.totalPixAmount
+        : safeReembolso + safeProLabore
+    ).toFixed(2)
+  );
+  const id = generateId('PIX-EV');
+  const isoDate = normalizeToISODate(params.date) || getTodayISO();
+  const comp = (params.competencia || isoDate.slice(0, 7)).slice(0, 7);
+  const nowIso = new Date().toISOString();
+
+  return {
+    id,
+    groupId: id,
+    kind: 'fixo',
+    sheetType: 'Variável',
+    category: 'Retiradas e Acertos',
+    subcategory: 'Liquidação Pix Evandro',
+    paymentMethod: 'Pix',
+    boletoPixType: 'Pix',
+    dueDate: isoDate,
+    purchaseDate: isoDate,
+    competencia: comp,
+    description: `Liquidação Pix Evandro (Reembolso ${formatBRL(safeReembolso)} + Pró-labore ${formatBRL(safeProLabore)})`,
+    note:
+      params.note?.trim() ||
+      `Transferência Pix consolidada sem duplicidade: Reembolso Cartão Operacional ${formatBRL(safeReembolso)} + Pró-labore ${formatBRL(safeProLabore)} = ${formatBRL(totalPix)}.`,
+    amount: totalPix,
+    paidAmount: totalPix,
+    totalPurchaseAmount: totalPix,
+    installmentNumber: 1,
+    totalInstallments: 1,
+    isRecurring: false,
+    checked: true,
+    checkedAt: isoDate,
+    projectedStatus: 'Realizado',
+    source: 'manual',
+    origemLancamento: 'manual',
+    origem: params.origem || 'manual',
+    flowClassification: 'nao_saida',
+    evandroNatureza: 'liquidacao_pix_evandro',
+    evandroConferenciaStatus: 'aprovado_pix',
+    settledTransactionIds: params.settledTransactionIds || [],
+    chaveNormalizada: `${comp}|pix|${isoDate}|${Math.round(totalPix * 100)}|1/1|liquidacao_pix_evandro`,
+    createdBy: params.createdBy,
+    importedAt: nowIso,
+  };
 }
 
 export function findPotentialDuplicates(

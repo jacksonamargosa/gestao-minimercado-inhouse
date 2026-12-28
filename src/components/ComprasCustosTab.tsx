@@ -18,6 +18,7 @@ import {
   type BillOrPixEditPayload,
   type BulkTransactionEditPayload,
   type CardOrProjectionEditPayload,
+  type EvandroConferenciaStatus,
   type FinanceTransaction,
   type InterTransferEntry,
   type InvoiceReconciliationRecord,
@@ -66,6 +67,7 @@ import {
   RecurringBatchLauncher,
   type RecurringBatchItemPayload,
 } from './RecurringBatchLauncher';
+import { EvandroConferencePanel } from './EvandroConferencePanel';
 
 type CostFormTab = 'todos' | 'cartoes' | 'recorrentes' | 'avulsos_pix' | 'adiantamento_socio';
 
@@ -128,6 +130,17 @@ interface ComprasCustosTabProps {
   onOpenProjectionInFechamento?: () => void;
   onOpenInvoiceConference?: (cardName?: string) => void;
   focusDueAlertsSignal?: number;
+  onUpdateEvandroStatus?: (
+    tx: FinanceTransaction,
+    nextStatus: EvandroConferenciaStatus,
+    note?: string
+  ) => void;
+  onRegisterEvandroPixSettlement?: (params: {
+    competencia: string;
+    reembolsoCartaoOperacional: number;
+    proLaboreAmount: number;
+    settledTransactionIds: string[];
+  }) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
@@ -209,6 +222,8 @@ export function ComprasCustosTab({
   onOpenProjectionInFechamento,
   onOpenInvoiceConference,
   focusDueAlertsSignal = 0,
+  onUpdateEvandroStatus,
+  onRegisterEvandroPixSettlement,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -1140,6 +1155,16 @@ export function ComprasCustosTab({
           )}
         </>
       )}
+
+      <EvandroConferencePanel
+        db={db}
+        competencia={selectedCompetencia}
+        effectiveRole={effectiveRole}
+        hideValues={hideValues}
+        compact
+        onUpdateEvandroStatus={onUpdateEvandroStatus}
+        onRegisterEvandroPixSettlement={onRegisterEvandroPixSettlement}
+      />
 
       {isMaster && onBatchInsertRecurring && onSaveRecurringRules && (
         <RecurringBatchLauncher

@@ -1532,16 +1532,36 @@ export function parseInvoiceStatement(
     return Math.abs(Math.round((tA - tB) / 86400000));
   };
 
-  // Manual card entries eligible for "Possível match manual" detection (never auto-overwritten)
+  // Manual & quick-entry card entries (voz, foto, sms, planilha, operador_evandro, manual)
+  // eligible for duplicate-free linking ("Possível match manual" — never auto-duplicated!)
   const existingManualCardTxs = existingTransactions.filter(
     (tx) =>
       tx.kind === 'cartao' &&
-      (tx.source === 'manual' || tx.origemLancamento === 'manual') &&
+      (tx.source === 'manual' ||
+        tx.origemLancamento === 'manual' ||
+        (tx.origem && tx.origem !== 'importado_fatura')) &&
       tx.origemLancamento !== 'fatura_importada' &&
-      !tx.importOrigin &&
+      (!tx.importOrigin || tx.importOrigin === 'Manual') &&
       !(tx.projectedStatus === 'Previsto' && !tx.checked)
   );
   const usedManualMatchIds = new Set<string>();
+
+  const formatOrigemLabel = (tx: FinanceTransaction): string => {
+    switch (tx.origem) {
+      case 'voz':
+        return 'Voz';
+      case 'sms':
+        return 'SMS';
+      case 'foto':
+        return 'Foto';
+      case 'planilha':
+        return 'Planilha';
+      case 'operador_evandro':
+        return 'Evandro';
+      default:
+        return 'Manual';
+    }
+  };
 
   const existingProjectedCardTxs = existingTransactions.filter(
     (tx) => tx.kind === 'cartao' && tx.projectedStatus === 'Previsto' && !tx.checked
@@ -1586,6 +1606,60 @@ export function parseInvoiceStatement(
     let duplicateMatchSummary: string | undefined;
     let possiblePdfDoubleRead = false;
 
+    // Check quick-entry / manual match FIRST so an already-entered Voice/SMS/Manual/Evandro purchase
+    // links cleanly to the imported statement instead of blocking as raw duplicate or creating a second copy.
+    let manualMatch: FinanceTransaction | undefined;
+    let manualMatchStrong = false;
+    if (isDebitInvoiceCategory(entry.category)) {
+      const entryCents = Math.round(entry.amount * 100);
+      const entryMerchantNorm = normalizeMerchantNameForDuplicity(entry.description);
+      const entryChaveNorm = `${invoiceCompetencia}|${resolvedCardNorm}|${entry.purchaseDate}|${entryCents}|${entry.currentInstallment}/${entry.totalInstallments}|${entryMerchantNorm.replace(/\s+/g, '_')}`;
+
+      manualMatch = existingManualCardTxs.find((tx) => {
+        if (usedManualMatchIds.has(tx.id)) return false;
+        if (normalizeCardKey(tx.cardName) !== resolvedCardNorm) return false;
+        if (tx.competencia !== invoiceCompetencia) return false;
+
+        if (tx.chaveNormalizada && tx.chaveNormalizada === entryChaveNorm) {
+          manualMatchStrong = true;
+          return true;
+        }
+
+        const txCents = Math.round(tx.amount * 100);
+        const centsDiff = Math.abs(txCents - entryCents);
+        const dayDiff = dateDiffDaysLocal(entry.purchaseDate, tx.purchaseDate);
+        const sameInst =
+          tx.installmentNumber === entry.currentInstallment &&
+          tx.totalInstallments === entry.totalInstallments;
+        const txMerchantNorm = normalizeMerchantNameForDuplicity(tx.description);
+        const txNormDesc = normalizeDescriptionForKey(tx.description);
+        const merchantSimilar =
+          Boolean(txMerchantNorm && entryMerchantNorm) &&
+          (txMerchantNorm === entryMerchantNorm ||
+            txMerchantNorm.includes(entryMerchantNorm) ||
+            entryMerchantNorm.includes(txMerchantNorm));
+        const descSimilar =
+          merchantSimilar ||
+          txNormDesc === entry.normalizedDescription ||
+          (txNormDesc.length >= 5 &&
+            entry.normalizedDescription.length >= 5 &&
+            (txNormDesc.includes(entry.normalizedDescription) ||
+              entry.normalizedDescription.includes(txNormDesc)));
+
+        // Strong normalized-key match: same card + cycle + k/N + ±1 cent + ±1 day + merchant alias
+        if (centsDiff <= 1 && dayDiff <= 1 && sameInst && merchantSimilar) {
+          manualMatchStrong = true;
+          return true;
+        }
+
+        if (centsDiff > 50) return false;
+        return dayDiff <= 3 || descSimilar || (centsDiff <= 5 && sameInst);
+      });
+      if (manualMatch) {
+        usedManualMatchIds.add(manualMatch.id);
+      }
+    }
+
     if (entry.category === 'desconto') {
       const discountBatchKey = `${resolvedCardNorm}|${entry.normalizedDescription}|${entry.amount.toFixed(2)}`;
       if (batchSeenDiscountKeys.has(discountBatchKey)) {
@@ -1595,7 +1669,7 @@ export function parseInvoiceStatement(
         duplicateMatchSummary = 'Possível dupla leitura do PDF';
       }
       batchSeenDiscountKeys.add(discountBatchKey);
-    } else {
+    } else if (!manualMatch) {
       const exactDbMatch = existingExactMap.get(antiDuplicateKey);
       if (exactDbMatch) {
         isDuplicate = true;
@@ -1607,35 +1681,8 @@ export function parseInvoiceStatement(
         duplicateMatchSummary = 'Linha repetida com mesma chave (Cartão + Data + Valor + Parcela) nesta fatura';
       }
       batchSeenExactKeys.add(antiDuplicateKey);
-    }
-
-    // Check possible manual match on same card/cycle when not already an exact duplicate
-    let manualMatch: FinanceTransaction | undefined;
-    if (!isDuplicate && isDebitInvoiceCategory(entry.category)) {
-      const entryCents = Math.round(entry.amount * 100);
-      manualMatch = existingManualCardTxs.find((tx) => {
-        if (usedManualMatchIds.has(tx.id)) return false;
-        if (normalizeCardKey(tx.cardName) !== resolvedCardNorm) return false;
-        if (tx.competencia !== invoiceCompetencia) return false;
-        const txCents = Math.round(tx.amount * 100);
-        const centsDiff = Math.abs(txCents - entryCents);
-        if (centsDiff > 50) return false;
-        const dayDiff = dateDiffDaysLocal(entry.purchaseDate, tx.purchaseDate);
-        const txNormDesc = normalizeDescriptionForKey(tx.description);
-        const descSimilar =
-          txNormDesc === entry.normalizedDescription ||
-          (txNormDesc.length >= 5 &&
-            entry.normalizedDescription.length >= 5 &&
-            (txNormDesc.includes(entry.normalizedDescription) ||
-              entry.normalizedDescription.includes(txNormDesc)));
-        const sameInst =
-          tx.installmentNumber === entry.currentInstallment &&
-          tx.totalInstallments === entry.totalInstallments;
-        return dayDiff <= 3 || descSimilar || (centsDiff <= 5 && sameInst);
-      });
-      if (manualMatch) {
-        usedManualMatchIds.add(manualMatch.id);
-      }
+    } else {
+      batchSeenExactKeys.add(antiDuplicateKey);
     }
 
     const importClassification: ParsedInvoiceItem['importClassification'] = isDuplicate
@@ -1645,7 +1692,7 @@ export function parseInvoiceStatement(
         : 'novo';
 
     const manualMatchSummary = manualMatch
-      ? `Manual no app: ${manualMatch.description} · ${manualMatch.purchaseDate} · ${manualMatch.installmentNumber}/${manualMatch.totalInstallments} · R$ ${manualMatch.amount.toFixed(2).replace('.', ',')}`
+      ? `${formatOrigemLabel(manualMatch)} no app: ${manualMatch.description} · ${manualMatch.purchaseDate} · ${manualMatch.installmentNumber}/${manualMatch.totalInstallments} · R$ ${manualMatch.amount.toFixed(2).replace('.', ',')}${manualMatchStrong ? ' (conciliação exata por chave normalizada)' : ''}`
       : undefined;
 
     const isLastInstallment =
@@ -1763,7 +1810,7 @@ export function parseInvoiceStatement(
       importClassification,
       manualMatchTxId: manualMatch?.id,
       manualMatchSummary,
-      manualMatchResolution: manualMatch ? undefined : undefined,
+      manualMatchResolution: manualMatch && manualMatchStrong ? 'vincular' : undefined,
       rawLine: entry.rawLine,
     });
   }

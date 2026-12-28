@@ -29,7 +29,9 @@ import {
 import {
   INTER_TRANSFER_ORIGINS,
   type CategoryConfig,
+  type EvandroConferenciaStatus,
   type EvandroReportSnapshot,
+  type FinanceTransaction,
   type HistoricalCashViewMode,
   type HistoricalClosingSummary,
   type InterTransferEntry,
@@ -81,6 +83,7 @@ import { BusinessAnalysisCard } from './BusinessAnalysisCard';
 import { CycleNavigationBar } from './CycleNavigationBar';
 import { CycleVisualAnalysisAccordion } from './CycleVisualAnalysisAccordion';
 import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
+import { EvandroConferencePanel } from './EvandroConferencePanel';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 import {
@@ -144,6 +147,17 @@ interface FechamentoConfigTabProps {
   onOpenQuickCapture?: (preset: QuickCapturePreset) => void;
   onOpenGlobalSearch?: () => void;
   focusProjectionSignal?: number;
+  onUpdateEvandroStatus?: (
+    tx: FinanceTransaction,
+    nextStatus: EvandroConferenciaStatus,
+    note?: string
+  ) => void;
+  onRegisterEvandroPixSettlement?: (params: {
+    competencia: string;
+    reembolsoCartaoOperacional: number;
+    proLaboreAmount: number;
+    settledTransactionIds: string[];
+  }) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -182,6 +196,8 @@ export function FechamentoConfigTab({
   onOpenQuickCapture,
   onOpenGlobalSearch,
   focusProjectionSignal = 0,
+  onUpdateEvandroStatus,
+  onRegisterEvandroPixSettlement,
   onNotify,
 }: FechamentoConfigTabProps) {
   const projectionSectionRef = useRef<HTMLDivElement | null>(null);
@@ -3053,6 +3069,16 @@ export function FechamentoConfigTab({
           compact
         />
       </div>
+
+      {/* Conferência Colaborativa Evandro & Análise da Conta (Cartão Operacional + Pró-labore = Pix) */}
+      <EvandroConferencePanel
+        db={db}
+        competencia={selectedCompetencia}
+        effectiveRole="master"
+        hideValues={hideValues}
+        onUpdateEvandroStatus={onUpdateEvandroStatus}
+        onRegisterEvandroPixSettlement={onRegisterEvandroPixSettlement}
+      />
 
       {/* Relatório de Prestação de Contas — Evandro (WhatsApp e PDF A4) */}
       <EvandroAccountabilityReport
