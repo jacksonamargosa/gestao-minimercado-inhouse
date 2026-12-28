@@ -331,6 +331,7 @@ export function FaturasCartoesTab({
   const [parsedItems, setParsedItems] = useState<ParsedInvoiceItem[]>([]);
   const [parseResult, setParseResult] = useState<InvoiceParseResult | null>(null);
   const [includeCurrentLine, setIncludeCurrentLine] = useState(true);
+  const [includeFutureInstallments, setIncludeFutureInstallments] = useState(true);
   const [importFilterSuspectsOnly, setImportFilterSuspectsOnly] = useState(false);
   const [editingPreviewItemId, setEditingPreviewItemId] = useState<string | null>(null);
   const [previewEditDesc, setPreviewEditDesc] = useState('');
@@ -825,6 +826,7 @@ export function FaturasCartoesTab({
           sourceFormat: payload.sourceFormat,
           tableRows: payload.tableRows,
           resumoSheetTotalBRL: payload.resumoSheetTotalBRL,
+          resumoSummary: payload.resumoSummary,
           detectedSheets: payload.detectedSheets,
           isScannedPdfWarning: payload.isScannedPdfWarning,
         },
@@ -900,7 +902,8 @@ export function FaturasCartoesTab({
       currentUserEmail,
       forcedDupIds,
       originTag,
-      lockedSet
+      lockedSet,
+      includeFutureInstallments
     );
     if (
       built.transactions.length === 0 &&
@@ -922,14 +925,22 @@ export function FaturasCartoesTab({
 
     if (built.transactions.length > 0 || built.replaceTransactionIds.length > 0) {
       const enriched = built.transactions.map((tx) => {
+        if (tx.subcategory === 'Descontos / Abatimentos de Fatura') {
+          return {
+            ...tx,
+            category: 'Impostos, Taxas e Bancos' as ExpenseCategory,
+            subcategory: 'Descontos / Abatimentos de Fatura',
+          };
+        }
         const isExplicitAdjustmentOrCharge =
           tx.category === 'Impostos, Taxas e Bancos' ||
+          tx.amount < 0 ||
           /ajuste\s*\/?\s*(encargos|abatimento|cr[eé]dito)|encargos?\s+fatura/i.test(tx.description);
         if (isExplicitAdjustmentOrCharge) {
           return {
             ...tx,
             category: 'Impostos, Taxas e Bancos' as ExpenseCategory,
-            subcategory: 'Ajustes / Encargos de Fatura',
+            subcategory: tx.amount < 0 ? 'Descontos / Abatimentos de Fatura' : 'Ajustes / Encargos de Fatura',
           };
         }
         const inf = inferCategoryAndSubcategory(tx.description, 'cartao', undefined, categories);
@@ -972,9 +983,10 @@ export function FaturasCartoesTab({
     }
 
     const officialResumoTotal =
-      parseResult?.resumoSheetTotalBRL !== null && parseResult?.resumoSheetTotalBRL !== undefined
-        ? parseResult.resumoSheetTotalBRL
-        : parseResult?.statementTotalBRL ?? null;
+      parseResult?.invoiceSummary?.totalFaturaAtual ??
+      parseResult?.resumoSheetTotalBRL ??
+      parseResult?.statementTotalBRL ??
+      null;
     if (officialResumoTotal !== null && onRecordInvoiceReconciliation) {
       const selectedDebitsTotal = Number(
         parsedItems
@@ -992,7 +1004,7 @@ export function FaturasCartoesTab({
       );
       const recognizedDiscountsTotal = Number(
         parsedItems
-          .filter((i) => i.category === 'desconto' && !i.possiblePdfDoubleRead)
+          .filter((i) => i.selected && i.category === 'desconto' && !i.possiblePdfDoubleRead)
           .reduce((acc, i) => acc + i.installmentAmount, 0)
           .toFixed(2)
       );
@@ -1025,6 +1037,7 @@ export function FaturasCartoesTab({
     setShowAdjustmentComposer(false);
     setPreviewBackupDoneAt(null);
     setPendingTotalChangeAction(null);
+    setIncludeFutureInstallments(true);
     lastImportSourceRef.current = null;
     setShowImport(false);
   };
@@ -1036,6 +1049,7 @@ export function FaturasCartoesTab({
     setShowAdjustmentComposer(false);
     setPreviewBackupDoneAt(null);
     setPendingTotalChangeAction(null);
+    setIncludeFutureInstallments(true);
   };
 
   const runWithPreviewBackupGate = (label: string, action: () => void) => {
@@ -1240,6 +1254,7 @@ export function FaturasCartoesTab({
   };
 
   const importSummary = useMemo(() => {
+    // Camada 1: Débitos do ciclo (compras, tarifas/anuidade, encargos)
     const debitItems = parsedItems.filter((i) => isDebitInvoiceCategory(i.category));
     const separatedItems = parsedItems.filter((i) => !isDebitInvoiceCategory(i.category));
     const selectedDebits = debitItems.filter(
@@ -1257,21 +1272,7 @@ export function FaturasCartoesTab({
       debitItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
     );
 
-    // Real recognized discounts (excluding identical PDF double-reads)
-    const recognizedDiscountItems = separatedItems.filter(
-      (i) => i.category === 'desconto' && !i.possiblePdfDoubleRead
-    );
-    const doubleReadDiscountItems = separatedItems.filter(
-      (i) => i.category === 'desconto' && Boolean(i.possiblePdfDoubleRead)
-    );
-    const recognizedDiscountsTotal = Number(
-      recognizedDiscountItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
-    );
-    const netCalculatedAfterDiscounts = Number(
-      (selectedDebitsTotal - recognizedDiscountsTotal).toFixed(2)
-    );
-
-    // Detect exact compensation between Saldo Anterior and Pagamento de Fatura (PIX / On-line)
+    // Camada 3: Compensação (Saldo Anterior × Pagamento de Fatura)
     const saldoItems = separatedItems.filter((i) => i.category === 'saldo_anterior');
     const faturaPagtoItems = separatedItems.filter(
       (i) =>
@@ -1290,9 +1291,7 @@ export function FaturasCartoesTab({
       saldoItems.length > 0 &&
       faturaPagtoItems.length > 0 &&
       Math.abs(saldoSum - pagtoSum) <= 0.01;
-    const compensatedIds = new Set(
-      isCompensated ? [...saldoItems, ...faturaPagtoItems].map((i) => i.tempId) : []
-    );
+    const layer3Ids = new Set([...saldoItems, ...faturaPagtoItems].map((i) => i.tempId));
     const compensatedSaldoPagamento = isCompensated
       ? {
           amount: saldoSum,
@@ -1301,29 +1300,59 @@ export function FaturasCartoesTab({
           pagtoLabel: faturaPagtoItems[0]?.description || 'Pagamento de Fatura',
         }
       : null;
-    const remainingSeparatedItems = separatedItems.filter((i) => !compensatedIds.has(i.tempId));
+    const uncompensatedCarryover =
+      !isCompensated && (saldoSum > 0 || pagtoSum > 0)
+        ? Number((saldoSum - pagtoSum).toFixed(2))
+        : 0;
 
+    // Camada 2: Créditos e Descontos (sinal sufixado "-", excluindo dupla leitura do PDF e pagamentos da Camada 3)
+    const recognizedDiscountItems = separatedItems.filter(
+      (i) => i.category === 'desconto' && !i.possiblePdfDoubleRead
+    );
+    const selectedRecognizedDiscounts = recognizedDiscountItems.filter((i) => i.selected);
+    const doubleReadDiscountItems = separatedItems.filter(
+      (i) => i.category === 'desconto' && Boolean(i.possiblePdfDoubleRead)
+    );
+    const otherCreditItems = separatedItems.filter(
+      (i) => i.category === 'credito_pagamento' && !layer3Ids.has(i.tempId)
+    );
+    const layer2Items = [
+      ...recognizedDiscountItems,
+      ...doubleReadDiscountItems,
+      ...otherCreditItems,
+    ];
+    const recognizedDiscountsTotal = Number(
+      selectedRecognizedDiscounts.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+    );
+    const otherCreditsTotal = Number(
+      otherCreditItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+    );
+    const netCalculatedAfterDiscounts = Number(
+      (selectedDebitsTotal - recognizedDiscountsTotal).toFixed(2)
+    );
+    const effectiveImportedCount = selectedDebits.length + selectedRecognizedDiscounts.length;
+
+    const remainingSeparatedItems = separatedItems.filter((i) => !layer3Ids.has(i.tempId));
     const creditsAndDiscountsTotal = Number(
-      remainingSeparatedItems
-        .filter(
-          (i) =>
-            (i.category === 'credito_pagamento' || i.category === 'desconto') &&
-            !i.possiblePdfDoubleRead
-        )
-        .reduce((acc, i) => acc + i.installmentAmount, 0)
-        .toFixed(2)
+      (recognizedDiscountsTotal + otherCreditsTotal).toFixed(2)
     );
     const saldoAnteriorTotal = isCompensated ? 0 : saldoSum;
 
+    // Leitura estrita do Resumo da Fatura: totalFaturaAtual é a referência oficial (NUNCA saldoAnterior)
+    const invoiceSummary = parseResult?.invoiceSummary;
     const pdfTotal =
-      parseResult?.resumoSheetTotalBRL !== null && parseResult?.resumoSheetTotalBRL !== undefined
-        ? parseResult.resumoSheetTotalBRL
-        : parseResult?.statementTotalBRL ?? null;
-    // Residual delta AFTER subtracting recognized invoice discounts
+      invoiceSummary?.totalFaturaAtual ??
+      parseResult?.resumoSheetTotalBRL ??
+      parseResult?.statementTotalBRL ??
+      null;
+    // Delta residual APÓS descontos reconhecidos
     const pdfDiff =
       pdfTotal !== null ? Number((netCalculatedAfterDiscounts - pdfTotal).toFixed(2)) : null;
 
-    // Separate counter of projected future installments (strictly outside active cycle total)
+    // Camada 4: Futuros k/N (fora do total do ciclo) + comparação com SALDOS FUTUROS do PDF
+    const futureProjectedItems = selectedDebits.filter(
+      (i) => Math.max(0, i.futureInstallmentsToCreate || 0) > 0
+    );
     const futureProjectedCount = selectedDebits.reduce(
       (acc, i) => acc + Math.max(0, i.futureInstallmentsToCreate || 0),
       0
@@ -1340,6 +1369,14 @@ export function FaturasCartoesTab({
     const futureProjectedCycles = Array.from(
       new Set(selectedDebits.flatMap((i) => i.projectedTargetCycles || []))
     ).sort();
+    const saldosFuturosPdfBRL =
+      invoiceSummary?.saldosFuturosBRL ?? parseResult?.saldosFuturosBRL ?? null;
+    const saldosFuturosDiff =
+      saldosFuturosPdfBRL !== null
+        ? Number((futureProjectedTotalBRL - saldosFuturosPdfBRL).toFixed(2))
+        : null;
+    const hasSaldosFuturosDivergence =
+      saldosFuturosDiff !== null && Math.abs(saldosFuturosDiff) > 0.01;
 
     const newCount = debitItems.filter((i) => i.importClassification === 'novo').length;
     const duplicateCount = debitItems.filter((i) => i.importClassification === 'ja_existe').length;
@@ -1354,14 +1391,23 @@ export function FaturasCartoesTab({
     ).length;
 
     return {
+      invoiceSummary,
       debitItems,
       separatedItems,
       remainingSeparatedItems,
+      layer2Items,
+      layer3SaldoItems: saldoItems,
+      layer3PagtoItems: faturaPagtoItems,
       compensatedSaldoPagamento,
+      uncompensatedCarryover,
       recognizedDiscountItems,
+      selectedRecognizedDiscounts,
       doubleReadDiscountItems,
+      otherCreditItems,
+      otherCreditsTotal,
       recognizedDiscountsTotal,
       netCalculatedAfterDiscounts,
+      effectiveImportedCount,
       selectedDebitsCount: selectedDebits.length,
       selectedDebitsTotal,
       allDebitsTotal,
@@ -1369,9 +1415,13 @@ export function FaturasCartoesTab({
       saldoAnteriorTotal,
       pdfTotal,
       pdfDiff,
+      futureProjectedItems,
       futureProjectedCount,
       futureProjectedTotalBRL,
       futureProjectedCycles,
+      saldosFuturosPdfBRL,
+      saldosFuturosDiff,
+      hasSaldosFuturosDivergence,
       newCount,
       duplicateCount,
       manualMatchCount: manualMatchItems.length,
@@ -1380,7 +1430,7 @@ export function FaturasCartoesTab({
     };
   }, [parsedItems, parseResult]);
 
-  // Strict deterministic diagnostics ("Suspeitos / Duplicidades") with exact per-line alert reasons
+  // Strict deterministic diagnostics ("Suspeitos / Duplicidades") + layer-level divergence attribution
   const importDiagnostics = useMemo(() => {
     const hasDiff =
       importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.01;
@@ -1399,6 +1449,8 @@ export function FaturasCartoesTab({
     for (const item of importSummary.debitItems) {
       normalizedMerchants.set(item.tempId, normalizeMerchantNameForDuplicity(item.description));
     }
+
+    let outOfCycleCount = 0;
 
     for (let i = 0; i < importSummary.debitItems.length; i += 1) {
       const item = importSummary.debitItems[i];
@@ -1440,6 +1492,7 @@ export function FaturasCartoesTab({
         purchaseYM < twoMonthsBeforeCycle;
       if (invalidInstallment || dateAfterCycle || singleOldDate) {
         reasons.push('Parcela k/N fora do ciclo');
+        outOfCycleCount += 1;
       }
 
       // 3. Exact match with residual delta
@@ -1452,14 +1505,99 @@ export function FaturasCartoesTab({
       }
     }
 
+    // Layer-by-layer divergence attribution (ONLY populated when |net - totalFaturaAtual| > R$ 0,01)
+    const divergenceLayerDetails: Array<{ layer: string; detail: string }> = [];
+    if (hasDiff && importSummary.pdfDiff !== null) {
+      const summary = importSummary.invoiceSummary;
+      const uncheckedDebits = importSummary.debitItems.filter((i) => !i.selected);
+      const uncheckedDebitsTotal = Number(
+        uncheckedDebits.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+      );
+
+      if (
+        summary?.debitosAtuais !== null &&
+        summary?.debitosAtuais !== undefined &&
+        Math.abs(importSummary.selectedDebitsTotal - summary.debitosAtuais) > 0.01
+      ) {
+        const dGap = Number((importSummary.selectedDebitsTotal - summary.debitosAtuais).toFixed(2));
+        divergenceLayerDetails.push({
+          layer: 'Camada 1 (Débitos)',
+          detail: `Débitos selecionados (${formatMoney(importSummary.selectedDebitsTotal, hideValues)}) diferem de Débitos Atuais no Resumo (${formatMoney(summary.debitosAtuais, hideValues)}) em ${dGap > 0 ? '+' : '− '}${formatMoney(Math.abs(dGap), hideValues)}.`,
+        });
+      } else if (uncheckedDebits.length > 0 && Math.abs(uncheckedDebitsTotal - absDiff) <= 0.05) {
+        divergenceLayerDetails.push({
+          layer: 'Camada 1 (Débitos)',
+          detail: `${uncheckedDebits.length} débito(s) desmarcado(s) (${formatMoney(uncheckedDebitsTotal, hideValues)}) batem com o delta residual.`,
+        });
+      } else if (suspectReasonsByTempId.size > 0) {
+        divergenceLayerDetails.push({
+          layer: 'Camada 1 (Débitos)',
+          detail: `${suspectReasonsByTempId.size} linha(s) sinalizada(s) em Suspeitos / Duplicidades podem explicar a diferença.`,
+        });
+      }
+
+      const uncheckedDiscounts = importSummary.recognizedDiscountItems.filter((i) => !i.selected);
+      const uncheckedDiscountsTotal = Number(
+        uncheckedDiscounts.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+      );
+      if (importSummary.otherCreditsTotal > 0 && Math.abs(importSummary.otherCreditsTotal - absDiff) <= 0.05) {
+        divergenceLayerDetails.push({
+          layer: 'Camada 2 (Créditos/Descontos)',
+          detail: `Créditos/estornos não incluídos (${formatMoney(importSummary.otherCreditsTotal, hideValues)}) coincidem com o delta residual.`,
+        });
+      } else if (uncheckedDiscountsTotal > 0) {
+        divergenceLayerDetails.push({
+          layer: 'Camada 2 (Créditos/Descontos)',
+          detail: `${uncheckedDiscounts.length} desconto(s) reconhecido(s) desmarcado(s) (${formatMoney(uncheckedDiscountsTotal, hideValues)}).`,
+        });
+      }
+
+      if (Math.abs(importSummary.uncompensatedCarryover) > 0.01) {
+        divergenceLayerDetails.push({
+          layer: 'Camada 3 (Compensação)',
+          detail: `Saldo Anterior e Pagamento não se anularam exatamente (residual líquido ${importSummary.uncompensatedCarryover > 0 ? '+' : '− '}${formatMoney(Math.abs(importSummary.uncompensatedCarryover), hideValues)}).`,
+        });
+      } else if (
+        summary?.saldoAnterior !== null &&
+        summary?.saldoAnterior !== undefined &&
+        summary?.creditosPagamentos !== null &&
+        summary?.creditosPagamentos !== undefined &&
+        Math.abs(summary.saldoAnterior - summary.creditosPagamentos) > 0.01 &&
+        !importSummary.compensatedSaldoPagamento
+      ) {
+        const resGap = Number((summary.saldoAnterior - summary.creditosPagamentos).toFixed(2));
+        divergenceLayerDetails.push({
+          layer: 'Camada 3 (Compensação)',
+          detail: `No Resumo da Fatura, Saldo Anterior (${formatMoney(summary.saldoAnterior, hideValues)}) − Pagamentos/Créditos (${formatMoney(summary.creditosPagamentos, hideValues)}) gera diferença de ${resGap > 0 ? '+' : '− '}${formatMoney(Math.abs(resGap), hideValues)}.`,
+        });
+      }
+
+      if (outOfCycleCount > 0) {
+        divergenceLayerDetails.push({
+          layer: 'Camada 4 (Futuros k/N)',
+          detail: `${outOfCycleCount} item(ns) com data/parcela k/N fora do ciclo ${importCompetencia} está(ão) somando na Camada 1.`,
+        });
+      }
+
+      if (divergenceLayerDetails.length === 0) {
+        divergenceLayerDetails.push({
+          layer: importSummary.pdfDiff > 0 ? 'Camada 1 (Débitos) / Camada 2 (Descontos)' : 'Camada 1 (Débitos)',
+          detail:
+            importSummary.pdfDiff > 0
+              ? 'Total líquido calculado está acima do totalFaturaAtual impresso — revise duplicidades ou lance um abatimento (−).'
+              : 'Total líquido calculado está abaixo do totalFaturaAtual impresso — encargos/IOF ou item ausente explicam o delta (+).',
+        });
+      }
+    }
+
     const creditsMatchHint =
       hasDiff &&
-      importSummary.creditsAndDiscountsTotal > 0 &&
-      Math.abs(importSummary.creditsAndDiscountsTotal - absDiff) <= 0.05;
+      importSummary.otherCreditsTotal > 0 &&
+      Math.abs(importSummary.otherCreditsTotal - absDiff) <= 0.05;
     const saldoAnteriorMatchHint =
       hasDiff &&
-      importSummary.saldoAnteriorTotal > 0 &&
-      Math.abs(importSummary.saldoAnteriorTotal - absDiff) <= 0.05;
+      Math.abs(importSummary.uncompensatedCarryover) > 0.01 &&
+      Math.abs(Math.abs(importSummary.uncompensatedCarryover) - absDiff) <= 0.05;
 
     return {
       hasDiff,
@@ -1467,10 +1605,11 @@ export function FaturasCartoesTab({
       suspectReasonsByTempId,
       suspectCount: suspectReasonsByTempId.size,
       doubleReadCount: importSummary.doubleReadDiscountItems.length,
+      divergenceLayerDetails,
       creditsMatchHint,
       saldoAnteriorMatchHint,
     };
-  }, [importSummary, importCompetencia]);
+  }, [importSummary, importCompetencia, hideValues]);
 
   const visiblePreviewDebitItems = useMemo(() => {
     if (!importFilterSuspectsOnly) {
@@ -2060,35 +2199,95 @@ export function FaturasCartoesTab({
                       </div>
                     </div>
 
+                    {/* Strict Resumo da Fatura Breakdown (extracted separately from PDF/XLSX) */}
+                    {importSummary.invoiceSummary &&
+                      (importSummary.invoiceSummary.saldoAnterior !== null ||
+                        importSummary.invoiceSummary.creditosPagamentos !== null ||
+                        importSummary.invoiceSummary.debitosAtuais !== null ||
+                        importSummary.invoiceSummary.totalFaturaAtual !== null ||
+                        importSummary.invoiceSummary.saldosFuturosBRL !== null) && (
+                        <div className="px-5 py-2 border-b border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17]/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                          <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                            Resumo lido da fatura:
+                          </span>
+                          {importSummary.invoiceSummary.saldoAnterior !== null && (
+                            <span>
+                              Saldo Anterior:{' '}
+                              <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                                {formatMoney(importSummary.invoiceSummary.saldoAnterior, hideValues)}
+                              </strong>
+                            </span>
+                          )}
+                          {importSummary.invoiceSummary.creditosPagamentos !== null && (
+                            <span>
+                              Créditos/Pagamentos:{' '}
+                              <strong className="num-value text-[#047857] dark:text-[#34D399]">
+                                − {formatMoney(importSummary.invoiceSummary.creditosPagamentos, hideValues)}
+                              </strong>
+                            </span>
+                          )}
+                          {importSummary.invoiceSummary.debitosAtuais !== null && (
+                            <span>
+                              Débitos Atuais:{' '}
+                              <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                                {formatMoney(importSummary.invoiceSummary.debitosAtuais, hideValues)}
+                              </strong>
+                            </span>
+                          )}
+                          {importSummary.invoiceSummary.totalFaturaAtual !== null && (
+                            <span>
+                              Total Fatura Atual:{' '}
+                              <strong className="num-value text-[#0057B8] dark:text-[#60A5FA]">
+                                {formatMoney(importSummary.invoiceSummary.totalFaturaAtual, hideValues)}
+                              </strong>
+                            </span>
+                          )}
+                          {importSummary.invoiceSummary.saldosFuturosBRL !== null && (
+                            <span>
+                              Saldos Futuros (PDF):{' '}
+                              <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                                {formatMoney(importSummary.invoiceSummary.saldosFuturosBRL, hideValues)}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                     {/* Top Reconciliation KPIs */}
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 border-b border-[#E2E8F0] dark:border-[#243044] px-5 py-3.5 bg-white dark:bg-[#141B29]">
                       <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3">
                         <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                          {importSummary.recognizedDiscountsTotal > 0
-                            ? `Total Líquido (${importSummary.selectedDebitsCount} débito(s))`
-                            : `Total Calculado (${importSummary.selectedDebitsCount} débito(s))`}
+                          Total Líquido a Importar ({importSummary.effectiveImportedCount} item(ns))
                         </p>
                         <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                           {formatMoney(importSummary.netCalculatedAfterDiscounts, hideValues)}
                         </p>
-                        {importSummary.recognizedDiscountsTotal > 0 && (
-                          <p className="text-[10px] text-[#047857] dark:text-[#34D399] font-semibold mt-0.5">
-                            Compras {formatMoney(importSummary.selectedDebitsTotal, hideValues)} − Descontos reconhecidos{' '}
-                            {formatMoney(importSummary.recognizedDiscountsTotal, hideValues)}
-                          </p>
-                        )}
+                        <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                          Débitos {formatMoney(importSummary.selectedDebitsTotal, hideValues)}
+                          {importSummary.recognizedDiscountsTotal > 0 ? (
+                            <span className="text-[#047857] dark:text-[#34D399] font-semibold">
+                              {' '}
+                              − Descontos {formatMoney(importSummary.recognizedDiscountsTotal, hideValues)}
+                            </span>
+                          ) : (
+                            ' · sem descontos'
+                          )}
+                        </p>
                       </div>
                       <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3">
                         <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
                           {parseResult?.resumoSheetTotalBRL !== null &&
                           parseResult?.resumoSheetTotalBRL !== undefined
-                            ? 'Total Impresso (aba Resumo)'
+                            ? 'Total Impresso na Fatura (aba Resumo)'
                             : 'Total Impresso na Fatura'}
                         </p>
                         <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
                           {importSummary.pdfTotal !== null
                             ? formatMoney(importSummary.pdfTotal, hideValues)
                             : 'Não informado'}
+                        </p>
+                        <p className="text-[10px] text-[#64748B] dark:text-[#94A3B8] mt-0.5">
+                          Referência oficial: Total da Fatura Atual (exclui Saldo Anterior)
                         </p>
                       </div>
                       <div
@@ -2120,27 +2319,6 @@ export function FaturasCartoesTab({
                         </p>
                       </div>
                     </div>
-
-                    {/* Separate Future Installments Counter (Strictly Outside Active Cycle Total) */}
-                    {importSummary.futureProjectedCount > 0 && (
-                      <div className="px-5 py-2 border-b border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC]/80 dark:bg-[#0B0F17]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                          <CalendarClock className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA]" />
-                          <span>
-                            Parcelas futuras projetadas (fora do total do ciclo):{' '}
-                            <strong>{importSummary.futureProjectedCount} parcela(s)</strong> ·{' '}
-                            <strong className="num-value">
-                              {formatMoney(importSummary.futureProjectedTotalBRL, hideValues)}
-                            </strong>
-                          </span>
-                        </span>
-                        {importSummary.futureProjectedCycles.length > 0 && (
-                          <span className="font-mono text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                            Ciclos: {importSummary.futureProjectedCycles.join(', ')}
-                          </span>
-                        )}
-                      </div>
-                    )}
 
                     {/* Divergence Diagnostics / Mandatory Backup Gate / Adjustment Composer / Manual-Match Warnings */}
                     <div className="px-5 pt-3 space-y-2">
@@ -2178,26 +2356,22 @@ export function FaturasCartoesTab({
 
                       {importDiagnostics.hasDiff && importSummary.pdfDiff !== null && (
                         <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
                             <div className="flex items-start gap-2 min-w-0 flex-1">
                               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                              <div>
+                              <div className="space-y-1">
                                 <p className="font-bold">
                                   Delta residual após descontos conhecidos (
                                   {importSummary.pdfDiff > 0 ? '+' : '− '}
-                                  {formatMoney(importDiagnostics.absDiff, hideValues)}):
+                                  {formatMoney(importDiagnostics.absDiff, hideValues)}) — Origem por camada:
                                 </p>
-                                <p className="text-[11px] mt-0.5">
-                                  {importSummary.pdfDiff > 0
-                                    ? 'O total líquido calculado está acima do Total Impresso — revise duplicidades reais, parcelas fora do ciclo ou lance um abatimento (−).'
-                                    : 'O total líquido calculado está abaixo do Total Impresso — encargos/juros/IOF ou item ausente podem explicar o delta residual (+).'}
-                                  {importDiagnostics.creditsMatchHint
-                                    ? ` Dica: Créditos/estornos separados (${formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}) batem com o delta.`
-                                    : ''}
-                                  {importDiagnostics.saldoAnteriorMatchHint
-                                    ? ` Dica: Saldo Anterior separado (${formatMoney(importSummary.saldoAnteriorTotal, hideValues)}) bate com o delta.`
-                                    : ''}
-                                </p>
+                                <ul className="space-y-0.5 text-[11px]">
+                                  {importDiagnostics.divergenceLayerDetails.map((d, idx) => (
+                                    <li key={`${d.layer}-${idx}`}>
+                                      <strong>{d.layer}:</strong> {d.detail}
+                                    </li>
+                                  ))}
+                                </ul>
                               </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -2361,8 +2535,18 @@ export function FaturasCartoesTab({
                       </div>
                     </div>
 
-                    {/* Scrollable Items List */}
-                    <div className="flex-1 overflow-y-auto px-5 py-3 space-y-3">
+                    {/* Scrollable 4-Layer Pipeline */}
+                    <div className="flex-1 overflow-y-auto px-5 py-3 space-y-4">
+                      {/* Camada 1: Débitos do Ciclo */}
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC]">
+                            Camada 1 — Débitos do Ciclo ({importSummary.selectedDebitsCount}/{importSummary.debitItems.length})
+                          </p>
+                          <span className="text-xs font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                            {formatMoney(importSummary.selectedDebitsTotal, hideValues)}
+                          </span>
+                        </div>
                       <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl overflow-hidden">
                         {visiblePreviewDebitItems.length === 0 && (
                           <div className="px-4 py-6 text-center text-xs text-[#64748B] dark:text-[#94A3B8] space-y-2">
@@ -2738,17 +2922,114 @@ export function FaturasCartoesTab({
                         })}
                       </div>
 
-                      {/* Explicitly Separated Non-Purchase Items (with Compensados collapse & PDF double-read tag) */}
-                      {importSummary.separatedItems.length > 0 && (
+                      </div>
+
+                      {/* Camada 2: Créditos e Descontos (sinal sufixado "-", sem totalizadores/banners anuais) */}
+                      {importSummary.layer2Items.length > 0 && (
                         <div className="space-y-1.5">
-                          <p className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
-                            Separados automaticamente fora da soma de compras (
-                            {importSummary.remainingSeparatedItems.length +
-                              (importSummary.compensatedSaldoPagamento ? 1 : 0)}
-                            )
-                          </p>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-[#047857] dark:text-[#34D399]">
+                              Camada 2 — Créditos e Descontos ({importSummary.selectedRecognizedDiscounts.length} aplicado(s))
+                            </p>
+                            <span className="text-xs font-extrabold num-value text-[#047857] dark:text-[#34D399]">
+                              − {formatMoney(importSummary.recognizedDiscountsTotal, hideValues)}
+                            </span>
+                          </div>
+                          <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#047857]/25 dark:border-[#10B981]/30 rounded-xl bg-[#ECFDF5]/40 dark:bg-[#10B981]/8">
+                            {importSummary.layer2Items.map((item) => {
+                              const isRecognizedDiscount =
+                                item.category === 'desconto' && !item.possiblePdfDoubleRead;
+                              return (
+                                <div
+                                  key={item.tempId}
+                                  className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]"
+                                >
+                                  <div className="flex items-start gap-2 min-w-0">
+                                    {isRecognizedDiscount && (
+                                      <input
+                                        type="checkbox"
+                                        checked={item.selected}
+                                        onChange={(e) => {
+                                          const nextChecked = e.target.checked;
+                                          const applyToggle = () =>
+                                            setParsedItems((prev) =>
+                                              prev.map((p) =>
+                                                p.tempId === item.tempId
+                                                  ? { ...p, selected: nextChecked }
+                                                  : p
+                                              )
+                                            );
+                                          runWithPreviewBackupGate(
+                                            `${nextChecked ? 'Aplicar' : 'Remover'} desconto "${item.description}"`,
+                                            applyToggle
+                                          );
+                                        }}
+                                        className="mt-0.5 accent-[#047857]"
+                                      />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <p
+                                          className={`font-semibold truncate ${
+                                            item.possiblePdfDoubleRead
+                                              ? 'line-through text-[#94A3B8]'
+                                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                                          }`}
+                                        >
+                                          {item.description}
+                                        </p>
+                                        {item.possiblePdfDoubleRead && (
+                                          <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
+                                            Possível dupla leitura do PDF
+                                          </span>
+                                        )}
+                                        {isRecognizedDiscount && (
+                                          <span className="px-1.5 py-0.5 rounded bg-[#ECFDF5] dark:bg-[#10B981]/20 text-[#047857] dark:text-[#34D399] text-[10px] font-bold">
+                                            Abatimento reconhecido (fora Reposição)
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-[10px]">
+                                        {formatISOToBR(item.purchaseDate)} ·{' '}
+                                        {item.category === 'desconto'
+                                          ? 'Desconto / Abatimento'
+                                          : 'Crédito / Estorno'}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`font-bold num-value shrink-0 ${
+                                      item.possiblePdfDoubleRead || !item.selected
+                                        ? 'line-through text-[#94A3B8]'
+                                        : 'text-[#047857] dark:text-[#10B981]'
+                                    }`}
+                                  >
+                                    − {formatMoney(item.installmentAmount, hideValues)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Camada 3: Compensação (Saldo Anterior × Pagamento de Fatura) */}
+                      {(importSummary.compensatedSaldoPagamento ||
+                        importSummary.layer3SaldoItems.length > 0 ||
+                        importSummary.layer3PagtoItems.length > 0) && (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                              Camada 3 — Compensação (Saldo Anterior × Pagamento)
+                            </p>
+                            <span className="text-xs font-bold num-value text-[#64748B] dark:text-[#94A3B8]">
+                              {importSummary.compensatedSaldoPagamento
+                                ? 'R$ 0,00 · Compensados'
+                                : `${importSummary.uncompensatedCarryover > 0 ? '+' : '− '}${formatMoney(Math.abs(importSummary.uncompensatedCarryover), hideValues)}`}
+                            </span>
+                          </div>
                           <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-dashed border-[#CBD5E1] dark:border-[#334155] rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17]/70">
-                            {importSummary.compensatedSaldoPagamento && (
+                            {importSummary.compensatedSaldoPagamento ? (
                               <div className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
                                 <div className="min-w-0">
                                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2767,60 +3048,121 @@ export function FaturasCartoesTab({
                                       importSummary.compensatedSaldoPagamento.amount,
                                       hideValues
                                     )}{' '}
-                                    cada · efeito líquido R$ 0,00)
+                                    cada · efeito líquido R$ 0,00 fora da soma de compras)
                                   </p>
                                 </div>
                                 <span className="font-bold num-value shrink-0 text-[#64748B] dark:text-[#94A3B8]">
                                   R$ 0,00
                                 </span>
                               </div>
-                            )}
-                            {importSummary.remainingSeparatedItems.map((item) => (
-                              <div
-                                key={item.tempId}
-                                className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]"
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <p className="font-semibold truncate">{item.description}</p>
-                                    {item.possiblePdfDoubleRead && (
-                                      <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
-                                        Possível dupla leitura do PDF
-                                      </span>
-                                    )}
-                                    {item.category === 'desconto' && !item.possiblePdfDoubleRead && (
-                                      <span className="px-1.5 py-0.5 rounded bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] text-[10px] font-bold">
-                                        Abatimento reconhecido
-                                      </span>
-                                    )}
+                            ) : (
+                              [...importSummary.layer3SaldoItems, ...importSummary.layer3PagtoItems].map(
+                                (item) => (
+                                  <div
+                                    key={item.tempId}
+                                    className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="font-semibold truncate">{item.description}</p>
+                                      <p className="text-[10px]">
+                                        {formatISOToBR(item.purchaseDate)} ·{' '}
+                                        {item.category === 'saldo_anterior'
+                                          ? 'Saldo Anterior/Pendente (fora da soma)'
+                                          : 'Pagamento de Fatura (fora da soma)'}
+                                      </p>
+                                    </div>
+                                    <span className="font-bold num-value shrink-0">
+                                      {item.category === 'credito_pagamento' ? '− ' : ''}
+                                      {formatMoney(item.installmentAmount, hideValues)}
+                                    </span>
                                   </div>
-                                  <p className="text-[10px]">
-                                    {formatISOToBR(item.purchaseDate)} ·{' '}
-                                    {item.category === 'saldo_anterior'
-                                      ? 'Saldo Anterior/Pendente'
-                                      : item.category === 'desconto'
-                                        ? 'Desconto / Abatimento'
-                                        : 'Crédito / Pagamento / Estorno'}
+                                )
+                              )
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Camada 4: Futuros k/N (Projetado vs. SALDOS FUTUROS do PDF) */}
+                      {(importSummary.futureProjectedCount > 0 ||
+                        importSummary.saldosFuturosPdfBRL !== null) && (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-[#0057B8] dark:text-[#60A5FA] inline-flex items-center gap-1.5">
+                              <CalendarClock className="w-3.5 h-3.5" />
+                              <span>
+                                Camada 4 — Futuros k/N ({importSummary.futureProjectedCount} parcela(s) fora do ciclo)
+                              </span>
+                            </p>
+                            <span className="text-xs font-extrabold num-value text-[#0057B8] dark:text-[#60A5FA]">
+                              {formatMoney(importSummary.futureProjectedTotalBRL, hideValues)}
+                            </span>
+                          </div>
+                          <div
+                            className={`rounded-xl border px-3.5 py-2.5 space-y-2 text-[11px] ${
+                              importSummary.hasSaldosFuturosDivergence
+                                ? 'border-[#B45309]/45 bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D]'
+                                : 'border-[#0057B8]/25 bg-[#EFF6FF]/60 dark:bg-[#1E3A8A]/15 text-[#1E3A8A] dark:text-[#BFDBFE]'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="font-bold">
+                                  Projetado k/N:{' '}
+                                  <span className="num-value">
+                                    {formatMoney(importSummary.futureProjectedTotalBRL, hideValues)}
+                                  </span>
+                                  {importSummary.saldosFuturosPdfBRL !== null && (
+                                    <>
+                                      {' '}
+                                      × SALDOS FUTUROS (PDF):{' '}
+                                      <span className="num-value">
+                                        {formatMoney(importSummary.saldosFuturosPdfBRL, hideValues)}
+                                      </span>
+                                    </>
+                                  )}
+                                </p>
+                                {importSummary.futureProjectedCycles.length > 0 && (
+                                  <p className="text-[10px] mt-0.5 opacity-85">
+                                    Ciclos futuros previstos: {importSummary.futureProjectedCycles.join(', ')}
+                                  </p>
+                                )}
+                              </div>
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={includeFutureInstallments}
+                                  onChange={(e) => setIncludeFutureInstallments(e.target.checked)}
+                                  className="accent-[#0057B8]"
+                                />
+                                <span>Gravar parcelas futuras k+1..N</span>
+                              </label>
+                            </div>
+
+                            {importSummary.hasSaldosFuturosDivergence &&
+                              importSummary.saldosFuturosDiff !== null && (
+                                <div className="pt-1.5 border-t border-[#B45309]/25 flex items-start gap-2">
+                                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                                  <p className="font-semibold">
+                                    Aviso antes de gravar parcelas futuras: divergência de{' '}
+                                    <span className="num-value">
+                                      {importSummary.saldosFuturosDiff > 0 ? '+' : '− '}
+                                      {formatMoney(Math.abs(importSummary.saldosFuturosDiff), hideValues)}
+                                    </span>{' '}
+                                    entre o total projetado k/N e o bloco SALDOS FUTUROS do PDF.
+                                    Revise a coluna Parcela (k/N) dos itens parcelados acima ou
+                                    desmarque "Gravar parcelas futuras k+1..N" para importar apenas
+                                    o ciclo atual.
                                   </p>
                                 </div>
-                                <span
-                                  className={`font-bold num-value shrink-0 ${
-                                    item.possiblePdfDoubleRead
-                                      ? 'line-through text-[#94A3B8]'
-                                      : item.category === 'desconto' ||
-                                          item.category === 'credito_pagamento'
-                                        ? 'text-[#047857] dark:text-[#10B981]'
-                                        : ''
-                                  }`}
-                                >
-                                  {item.category === 'desconto' ||
-                                  item.category === 'credito_pagamento'
-                                    ? '− '
-                                    : ''}
-                                  {formatMoney(item.installmentAmount, hideValues)}
-                                </span>
-                              </div>
-                            ))}
+                              )}
+
+                            {!importSummary.hasSaldosFuturosDivergence &&
+                              importSummary.saldosFuturosPdfBRL !== null && (
+                                <p className="text-[10px] font-bold text-[#047857] dark:text-[#34D399]">
+                                  Conferência SALDOS FUTUROS: R$ 0,00 · Projeções k/N batem exatamente com o PDF.
+                                </p>
+                              )}
                           </div>
                         </div>
                       )}
@@ -2829,9 +3171,15 @@ export function FaturasCartoesTab({
                     {/* Modal Footer */}
                     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0F172A] px-5 py-3.5">
                       <div className="text-xs text-[#475569] dark:text-[#94A3B8] flex flex-wrap items-center gap-3">
+                        <span>
+                          Débitos:{' '}
+                          <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                            {formatMoney(importSummary.selectedDebitsTotal, hideValues)}
+                          </strong>
+                        </span>
                         {importSummary.recognizedDiscountsTotal > 0 && (
                           <span>
-                            Descontos reconhecidos:{' '}
+                            Descontos:{' '}
                             <strong className="num-value text-[#047857] dark:text-[#10B981]">
                               − {formatMoney(importSummary.recognizedDiscountsTotal, hideValues)}
                             </strong>
@@ -2842,14 +3190,6 @@ export function FaturasCartoesTab({
                             Saldo + Pagto:{' '}
                             <strong className="text-[#475569] dark:text-[#CBD5E1]">
                               Compensados
-                            </strong>
-                          </span>
-                        )}
-                        {importSummary.saldoAnteriorTotal > 0 && (
-                          <span>
-                            Saldo Anterior:{' '}
-                            <strong className="num-value">
-                              {formatMoney(importSummary.saldoAnteriorTotal, hideValues)}
                             </strong>
                           </span>
                         )}
@@ -2872,8 +3212,8 @@ export function FaturasCartoesTab({
                           onClick={handleConfirmImport}
                           className="min-h-[42px] px-5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold disabled:opacity-45 disabled:cursor-not-allowed"
                         >
-                          Confirmar importação ({importSummary.selectedDebitsCount} item(ns) ·{' '}
-                          {formatMoney(importSummary.selectedDebitsTotal, hideValues)})
+                          Confirmar Importação ({importSummary.effectiveImportedCount} item(ns) · Líquido{' '}
+                          {formatMoney(importSummary.netCalculatedAfterDiscounts, hideValues)})
                           {importSummary.linkedCount > 0
                             ? ` · ${importSummary.linkedCount} vínculo(s)`
                             : ''}

@@ -1924,7 +1924,8 @@ export function buildTransactionsFromImportedInvoice(
   createdBy?: string,
   forceDuplicateIds?: Set<string>,
   importOrigin: 'PDF' | 'XLSX' | 'CSV' | 'Manual' = 'PDF',
-  lockedCompetencias?: Set<string>
+  lockedCompetencias?: Set<string>,
+  includeFutureInstallments = true
 ): {
   transactions: FinanceTransaction[];
   skippedDuplicates: number;
@@ -1980,32 +1981,51 @@ export function buildTransactionsFromImportedInvoice(
       }
     }
 
-    // Never import non-debit items (credits/discounts/saldo anterior) unless explicitly selected
+    const isRecognizedDiscount =
+      item.category === 'desconto' && !item.possiblePdfDoubleRead;
+
+    // Never import Saldo Anterior or Pagamento de Fatura / double-read discounts as cycle purchases
+    if (
+      item.category === 'saldo_anterior' ||
+      item.category === 'credito_pagamento' ||
+      (item.category === 'desconto' && item.possiblePdfDoubleRead)
+    ) {
+      continue;
+    }
+
+    // Never import duplicate items unless explicitly forced
     const isForced = Boolean(item.forceImportDuplicate || forceDuplicateIds?.has(item.tempId));
     if (item.isDuplicate && !isForced) {
       skippedDuplicates += 1;
       continue;
     }
 
+    // Recognized invoice discounts (Camada 2) are imported ONLY on the active cycle as negative abatements
+    const effectiveInstallmentAmount = isRecognizedDiscount
+      ? -Math.abs(item.installmentAmount)
+      : item.installmentAmount;
+    const effectiveCurrentInst = isRecognizedDiscount ? 1 : item.currentInstallment;
+    const effectiveTotalInst = isRecognizedDiscount ? 1 : item.totalInstallments;
+
     const groupId = generateId('IMP');
     const deterministicGroupId =
-      item.totalInstallments > 1
+      effectiveTotalInst > 1
         ? item.grupoParcelamentoId ||
           computeGrupoParcelamentoId(
             item.cardName,
             item.purchaseDate,
             item.description,
-            item.totalInstallments
+            effectiveTotalInst
           )
         : undefined;
     const itemNormCard = normalizeCardIdentity(item.cardName);
     const totalPurchaseAmount = Number(
-      (item.installmentAmount * item.totalInstallments).toFixed(2)
+      (effectiveInstallmentAmount * effectiveTotalInst).toFixed(2)
     );
 
     // Regra crítica: se k === N (última parcela na fatura atual), remover qualquer projeção Previsto
     // pendente em meses futuros abertos (ex.: 2027-01+) deste mesmo cartao + grupoParcelamentoId.
-    if (deterministicGroupId && item.currentInstallment >= item.totalInstallments) {
+    if (deterministicGroupId && effectiveCurrentInst >= effectiveTotalInst) {
       const staleFutureIds = workingPool
         .filter(
           (tx) =>
@@ -2033,23 +2053,23 @@ export function buildTransactionsFromImportedInvoice(
 
     const startIdx =
       includeCurrentStatementLine && !linkedExistingCurrent
-        ? item.currentInstallment
-        : item.currentInstallment + 1;
+        ? effectiveCurrentInst
+        : effectiveCurrentInst + 1;
 
     const statementType: FinanceTransaction['statementType'] =
-      item.category === 'credito_pagamento' || item.category === 'desconto'
-        ? 'Credito/Pagamento'
-        : item.category === 'saldo_anterior'
-          ? 'Saldo_Anterior'
-          : item.category === 'encargo' || item.category === 'tarifa_anuidade'
-            ? 'Encargo'
-            : 'Debito';
+      item.category === 'desconto' || item.category === 'encargo' || item.category === 'tarifa_anuidade'
+        ? 'Encargo'
+        : 'Debito';
+
+    const endIdx = includeFutureInstallments
+      ? effectiveTotalInst
+      : Math.min(effectiveTotalInst, effectiveCurrentInst);
 
     // If k === n (last installment) and includeCurrentStatementLine is false (or linked), loop runs 0 times
-    for (let k = startIdx; k <= item.totalInstallments; k += 1) {
-      const monthOffset = k - item.currentInstallment;
+    for (let k = startIdx; k <= endIdx; k += 1) {
+      const monthOffset = k - effectiveCurrentInst;
       const competencia = addMonthsToCompetencia(item.invoiceCompetencia, monthOffset);
-      const isFuture = k > item.currentInstallment;
+      const isFuture = k > effectiveCurrentInst;
 
       if (isFuture && lockedCompetencias?.has(competencia)) {
         skippedLockedSet.add(competencia);
@@ -2059,9 +2079,9 @@ export function buildTransactionsFromImportedInvoice(
       const exactKey = buildExactAntiDuplicateKey({
         cardName: item.cardName,
         purchaseDate: item.purchaseDate,
-        amount: item.installmentAmount,
+        amount: effectiveInstallmentAmount,
         installmentNumber: k,
-        totalInstallments: item.totalInstallments,
+        totalInstallments: effectiveTotalInst,
       });
 
       // Reconciliação idempotente: substitui projeções Previsto abertas do mesmo (cartao + grupoParcelamentoId)
@@ -2102,8 +2122,8 @@ export function buildTransactionsFromImportedInvoice(
         competencia,
         description: cleanItemDesc,
         installmentNumber: k,
-        totalInstallments: item.totalInstallments,
-        amount: item.installmentAmount,
+        totalInstallments: effectiveTotalInst,
+        amount: effectiveInstallmentAmount,
       });
 
       const exactExists = existingExactKeys.has(exactKey);
@@ -2115,8 +2135,8 @@ export function buildTransactionsFromImportedInvoice(
               purchaseDate: item.purchaseDate,
               description: cleanItemDesc,
               installmentNumber: k,
-              totalInstallments: item.totalInstallments,
-              amount: item.installmentAmount,
+              totalInstallments: effectiveTotalInst,
+              amount: effectiveInstallmentAmount,
             },
             workingPool
           )
@@ -2130,6 +2150,7 @@ export function buildTransactionsFromImportedInvoice(
 
       const noteParts: string[] = [];
       if (item.cardMask) noteParts.push(`Cartão ${item.cardMask}`);
+      if (isRecognizedDiscount) noteParts.push('Desconto/abatimento reconhecido na fatura');
       if (isForced && !isFuture) {
         noteParts.push(
           `[Importado mesmo assim em ${formatISOToBR(nowIso.slice(0, 10))} — chave ${exactKey}]`
@@ -2142,9 +2163,11 @@ export function buildTransactionsFromImportedInvoice(
         grupoParcelamentoId: deterministicGroupId,
         kind: 'cartao',
         sheetType: 'Cartão',
-        category:
-          item.expenseCategory ||
-          inferExpenseCategory(cleanItemDesc, 'cartao', item.category),
+        category: isRecognizedDiscount
+          ? 'Impostos, Taxas e Bancos'
+          : item.expenseCategory ||
+            inferExpenseCategory(cleanItemDesc, 'cartao', item.category),
+        subcategory: isRecognizedDiscount ? 'Descontos / Abatimentos de Fatura' : undefined,
         cardName: item.cardName,
         paymentMethod: 'Crédito',
         description: cleanItemDesc,
@@ -2153,17 +2176,19 @@ export function buildTransactionsFromImportedInvoice(
         purchaseDate: item.purchaseDate,
         invoiceDueDate: item.dueDate,
         competencia,
-        amount: Number(item.installmentAmount.toFixed(2)),
+        amount: Number(effectiveInstallmentAmount.toFixed(2)),
         paidAmount: 0,
         totalPurchaseAmount,
         installmentNumber: k,
-        totalInstallments: item.totalInstallments,
+        totalInstallments: effectiveTotalInst,
         isRecurring: false,
         checked: false,
         projectedStatus: isFuture ? 'Previsto' : 'Realizado',
+        flowClassification: isRecognizedDiscount || effectiveInstallmentAmount < 0 ? 'saida' : undefined,
         origemLancamento: 'fatura_importada',
         isInvoiceAdjustment:
-          item.category === 'encargo' && /ajuste\/encargos/i.test(cleanItemDesc)
+          isRecognizedDiscount ||
+          (item.category === 'encargo' && /ajuste\s*\/?\s*(?:encargos|abatimento)/i.test(cleanItemDesc))
             ? true
             : undefined,
         createdBy,
@@ -5003,7 +5028,14 @@ export function classifyTransactionFlow(
       reason: 'Vinculado via anti-duplicidade (sem duplicar totais)',
     };
   }
-  if (tx.amount < 0 || tx.statementType === 'Credito/Pagamento') {
+  const isInvoiceDiscountOrAbatement =
+    tx.kind === 'cartao' &&
+    tx.amount < 0 &&
+    (tx.subcategory === 'Descontos / Abatimentos de Fatura' ||
+      tx.subcategory === 'Ajustes / Encargos de Fatura' ||
+      tx.flowClassification === 'saida');
+
+  if (!isInvoiceDiscountOrAbatement && (tx.amount < 0 || tx.statementType === 'Credito/Pagamento')) {
     return {
       kind: 'nao_saida',
       isSaida: false,

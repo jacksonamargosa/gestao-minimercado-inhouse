@@ -766,11 +766,21 @@ export interface ParsedInvoiceItem {
   rawLine: string;
 }
 
+export interface InvoiceSummaryBlock {
+  saldoAnterior: number | null;
+  creditosPagamentos: number | null;
+  debitosAtuais: number | null;
+  totalFaturaAtual: number | null;
+  saldosFuturosBRL: number | null;
+}
+
 export interface InvoiceParseResult {
   items: ParsedInvoiceItem[];
   nextInvoiceReference: NextInvoiceReferenceItem[];
   statementTotalBRL: number | null;
   resumoSheetTotalBRL?: number | null;
+  invoiceSummary?: InvoiceSummaryBlock;
+  saldosFuturosBRL?: number | null;
   detectedSheets?: string[];
   sectionUsed: string | null;
   discardedLinesCount: number;
