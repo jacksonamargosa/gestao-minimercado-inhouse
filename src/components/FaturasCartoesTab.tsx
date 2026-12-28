@@ -4187,19 +4187,29 @@ export function FaturasCartoesTab({
                         )}
                       </button>
 
-                      {/* Compact <= 2-line Row Content */}
-                      <div className="min-w-0 flex-1">
-                        {/* Line 1: Description + Scannable Badges */}
-                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                          <p
-                            className={`text-xs sm:text-sm font-bold truncate max-w-[260px] sm:max-w-[380px] ${
-                              tx.checked || isLinked
-                                ? 'line-through text-[#64748B]'
-                                : 'text-[#0F172A] dark:text-[#F8FAFC]'
-                            }`}
-                          >
-                            {tx.description}
-                          </p>
+                      {/* Readable Mobile-First 2-Line Row Content */}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        {/* Line 1: Clean Description (no inline badge clutter, wraps up to 2 lines cleanly on mobile) */}
+                        <p
+                          className={`text-xs sm:text-sm font-bold leading-snug break-words line-clamp-2 ${
+                            tx.checked || isLinked
+                              ? 'line-through text-[#64748B]'
+                              : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                          }`}
+                        >
+                          {tx.description}
+                        </p>
+
+                        {/* Line 2: Secondary Row — Card/Channel, k/N, Status & Scannable Badges */}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#0F172A] text-[#334155] dark:text-[#CBD5E1] shrink-0">
+                            {tx.cardName || tx.boletoPixType || tx.paymentMethod || 'Pix'}
+                          </span>
+                          {tx.totalInstallments > 1 && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA] tabular-nums shrink-0">
+                              {tx.installmentNumber}/{tx.totalInstallments}
+                            </span>
+                          )}
                           {isInCost ? (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#EFF6FF] dark:bg-[#1E3A5F] text-[#1D4ED8] dark:text-[#93C5FD] shrink-0">
                               No custo
@@ -4257,16 +4267,12 @@ export function FaturasCartoesTab({
                           )}
                         </div>
 
-                        {/* Line 2: Single Compact Metadata Line */}
-                        <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] truncate">
+                        {/* Metadata Line: Date & Category */}
+                        <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] break-words">
                           {hasSeparatePurchaseDate
                             ? `Compra ${formatISOToBR(tx.purchaseDate)} · Venc. ${formatISOToBR(tx.dueDate || tx.purchaseDate)}`
                             : formatISOToBR(tx.dueDate || tx.purchaseDate)}{' '}
-                          · {tx.cardName || tx.boletoPixType || tx.paymentMethod || 'Pix'} · {cat} /{' '}
-                          {sub}
-                          {tx.totalInstallments > 1
-                            ? ` · ${tx.installmentNumber}/${tx.totalInstallments}`
-                            : ''}
+                          · {cat} / {sub}
                           {tx.attachmentNote ? ` · Ref.: ${tx.attachmentNote}` : ''}
                         </p>
                       </div>

@@ -68,6 +68,7 @@ import {
   type RecurringBatchItemPayload,
 } from './RecurringBatchLauncher';
 import { EvandroConferencePanel } from './EvandroConferencePanel';
+import { DuplicityDryRunPanel } from './DuplicityDryRunPanel';
 
 type CostFormTab = 'todos' | 'cartoes' | 'recorrentes' | 'avulsos_pix' | 'adiantamento_socio';
 
@@ -140,6 +141,11 @@ interface ComprasCustosTabProps {
     reembolsoCartaoOperacional: number;
     proLaboreAmount: number;
     settledTransactionIds: string[];
+  }) => void;
+  onExecuteSafeDeduplication?: (params: {
+    competencia: string;
+    txIds: string[];
+    downloadBackup: boolean;
   }) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
@@ -224,6 +230,7 @@ export function ComprasCustosTab({
   focusDueAlertsSignal = 0,
   onUpdateEvandroStatus,
   onRegisterEvandroPixSettlement,
+  onExecuteSafeDeduplication,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -535,9 +542,12 @@ export function ComprasCustosTab({
             <ChevronLeft className="w-5 h-5" />
           </button>
 
-          <div className="text-center min-w-0 space-y-0.5">
-            <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center justify-center gap-1.5">
-              <span className="truncate">
+          <div className="text-center min-w-0 flex-1 space-y-0.5 px-1">
+            <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center justify-center gap-1.5 leading-tight">
+              <span className="sm:hidden">
+                {isMaster ? 'Saídas' : 'Cartões'} · {formatCompetenciaShort(selectedCompetencia)}
+              </span>
+              <span className="hidden sm:inline">
                 {isMaster ? 'Saídas' : 'Saídas / Cartões'} ·{' '}
                 {formatCompetenciaLong(selectedCompetencia)}
               </span>
@@ -1165,6 +1175,18 @@ export function ComprasCustosTab({
         onUpdateEvandroStatus={onUpdateEvandroStatus}
         onRegisterEvandroPixSettlement={onRegisterEvandroPixSettlement}
       />
+
+      {isMaster && (
+        <DuplicityDryRunPanel
+          db={db}
+          competencia={selectedCompetencia}
+          hideValues={hideValues}
+          compact
+          onExecuteSafeDeduplication={onExecuteSafeDeduplication}
+          onOpenFechamentoToReopen={() => onNavigateTab('fechamento')}
+          onNotify={onNotify}
+        />
+      )}
 
       {isMaster && onBatchInsertRecurring && onSaveRecurringRules && (
         <RecurringBatchLauncher

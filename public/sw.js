@@ -1,4 +1,4 @@
-const CACHE_NAME = 'inhouse-pwa-v2';
+const CACHE_NAME = 'inhouse-pwa-v3';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -31,6 +31,46 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  const data = event.data || {};
+  if (data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
+
+  if (data.type === 'CLEAR_STALE_CACHE') {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) =>
+          Promise.all(
+            keys
+              .filter((key) => key !== CACHE_NAME)
+              .map((key) => caches.delete(key))
+          )
+        )
+        .then(() => caches.open(CACHE_NAME))
+        .then(async (cache) => {
+          const requests = await cache.keys();
+          await Promise.all(
+            requests
+              .filter((req) => {
+                const u = new URL(req.url);
+                return (
+                  u.pathname.endsWith('.js') ||
+                  u.pathname.endsWith('.css') ||
+                  u.pathname.endsWith('.html') ||
+                  u.pathname.endsWith('/')
+                );
+              })
+              .map((req) => cache.delete(req))
+          );
+        })
+        .catch(() => undefined)
+    );
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -45,7 +85,7 @@ self.addEventListener('fetch', (event) => {
   // Network-first for HTML navigations so users get fresh updates with offline fallback
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
           if (response && response.ok) {
             const copy = response.clone();
@@ -66,7 +106,7 @@ self.addEventListener('fetch', (event) => {
     url.pathname.endsWith('.css')
   ) {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
           if (response && response.ok && response.type === 'basic') {
             const copy = response.clone();

@@ -6,6 +6,7 @@ export type QuickCaptureMode = 'manual' | 'foto' | 'audio';
 
 interface QuickActionFabProps {
   visible: boolean;
+  hideOnMobile?: boolean;
   disabled?: boolean;
   effectiveRole?: UserRole;
   onSelectMode: (mode: QuickCaptureMode) => void;
@@ -14,6 +15,7 @@ interface QuickActionFabProps {
 
 export function QuickActionFab({
   visible,
+  hideOnMobile = false,
   disabled = false,
   effectiveRole = 'master',
   onSelectMode,
@@ -36,7 +38,11 @@ export function QuickActionFab({
   };
 
   return (
-    <div className="print:hidden fixed bottom-[80px] md:bottom-6 right-4 md:right-6 z-40 flex flex-col items-end gap-2.5">
+    <div
+      className={`print:hidden fixed bottom-[84px] md:bottom-6 right-4 md:right-6 z-40 ${
+        hideOnMobile ? 'hidden md:flex' : 'flex'
+      } flex-col items-end gap-2.5`}
+    >
       {open && (
         <>
           {/* Click-outside backdrop */}

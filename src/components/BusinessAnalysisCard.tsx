@@ -62,6 +62,7 @@ export function BusinessAnalysisCard({
         ? (visaoConfig?.governancaExpandidaPorPadrao ?? false)
         : true;
   const [expanded, setExpanded] = useState(initialExpanded);
+  const [govAlertExpanded, setGovAlertExpanded] = useState(false);
   const isPreEvandroCycle =
     !partnershipOnly && (visaoConfig ? visaoConfig.mostrarToggleSemCrystian : true);
   const effectiveCashViewMode: HistoricalCashViewMode = isPreEvandroCycle
@@ -562,53 +563,67 @@ export function BusinessAnalysisCard({
           </div>
         </div>
 
-        {/* 4. Alerta de Governança 70/30 */}
-        <div className={`rounded-xl border p-3.5 space-y-2.5 ${govColors}`}>
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+        {/* 4. Alerta de Governança 70/30 — recolhido por padrão no Balanço */}
+        <div className={`rounded-xl border overflow-hidden ${govColors}`}>
+          <button
+            type="button"
+            onClick={() => setGovAlertExpanded((v) => !v)}
+            aria-expanded={govAlertExpanded}
+            className="w-full p-3.5 flex items-center justify-between gap-2 text-left"
+          >
+            <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5 min-w-0">
               {analysis.governanceAlertLevel === 'critico' ? (
-                <ShieldAlert className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444]" />
+                <ShieldAlert className="w-4 h-4 text-[#B91C1C] dark:text-[#EF4444] shrink-0" />
               ) : analysis.governanceAlertLevel === 'atencao' ? (
-                <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B]" />
+                <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B] shrink-0" />
               ) : (
-                <CheckCircle2 className="w-4 h-4 text-[#047857] dark:text-[#10B981]" />
+                <CheckCircle2 className="w-4 h-4 text-[#047857] dark:text-[#10B981] shrink-0" />
               )}
-              <span>Alerta de Governança 70/30 (Mar/26+)</span>
+              <span className="leading-snug">Alerta de Governança 70/30 (Mar/26+)</span>
             </span>
-            <span className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-              {analysis.phases.parceria.monthsCount} ciclo(s)
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] shrink-0">
+              <span>{analysis.phases.parceria.monthsCount} ciclo(s)</span>
+              {govAlertExpanded ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
             </span>
-          </div>
+          </button>
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] block">
-                Soma Repasses 30%
-              </span>
-              <strong className="text-sm font-extrabold num-value text-[#0057B8] dark:text-[#3B82F6]">
-                {formatMoney(analysis.parceriaRepasses30Total, hideValues)}
-              </strong>
-            </div>
-            <div>
-              <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] block">
-                Déficits na Parceria ({analysis.parceriaDeficitMonthsCount}m)
-              </span>
-              <strong
-                className={`text-sm font-extrabold num-value ${
-                  analysis.parceriaDeficitsTotal > 0
-                    ? 'text-[#B91C1C] dark:text-[#EF4444]'
-                    : 'text-[#047857] dark:text-[#10B981]'
-                }`}
-              >
-                {analysis.parceriaDeficitsTotal > 0 ? '− ' : ''}
-                {formatMoney(analysis.parceriaDeficitsTotal, hideValues)}
-              </strong>
-            </div>
-          </div>
+          {govAlertExpanded && (
+            <div className="px-3.5 pb-3.5 space-y-2.5 border-t border-black/10 dark:border-white/10 pt-2.5">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] block">
+                    Soma Repasses 30%
+                  </span>
+                  <strong className="text-sm font-extrabold num-value text-[#0057B8] dark:text-[#3B82F6]">
+                    {formatMoney(analysis.parceriaRepasses30Total, hideValues)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] block">
+                    Déficits na Parceria ({analysis.parceriaDeficitMonthsCount}m)
+                  </span>
+                  <strong
+                    className={`text-sm font-extrabold num-value ${
+                      analysis.parceriaDeficitsTotal > 0
+                        ? 'text-[#B91C1C] dark:text-[#EF4444]'
+                        : 'text-[#047857] dark:text-[#10B981]'
+                    }`}
+                  >
+                    {analysis.parceriaDeficitsTotal > 0 ? '− ' : ''}
+                    {formatMoney(analysis.parceriaDeficitsTotal, hideValues)}
+                  </strong>
+                </div>
+              </div>
 
-          <p className="text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed pt-1 border-t border-black/10 dark:border-white/10">
-            <strong>Recomendação:</strong> {analysis.governanceRecommendation}
-          </p>
+              <p className="text-[11px] text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed pt-1 border-t border-black/10 dark:border-white/10">
+                <strong>Recomendação:</strong> {analysis.governanceRecommendation}
+              </p>
+            </div>
+          )}
         </div>
       </div>
     </section>

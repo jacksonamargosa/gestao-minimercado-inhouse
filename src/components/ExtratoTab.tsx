@@ -42,6 +42,7 @@ import {
 import {
   addMonthsToCompetencia,
   formatCompetenciaLong,
+  formatCompetenciaShort,
   formatISOToBR,
   formatMoney,
   getCurrentCompetencia,
@@ -446,11 +447,14 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
       {/* Header + Month/Year Navigation */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-lg font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-              <span>Extrato do Mês — {formatCompetenciaLong(selectedCompetencia)}</span>
+          <div className="min-w-0">
+            <h1 className="text-base sm:text-lg font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-2 leading-tight">
+              <span className="sm:hidden">Extrato · {formatCompetenciaShort(selectedCompetencia)}</span>
+              <span className="hidden sm:inline">
+                Extrato do Mês — {formatCompetenciaLong(selectedCompetencia)}
+              </span>
               {cycleLocked && (
-                <span className="inline-flex items-center gap-1 rounded-md bg-[#ECFDF5] dark:bg-[#10B981]/15 px-2 py-0.5 text-[11px] font-bold text-[#047857] dark:text-[#34D399]">
+                <span className="inline-flex items-center gap-1 rounded-md bg-[#ECFDF5] dark:bg-[#10B981]/15 px-2 py-0.5 text-[11px] font-bold text-[#047857] dark:text-[#34D399] shrink-0">
                   <Lock className="w-3 h-3" />
                   Travado
                 </span>
@@ -965,34 +969,49 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                             <ArrowDownCircle className="w-4 h-4" />
                           )}
                         </div>
-                        <div className="min-w-0 space-y-0.5">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          {/* Line 1: Full Description (readable on mobile, no cramped inline badge clutter) */}
+                          <p
+                            className={`text-sm font-bold leading-snug break-words ${
+                              row.checked
+                                ? 'line-through text-[#64748B]'
+                                : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                            }`}
+                          >
+                            {row.description}
+                          </p>
+
+                          {/* Line 2: Compact Secondary Row — k/N, Card/Channel, Status & Origin */}
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <p
-                              className={`text-sm font-bold break-words ${
-                                row.checked
-                                  ? 'line-through text-[#64748B]'
-                                  : 'text-[#0F172A] dark:text-[#F8FAFC]'
-                              }`}
-                            >
-                              {row.description}
-                            </p>
+                            <span className="px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] text-[#334155] dark:text-[#CBD5E1] text-[10px] font-bold">
+                              {row.channel}
+                            </span>
                             {row.installmentLabel && (
                               <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#60A5FA] text-[10px] font-bold tabular-nums">
                                 {row.installmentLabel}
                               </span>
                             )}
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                row.checked
+                                  ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
+                                  : 'bg-[#FFFBEB] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]'
+                              }`}
+                            >
+                              {row.checked ? 'Pago' : 'Em aberto'}
+                            </span>
                             {row.isRecurring && (
                               <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#F5F3FF] dark:bg-[#8B5CF6]/15 text-[#6D28D9] dark:text-[#C4B5FD] text-[10px] font-bold">
                                 <Repeat className="w-2.5 h-2.5" />
                                 Recorrente
                               </span>
                             )}
-                            <span className="px-1.5 py-0.5 rounded bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#CBD5E1] text-[10px] font-semibold">
+                            <span className="px-1.5 py-0.5 rounded bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] text-[#475569] dark:text-[#94A3B8] text-[10px] font-semibold">
                               {row.originTag}
                             </span>
                             {row.excecaoManual && (
                               <span className="px-1.5 py-0.5 rounded bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC] text-[10px] font-bold">
-                                Ajustado neste mês
+                                Ajustado
                               </span>
                             )}
                             {row.isPartnerAdvance && !row.isNaoSaida && (
@@ -1012,12 +1031,10 @@ export const ExtratoTab: React.FC<ExtratoTabProps> = ({
                               </span>
                             )}
                           </div>
-                          <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+
+                          <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] break-words">
                             {row.category}
-                            {row.subcategory ? ` › ${row.subcategory}` : ''} ·{' '}
-                            <strong className="font-semibold text-[#334155] dark:text-[#CBD5E1]">
-                              {row.channel}
-                            </strong>
+                            {row.subcategory ? ` › ${row.subcategory}` : ''}
                             {row.note ? ` · ${row.note}` : ''}
                           </p>
                         </div>

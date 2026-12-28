@@ -144,6 +144,10 @@ import {
   downloadSafetySnapshotJson,
   savePreRefactorSnapshotLocal,
 } from './utils/backupWorkbook';
+import {
+  getSnapshotOriginInfo,
+  invalidateStalePwaCache,
+} from './utils/duplicityAudit';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -2712,6 +2716,62 @@ export default function App() {
     [session?.email]
   );
 
+  // Invalidate stale PWA/SW caches whenever the active cycle changes
+  useEffect(() => {
+    void invalidateStalePwaCache(`cycle_switch:${selectedCompetencia}`);
+  }, [selectedCompetencia]);
+
+  const snapshotOriginInfo = useMemo(
+    () =>
+      getSnapshotOriginInfo({
+        db,
+        competencia: selectedCompetencia,
+        isOnline,
+        hasGoogleToken: Boolean(accessToken),
+        pendingSyncCount: db.pendingSyncQueue?.length || 0,
+      }),
+    [db, selectedCompetencia, isOnline, accessToken]
+  );
+
+  const handleForceRefreshSnapshot = async () => {
+    await invalidateStalePwaCache(`manual_refresh:${selectedCompetencia}`);
+    if (isOnline && accessToken && dbRef.current.sheetsMeta?.spreadsheetId && !isSyncing) {
+      await handleOverwriteFromSheets();
+      return;
+    }
+    notify(
+      `Cache PWA verificado (${snapshotOriginInfo.appVersion} · Snapshot #${snapshotOriginInfo.snapshotHash}).`
+    );
+  };
+
+  const handleExecuteSafeDeduplication = (params: {
+    competencia: string;
+    txIds: string[];
+    downloadBackup: boolean;
+  }) => {
+    const { competencia, txIds, downloadBackup } = params;
+    if (effectiveRole !== 'master' || txIds.length === 0) return;
+    if (isCycleLocked(dbRef.current, competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(competencia)} está Travado — reabra formalmente com motivo antes de executar deduplicação.`,
+        'warning'
+      );
+      return;
+    }
+    // Mandatory safety snapshot + Backups artifact BEFORE removing confirmed duplicate copies
+    handleCaptureSafetySnapshot(
+      `Backup pré-deduplicação segura (${competencia}) · ${txIds.length} cópia(s)`
+    );
+    if (downloadBackup) {
+      try {
+        downloadSafetySnapshotJson(dbRef.current, `Backups-pre-dedup-${competencia}`);
+      } catch {
+        // Non-blocking fallback when download is blocked by iframe sandbox
+      }
+    }
+    handleBulkTrashDuplicates(txIds, competencia);
+  };
+
   const handleUpdateEvandroConferenceStatus = (
     tx: FinanceTransaction,
     nextStatus: EvandroConferenciaStatus,
@@ -4196,10 +4256,10 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content — Safe top & bottom padding so fixed header and bottom nav never overlap content */}
+      {/* Main Content — Safe top & generous mobile bottom padding so bottom nav / FAB never overlap content */}
       <main
         className={`flex-1 w-full ${containerMaxWidth} mx-auto px-3.5 sm:px-6 ${
-          isCompactMode ? 'pt-16 pb-24' : 'pt-16 md:pt-20 pb-24 md:pb-10'
+          isCompactMode ? 'pt-16 pb-32' : 'pt-16 md:pt-20 pb-32 md:pb-14'
         }`}
       >
         {/* Subtle Banner when Master is actively previewing Usuário (Evandro) mode */}
@@ -4477,6 +4537,9 @@ export default function App() {
             onRegisterEvandroPixSettlement={
               effectiveRole === 'master' ? handleRegisterEvandroPixSettlement : undefined
             }
+            onExecuteSafeDeduplication={
+              effectiveRole === 'master' ? handleExecuteSafeDeduplication : undefined
+            }
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -4623,20 +4686,56 @@ export default function App() {
             onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
             onUpdateEvandroStatus={handleUpdateEvandroConferenceStatus}
             onRegisterEvandroPixSettlement={handleRegisterEvandroPixSettlement}
+            onExecuteSafeDeduplication={handleExecuteSafeDeduplication}
             onNotify={notify}
           />
         )}
 
-        {/* Discreet App Version & Build Timestamp Footer (hidden in @media print) */}
-        <footer className="print:hidden mt-8 pt-3 border-t border-[#E2E8F0]/70 dark:border-[#243044]/70 text-center text-[11px] text-[#64748B] dark:text-[#94A3B8] num-value">
-          InHouse <strong className="font-semibold">{APP_VERSION}</strong> · Última atualização:{' '}
-          {APP_BUILD_TIME_BR}
+        {/* Discreet Snapshot Origin, Parity Fingerprint & App Version Footer (hidden in @media print) */}
+        <footer className="print:hidden mt-8 pt-3 border-t border-[#E2E8F0]/70 dark:border-[#243044]/70 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-[#64748B] dark:text-[#94A3B8] num-value">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1">
+            <span>
+              InHouse <strong className="font-semibold">{snapshotOriginInfo.appVersion}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`font-semibold ${
+                snapshotOriginInfo.originTone === 'sheets'
+                  ? 'text-[#047857] dark:text-[#34D399]'
+                  : 'text-[#B45309] dark:text-[#FCD34D]'
+              }`}
+            >
+              Origem: {snapshotOriginInfo.originLabel}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              title={`Fingerprint do ciclo ${snapshotOriginInfo.competencia}: ${snapshotOriginInfo.cycleTxCount} lançamento(s)`}
+            >
+              Snapshot <strong>#{snapshotOriginInfo.snapshotHash}</strong> (
+              {snapshotOriginInfo.cycleTxCount} lanç.)
+            </span>
+            <span aria-hidden="true" className="hidden sm:inline">
+              ·
+            </span>
+            <span className="hidden sm:inline">Build {APP_BUILD_TIME_BR}</span>
+          </div>
+          <button
+            type="button"
+            disabled={isSyncing}
+            onClick={() => void handleForceRefreshSnapshot()}
+            className="min-h-[30px] px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1] hover:border-[#0057B8] inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+            title="Invalidar cache PWA antigo e recarregar snapshot atualizado"
+          >
+            <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>Atualizar snapshot</span>
+          </button>
         </footer>
       </main>
 
-      {/* Floating "+" Quick Action FAB — Master: Manual/Foto/Áudio/Importar fatura; Evandro: Cartão e Comprovante */}
+      {/* Floating "+" Quick Action FAB — Hidden on mobile inside Saídas/Extrato so it never covers values or buttons */}
       <QuickActionFab
         visible={activeTab === 'balanco' || activeTab === 'compras_custos' || activeTab === 'extrato'}
+        hideOnMobile={activeTab === 'compras_custos' || activeTab === 'extrato'}
         disabled={isCycleLocked(db, selectedCompetencia)}
         effectiveRole={effectiveRole}
         onImportInvoice={effectiveRole === 'master' ? handleQuickImportInvoice : undefined}

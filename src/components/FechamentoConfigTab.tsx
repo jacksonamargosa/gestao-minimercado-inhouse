@@ -84,6 +84,7 @@ import { CycleNavigationBar } from './CycleNavigationBar';
 import { CycleVisualAnalysisAccordion } from './CycleVisualAnalysisAccordion';
 import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
 import { EvandroConferencePanel } from './EvandroConferencePanel';
+import { DuplicityDryRunPanel } from './DuplicityDryRunPanel';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 import {
@@ -158,6 +159,11 @@ interface FechamentoConfigTabProps {
     proLaboreAmount: number;
     settledTransactionIds: string[];
   }) => void;
+  onExecuteSafeDeduplication?: (params: {
+    competencia: string;
+    txIds: string[];
+    downloadBackup: boolean;
+  }) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -198,6 +204,7 @@ export function FechamentoConfigTab({
   focusProjectionSignal = 0,
   onUpdateEvandroStatus,
   onRegisterEvandroPixSettlement,
+  onExecuteSafeDeduplication,
   onNotify,
 }: FechamentoConfigTabProps) {
   const projectionSectionRef = useRef<HTMLDivElement | null>(null);
@@ -3069,6 +3076,15 @@ export function FechamentoConfigTab({
           compact
         />
       </div>
+
+      {/* Auditoria Dry-Run de Duplicidades (PC vs. Mobile) com trava obrigatória para ciclos Travado */}
+      <DuplicityDryRunPanel
+        db={db}
+        competencia={selectedCompetencia}
+        hideValues={hideValues}
+        onExecuteSafeDeduplication={onExecuteSafeDeduplication}
+        onNotify={onNotify}
+      />
 
       {/* Conferência Colaborativa Evandro & Análise da Conta (Cartão Operacional + Pró-labore = Pix) */}
       <EvandroConferencePanel
