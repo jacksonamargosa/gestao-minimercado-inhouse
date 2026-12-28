@@ -750,6 +750,7 @@ export interface ParsedInvoiceItem {
   isDuplicate: boolean;
   duplicateReason?: DuplicateReason;
   duplicateMatchSummary?: string;
+  possiblePdfDoubleRead?: boolean; // Desconto repetido no mesmo PDF (não é compra suspeita)
   forceImportDuplicate?: boolean; // "Importar mesmo assim" com registro na observação
   importClassification?: 'novo' | 'ja_existe' | 'possivel_match_manual';
   manualMatchTxId?: string;

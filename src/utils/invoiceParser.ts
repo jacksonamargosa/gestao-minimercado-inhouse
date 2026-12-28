@@ -112,11 +112,88 @@ const GLOBAL_DISCARD_PATTERNS = [
   /resumo\s+da\s+fatura/i,
   /total\s+dos?\s+lan[çc]amentos?/i,
   /total\s+de\s+despesas?/i,
+  /total\s+de\s+descontos?(\s+da\s+fatura)?/i,
+  /total\s+descontos?/i,
+  /total\s+de\s+cr[eé]ditos?(\s+da\s+fatura)?/i,
   /total\s+cart[ãa]o/i,
+  /voc[êe]\s+j[aá]\s+economizou/i,
+  /com\s+o\s+cart[ãa]o\s+atacad[ãa]o.*economizou/i,
+  /economizou\s+(?:nesse|neste|no)\s+ano/i,
+  /economia\s+(?:acumulada|nesse\s+ano|neste\s+ano|no\s+ano)/i,
   /^subtotal\b/i,
   /\d{5}\.\d{5}\s+\d{5}\.\d{6}/,
   /\b\d{40,48}\b/,
 ];
+
+const DUPLICITY_CITY_UF_TOKENS = new Set([
+  'salvador',
+  'pituba',
+  'lauro',
+  'freitas',
+  'feira',
+  'santana',
+  'camacari',
+  'bahia',
+  'simoes',
+  'filho',
+  'candeias',
+  'brotas',
+  'barra',
+  'itaigara',
+  'imbui',
+  'patamares',
+  'paralela',
+  'itapua',
+  'cabula',
+  'sao',
+  'paulo',
+  'rio',
+  'janeiro',
+  'brasil',
+  'br',
+  'ba',
+  'sp',
+  'rj',
+  'mg',
+  'pe',
+  'ce',
+  'df',
+  'pr',
+  'rs',
+  'sc',
+  'go',
+  'es',
+  'se',
+  'al',
+  'pb',
+  'rn',
+  'ma',
+  'pi',
+  'pa',
+  'am',
+]);
+
+/**
+ * Normaliza nome do estabelecimento para comparação rigorosa de duplicidade:
+ * remove acentos, pontuação, códigos de filial/loja (ex.: 696, LJ309, LOJA 12) e sufixos de cidade/UF.
+ */
+export function normalizeMerchantNameForDuplicity(raw: string): string {
+  const base = stripAccents(raw || '')
+    .toLowerCase()
+    .replace(/\b(?:lj|loja|filial|fil|unid|unidade|posto|cd)\s*\d+\b/g, ' ')
+    .replace(/\b(?:lj|loja|filial|fil)\b/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\b\d{2,6}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const tokens = base
+    .split(' ')
+    .filter((tok) => tok.length > 0 && !DUPLICITY_CITY_UF_TOKENS.has(tok));
+
+  const cleaned = tokens.join(' ').trim();
+  return cleaned || normalizeDescriptionForKey(raw);
+}
 
 const STATEMENT_TOTAL_PATTERNS = [
   /total\s+da\s+(?:sua\s+)?fatura/i,
@@ -154,30 +231,33 @@ function extractAmountFromLine(line: string): {
   matchedToken: string;
 } | null {
   const amountRegex =
-    /((?:-\s*)?(?:R\$\s*)?(?:-\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?:\s*[-C])?)/g;
+    /((?:[-−–]\s*)?(?:R\$\s*)?(?:[-−–]\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?:\s*[-−–C])?)/g;
   const matches = Array.from(line.matchAll(amountRegex));
   if (matches.length > 0) {
     const last = matches[matches.length - 1][1];
+    const trimmed = last.trim();
     const isNegative =
-      /^-/.test(last.trim()) ||
-      /R\$\s*-/.test(last) ||
-      /[-C]\s*$/i.test(last.trim());
-    const cleanNumeric = last.replace(/[R$\sC-]/gi, '');
+      /^[-−–]/.test(trimmed) ||
+      /R\$\s*[-−–]/.test(last) ||
+      /[-−–C]\s*$/i.test(trimmed);
+    const cleanNumeric = last.replace(/[R$\sC\-−–]/gi, '');
     const parsed = parseBRL(cleanNumeric);
     if (Number.isFinite(parsed) && parsed > 0) {
       return { amount: parsed, isNegative, matchedToken: last };
     }
   }
 
-  const dotRegex = /(-?\d+\.\d{2})(?:\s*$|[;\t,])/;
+  const dotRegex = /([-−–]?\d+\.\d{2}[-−–]?)(?:\s*$|[;\t,])/;
   const dotMatch = dotRegex.exec(line);
   if (dotMatch) {
-    const rawNum = Number.parseFloat(dotMatch[1]);
-    if (Number.isFinite(rawNum) && rawNum !== 0) {
+    const rawToken = dotMatch[1];
+    const isNegDot = /^[-−–]/.test(rawToken) || /[-−–]$/.test(rawToken);
+    const rawNum = Number.parseFloat(rawToken.replace(/[-−–]/g, ''));
+    if (Number.isFinite(rawNum) && rawNum > 0) {
       return {
         amount: Math.abs(rawNum),
-        isNegative: rawNum < 0,
-        matchedToken: dotMatch[1],
+        isNegative: isNegDot,
+        matchedToken: rawToken,
       };
     }
   }
@@ -680,7 +760,7 @@ function tryParseStructuredRows(
 
     const rawDesc = String(row[idxDesc] ?? '').trim();
     const rawVal = String(row[idxValor] ?? '').trim();
-    if (!rawDesc || !rawVal) {
+    if (!rawDesc || !rawVal || GLOBAL_DISCARD_PATTERNS.some((re) => re.test(rawDesc))) {
       discardedCount += 1;
       continue;
     }
@@ -700,8 +780,8 @@ function tryParseStructuredRows(
     const dateInfo = extractDateFromLine(rawData || rawDesc, invoiceCompetencia, rowCard);
 
     const isNegative =
-      /^-/.test(rawVal) || /R\$\s*-/.test(rawVal) || /[-C]\s*$/i.test(rawVal);
-    const parsedNum = parseBRL(rawVal.replace(/[C-]/gi, ''));
+      /^[-−–]/.test(rawVal) || /R\$\s*[-−–]/.test(rawVal) || /[-−–C]\s*$/i.test(rawVal);
+    const parsedNum = parseBRL(rawVal.replace(/[C\-−–]/gi, ''));
     if (!Number.isFinite(parsedNum) || parsedNum <= 0) {
       discardedCount += 1;
       continue;
@@ -1145,6 +1225,7 @@ export function parseInvoiceStatement(
   );
 
   const batchSeenExactKeys = new Set<string>();
+  const batchSeenDiscountKeys = new Set<string>();
   const items: ParsedInvoiceItem[] = [];
 
   for (const entry of rawCurrentEntries) {
@@ -1180,18 +1261,30 @@ export function parseInvoiceStatement(
     let isDuplicate = false;
     let duplicateReason: ParsedInvoiceItem['duplicateReason'];
     let duplicateMatchSummary: string | undefined;
+    let possiblePdfDoubleRead = false;
 
-    const exactDbMatch = existingExactMap.get(antiDuplicateKey);
-    if (exactDbMatch) {
-      isDuplicate = true;
-      duplicateReason = 'exact';
-      duplicateMatchSummary = `Chave exata já lançada (${resolvedCard} · ${exactDbMatch.purchaseDate} · ${exactDbMatch.installmentNumber}/${exactDbMatch.totalInstallments} · R$ ${exactDbMatch.amount.toFixed(2).replace('.', ',')})`;
-    } else if (batchSeenExactKeys.has(antiDuplicateKey)) {
-      isDuplicate = true;
-      duplicateReason = 'batch';
-      duplicateMatchSummary = 'Linha repetida com mesma chave (Cartão + Data + Valor + Parcela) nesta fatura';
+    if (entry.category === 'desconto') {
+      const discountBatchKey = `${resolvedCardNorm}|${entry.normalizedDescription}|${entry.amount.toFixed(2)}`;
+      if (batchSeenDiscountKeys.has(discountBatchKey)) {
+        possiblePdfDoubleRead = true;
+        isDuplicate = true;
+        duplicateReason = 'batch';
+        duplicateMatchSummary = 'Possível dupla leitura do PDF';
+      }
+      batchSeenDiscountKeys.add(discountBatchKey);
+    } else {
+      const exactDbMatch = existingExactMap.get(antiDuplicateKey);
+      if (exactDbMatch) {
+        isDuplicate = true;
+        duplicateReason = 'exact';
+        duplicateMatchSummary = `Chave exata já lançada (${resolvedCard} · ${exactDbMatch.purchaseDate} · ${exactDbMatch.installmentNumber}/${exactDbMatch.totalInstallments} · R$ ${exactDbMatch.amount.toFixed(2).replace('.', ',')})`;
+      } else if (batchSeenExactKeys.has(antiDuplicateKey)) {
+        isDuplicate = true;
+        duplicateReason = 'batch';
+        duplicateMatchSummary = 'Linha repetida com mesma chave (Cartão + Data + Valor + Parcela) nesta fatura';
+      }
+      batchSeenExactKeys.add(antiDuplicateKey);
     }
-    batchSeenExactKeys.add(antiDuplicateKey);
 
     // Check possible manual match on same card/cycle when not already an exact duplicate
     let manualMatch: FinanceTransaction | undefined;
@@ -1318,6 +1411,7 @@ export function parseInvoiceStatement(
       isDuplicate,
       duplicateReason,
       duplicateMatchSummary,
+      possiblePdfDoubleRead,
       forceImportDuplicate: false,
       futureInstallmentsToCreate,
       existingFutureCount,

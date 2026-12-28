@@ -15,6 +15,7 @@ import {
   Pencil,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -79,6 +80,7 @@ import {
 import {
   extractInvoiceFilePayload,
   isDebitInvoiceCategory,
+  normalizeMerchantNameForDuplicity,
   parseInvoiceStatement,
 } from '../utils/invoiceParser';
 import { exportCleanCardInvoiceCSV } from '../utils/backupWorkbook';
@@ -340,6 +342,11 @@ export function FaturasCartoesTab({
   const [adjDescription, setAdjDescription] = useState('');
   const [adjAmountInput, setAdjAmountInput] = useState('');
   const [adjKind, setAdjKind] = useState<'encargo' | 'abatimento'>('encargo');
+  const [previewBackupDoneAt, setPreviewBackupDoneAt] = useState<string | null>(null);
+  const [pendingTotalChangeAction, setPendingTotalChangeAction] = useState<{
+    label: string;
+    run: () => void;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importSectionRef = useRef<HTMLElement | null>(null);
   const handledImportSignalRef = useRef<number>(openImportSignal);
@@ -983,18 +990,25 @@ export function FaturasCartoesTab({
           .reduce((acc, i) => acc + i.installmentAmount, 0)
           .toFixed(2)
       );
-      const diffBRL = Number((selectedDebitsTotal - officialResumoTotal).toFixed(2));
+      const recognizedDiscountsTotal = Number(
+        parsedItems
+          .filter((i) => i.category === 'desconto' && !i.possiblePdfDoubleRead)
+          .reduce((acc, i) => acc + i.installmentAmount, 0)
+          .toFixed(2)
+      );
+      const netCalculatedTotal = Number((selectedDebitsTotal - recognizedDiscountsTotal).toFixed(2));
+      const diffBRL = Number((netCalculatedTotal - officialResumoTotal).toFixed(2));
       const adjustmentLineAdded = parsedItems.some(
         (i) =>
           i.selected &&
           i.category === 'encargo' &&
-          /ajuste\/encargos/i.test(i.description)
+          /ajuste\s*\/?\s*(?:encargos|abatimento)/i.test(i.description)
       );
       onRecordInvoiceReconciliation({
         cardName: importCard,
         competencia: importCompetencia,
         resumoTotalBRL: Number(officialResumoTotal.toFixed(2)),
-        lancamentosTotalBRL: selectedDebitsTotal,
+        lancamentosTotalBRL: netCalculatedTotal,
         diffBRL,
         adjustmentLineAdded,
         adjustmentConfirmed: Math.abs(diffBRL) <= 0.01 || adjustmentLineAdded,
@@ -1009,6 +1023,8 @@ export function FaturasCartoesTab({
     setEditingPreviewItemId(null);
     setRemovingPreviewItemId(null);
     setShowAdjustmentComposer(false);
+    setPreviewBackupDoneAt(null);
+    setPendingTotalChangeAction(null);
     lastImportSourceRef.current = null;
     setShowImport(false);
   };
@@ -1018,20 +1034,49 @@ export function FaturasCartoesTab({
     setEditingPreviewItemId(null);
     setRemovingPreviewItemId(null);
     setShowAdjustmentComposer(false);
+    setPreviewBackupDoneAt(null);
+    setPendingTotalChangeAction(null);
+  };
+
+  const runWithPreviewBackupGate = (label: string, action: () => void) => {
+    if (previewBackupDoneAt) {
+      action();
+      return;
+    }
+    setPendingTotalChangeAction({ label, run: action });
+  };
+
+  const handleCapturePreviewBackupAndProceed = () => {
+    const reason = pendingTotalChangeAction
+      ? `Backups · Pré-alteração Conferência ${importCard} (${importCompetencia}): ${pendingTotalChangeAction.label}`
+      : `Backups · Snapshot manual Conferência ${importCard} (${importCompetencia})`;
+    onBeforeBatchImportSnapshot?.(reason);
+    const nowTime = new Date().toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    setPreviewBackupDoneAt(nowTime);
+    if (pendingTotalChangeAction) {
+      const execute = pendingTotalChangeAction.run;
+      setPendingTotalChangeAction(null);
+      execute();
+    } else {
+      onNotify(`Snapshot de segurança salvo na pasta Backups às ${nowTime}.`);
+    }
   };
 
   const handleOpenAdjustmentComposer = () => {
     const missingFromResumo =
       importSummary.pdfTotal !== null
-        ? Number((importSummary.pdfTotal - importSummary.selectedDebitsTotal).toFixed(2))
+        ? Number((importSummary.pdfTotal - importSummary.netCalculatedAfterDiscounts).toFixed(2))
         : 0;
     const isAbatimento = missingFromResumo < -0.01;
     const absSuggested = Number(Math.abs(missingFromResumo).toFixed(2));
     setAdjKind(isAbatimento ? 'abatimento' : 'encargo');
     setAdjDescription(
       isAbatimento
-        ? `Ajuste/Abatimento Fatura ${importCard} (Resumo vs. Lançamentos)`
-        : `Ajuste/Encargos Fatura ${importCard} (Resumo vs. Lançamentos)`
+        ? `Ajuste/Abatimento Fatura ${importCard} (Delta residual)`
+        : `Ajuste/Encargos Fatura ${importCard} (Delta residual)`
     );
     setAdjAmountInput(
       absSuggested > 0 ? absSuggested.toFixed(2).replace('.', ',') : ''
@@ -1053,35 +1098,38 @@ export function FaturasCartoesTab({
         ? `Ajuste/Abatimento Fatura ${importCard}`
         : `Ajuste/Encargos Fatura ${importCard}`);
     const dueDate = parseResult?.detectedDueDate || `${importCompetencia}-10`;
-    const newItem: ParsedInvoiceItem = {
-      tempId: `ADJ-${Date.now()}`,
-      selected: true,
-      cardName: importCard,
-      category: 'encargo',
-      expenseCategory: 'Impostos, Taxas e Bancos',
-      description: desc,
-      normalizedDescription: desc.toLowerCase().replace(/[^a-z0-9]/g, ''),
-      purchaseDate: dueDate,
-      dueDate,
-      invoiceCompetencia: importCompetencia,
-      installmentAmount: signedAmount,
-      currentInstallment: 1,
-      totalInstallments: 1,
-      isLastInstallment: true,
-      canonicalKey: `adj|${importCard}|${importCompetencia}|${Math.round(signedAmount * 100)}|${Date.now()}`,
-      antiDuplicateKey: `${importCard}|${dueDate}|${signedAmount.toFixed(2)}|1/1`,
-      isDuplicate: false,
-      importClassification: 'novo',
-      futureInstallmentsToCreate: 0,
-      existingFutureCount: 0,
-      nextInvoiceConfirmed: false,
-      rawLine: desc,
+    const applyAddAdjustment = () => {
+      const newItem: ParsedInvoiceItem = {
+        tempId: `ADJ-${Date.now()}`,
+        selected: true,
+        cardName: importCard,
+        category: 'encargo',
+        expenseCategory: 'Impostos, Taxas e Bancos',
+        description: desc,
+        normalizedDescription: desc.toLowerCase().replace(/[^a-z0-9]/g, ''),
+        purchaseDate: dueDate,
+        dueDate,
+        invoiceCompetencia: importCompetencia,
+        installmentAmount: signedAmount,
+        currentInstallment: 1,
+        totalInstallments: 1,
+        isLastInstallment: true,
+        canonicalKey: `adj|${importCard}|${importCompetencia}|${Math.round(signedAmount * 100)}|${Date.now()}`,
+        antiDuplicateKey: `${importCard}|${dueDate}|${signedAmount.toFixed(2)}|1/1`,
+        isDuplicate: false,
+        importClassification: 'novo',
+        futureInstallmentsToCreate: 0,
+        existingFutureCount: 0,
+        nextInvoiceConfirmed: false,
+        rawLine: desc,
+      };
+      setParsedItems((prev) => [...prev, newItem]);
+      setShowAdjustmentComposer(false);
+      onNotify(
+        `Linha "${desc}" (${signedAmount < 0 ? '− ' : '+ '}${formatMoney(Math.abs(signedAmount), hideValues)}) adicionada fora de Compras de Reposição.`
+      );
     };
-    setParsedItems((prev) => [...prev, newItem]);
-    setShowAdjustmentComposer(false);
-    onNotify(
-      `Linha "${desc}" (${signedAmount < 0 ? '− ' : ''}${formatMoney(Math.abs(signedAmount), hideValues)}) adicionada fora de Compras de Reposição.`
-    );
+    runWithPreviewBackupGate(`Incluir ajuste "${desc}"`, applyAddAdjustment);
   };
 
   const handleStartEditPreviewItem = (item: ParsedInvoiceItem) => {
@@ -1120,40 +1168,65 @@ export function FaturasCartoesTab({
       nextProjectedCycles.push(addMonthsToCompetencia(importCompetencia, step));
     }
 
-    setParsedItems((prev) =>
-      prev.map((p) =>
-        p.tempId === editingPreviewItemId
-          ? {
-              ...p,
-              description: nextDesc,
-              normalizedDescription: nextDesc.toLowerCase().replace(/[^a-z0-9]/g, ''),
-              installmentAmount: nextAmount,
-              currentInstallment: nextCurr,
-              totalInstallments: nextTotal,
-              isLastInstallment: nextCurr >= nextTotal,
-              futureInstallmentsToCreate: remainingFuture,
-              projectedTargetCycles: nextProjectedCycles,
-              antiDuplicateKey: `${p.cardName}|${p.purchaseDate}|${nextAmount.toFixed(2)}|${nextCurr}/${nextTotal}`,
-            }
-          : p
-      )
-    );
-    setEditingPreviewItemId(null);
-    onNotify('Linha atualizada na prévia da fatura.');
+    const editId = editingPreviewItemId;
+    const altersTotal = Math.abs(nextAmount - target.installmentAmount) > 0.001;
+    const applySave = () => {
+      setParsedItems((prev) =>
+        prev.map((p) =>
+          p.tempId === editId
+            ? {
+                ...p,
+                description: nextDesc,
+                normalizedDescription: nextDesc.toLowerCase().replace(/[^a-z0-9]/g, ''),
+                installmentAmount: nextAmount,
+                currentInstallment: nextCurr,
+                totalInstallments: nextTotal,
+                isLastInstallment: nextCurr >= nextTotal,
+                futureInstallmentsToCreate: remainingFuture,
+                projectedTargetCycles: nextProjectedCycles,
+                antiDuplicateKey: `${p.cardName}|${p.purchaseDate}|${nextAmount.toFixed(2)}|${nextCurr}/${nextTotal}`,
+              }
+            : p
+        )
+      );
+      setEditingPreviewItemId(null);
+      onNotify('Linha atualizada na prévia da fatura.');
+    };
+
+    if (altersTotal) {
+      runWithPreviewBackupGate(`Alterar valor de "${target.description}"`, applySave);
+    } else {
+      applySave();
+    }
   };
 
   const handleUncheckPreviewItem = (tempId: string) => {
-    setParsedItems((prev) =>
-      prev.map((p) => (p.tempId === tempId ? { ...p, selected: false } : p))
-    );
-    setRemovingPreviewItemId(null);
+    const target = parsedItems.find((p) => p.tempId === tempId);
+    const applyUncheck = () => {
+      setParsedItems((prev) =>
+        prev.map((p) => (p.tempId === tempId ? { ...p, selected: false } : p))
+      );
+      setRemovingPreviewItemId(null);
+    };
+    if (target?.selected) {
+      runWithPreviewBackupGate(`Desmarcar "${target.description}"`, applyUncheck);
+    } else {
+      applyUncheck();
+    }
   };
 
   const handleRemovePreviewItem = (tempId: string) => {
-    setParsedItems((prev) => prev.filter((p) => p.tempId !== tempId));
-    if (editingPreviewItemId === tempId) setEditingPreviewItemId(null);
-    setRemovingPreviewItemId(null);
-    onNotify('Linha removida da prévia de importação.');
+    const target = parsedItems.find((p) => p.tempId === tempId);
+    const applyRemove = () => {
+      setParsedItems((prev) => prev.filter((p) => p.tempId !== tempId));
+      if (editingPreviewItemId === tempId) setEditingPreviewItemId(null);
+      setRemovingPreviewItemId(null);
+      onNotify('Linha removida da prévia de importação.');
+    };
+    runWithPreviewBackupGate(
+      `Excluir da prévia "${target?.description || 'item'}"`,
+      applyRemove
+    );
   };
 
   const handleExportCleanCsv = () => {
@@ -1183,24 +1256,90 @@ export function FaturasCartoesTab({
     const allDebitsTotal = Number(
       debitItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
     );
+
+    // Real recognized discounts (excluding identical PDF double-reads)
+    const recognizedDiscountItems = separatedItems.filter(
+      (i) => i.category === 'desconto' && !i.possiblePdfDoubleRead
+    );
+    const doubleReadDiscountItems = separatedItems.filter(
+      (i) => i.category === 'desconto' && Boolean(i.possiblePdfDoubleRead)
+    );
+    const recognizedDiscountsTotal = Number(
+      recognizedDiscountItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+    );
+    const netCalculatedAfterDiscounts = Number(
+      (selectedDebitsTotal - recognizedDiscountsTotal).toFixed(2)
+    );
+
+    // Detect exact compensation between Saldo Anterior and Pagamento de Fatura (PIX / On-line)
+    const saldoItems = separatedItems.filter((i) => i.category === 'saldo_anterior');
+    const faturaPagtoItems = separatedItems.filter(
+      (i) =>
+        i.category === 'credito_pagamento' &&
+        /pagamento\s+(?:de\s+)?fatura|pagto\s+fatura|pagamento\s+on\s*line|pix/i.test(
+          i.description
+        )
+    );
+    const saldoSum = Number(
+      saldoItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+    );
+    const pagtoSum = Number(
+      faturaPagtoItems.reduce((acc, i) => acc + i.installmentAmount, 0).toFixed(2)
+    );
+    const isCompensated =
+      saldoItems.length > 0 &&
+      faturaPagtoItems.length > 0 &&
+      Math.abs(saldoSum - pagtoSum) <= 0.01;
+    const compensatedIds = new Set(
+      isCompensated ? [...saldoItems, ...faturaPagtoItems].map((i) => i.tempId) : []
+    );
+    const compensatedSaldoPagamento = isCompensated
+      ? {
+          amount: saldoSum,
+          count: saldoItems.length + faturaPagtoItems.length,
+          saldoLabel: saldoItems[0]?.description || 'Saldo Anterior',
+          pagtoLabel: faturaPagtoItems[0]?.description || 'Pagamento de Fatura',
+        }
+      : null;
+    const remainingSeparatedItems = separatedItems.filter((i) => !compensatedIds.has(i.tempId));
+
     const creditsAndDiscountsTotal = Number(
-      separatedItems
-        .filter((i) => i.category === 'credito_pagamento' || i.category === 'desconto')
+      remainingSeparatedItems
+        .filter(
+          (i) =>
+            (i.category === 'credito_pagamento' || i.category === 'desconto') &&
+            !i.possiblePdfDoubleRead
+        )
         .reduce((acc, i) => acc + i.installmentAmount, 0)
         .toFixed(2)
     );
-    const saldoAnteriorTotal = Number(
-      separatedItems
-        .filter((i) => i.category === 'saldo_anterior')
-        .reduce((acc, i) => acc + i.installmentAmount, 0)
-        .toFixed(2)
-    );
+    const saldoAnteriorTotal = isCompensated ? 0 : saldoSum;
+
     const pdfTotal =
       parseResult?.resumoSheetTotalBRL !== null && parseResult?.resumoSheetTotalBRL !== undefined
         ? parseResult.resumoSheetTotalBRL
         : parseResult?.statementTotalBRL ?? null;
+    // Residual delta AFTER subtracting recognized invoice discounts
     const pdfDiff =
-      pdfTotal !== null ? Number((selectedDebitsTotal - pdfTotal).toFixed(2)) : null;
+      pdfTotal !== null ? Number((netCalculatedAfterDiscounts - pdfTotal).toFixed(2)) : null;
+
+    // Separate counter of projected future installments (strictly outside active cycle total)
+    const futureProjectedCount = selectedDebits.reduce(
+      (acc, i) => acc + Math.max(0, i.futureInstallmentsToCreate || 0),
+      0
+    );
+    const futureProjectedTotalBRL = Number(
+      selectedDebits
+        .reduce(
+          (acc, i) =>
+            acc + Math.abs(i.installmentAmount) * Math.max(0, i.futureInstallmentsToCreate || 0),
+          0
+        )
+        .toFixed(2)
+    );
+    const futureProjectedCycles = Array.from(
+      new Set(selectedDebits.flatMap((i) => i.projectedTargetCycles || []))
+    ).sort();
 
     const newCount = debitItems.filter((i) => i.importClassification === 'novo').length;
     const duplicateCount = debitItems.filter((i) => i.importClassification === 'ja_existe').length;
@@ -1217,6 +1356,12 @@ export function FaturasCartoesTab({
     return {
       debitItems,
       separatedItems,
+      remainingSeparatedItems,
+      compensatedSaldoPagamento,
+      recognizedDiscountItems,
+      doubleReadDiscountItems,
+      recognizedDiscountsTotal,
+      netCalculatedAfterDiscounts,
       selectedDebitsCount: selectedDebits.length,
       selectedDebitsTotal,
       allDebitsTotal,
@@ -1224,6 +1369,9 @@ export function FaturasCartoesTab({
       saldoAnteriorTotal,
       pdfTotal,
       pdfDiff,
+      futureProjectedCount,
+      futureProjectedTotalBRL,
+      futureProjectedCycles,
       newCount,
       duplicateCount,
       manualMatchCount: manualMatchItems.length,
@@ -1232,48 +1380,56 @@ export function FaturasCartoesTab({
     };
   }, [parsedItems, parseResult]);
 
-  // Deterministic difference diagnostics when |Total Calculado - Total Impresso| > R$ 0,01
+  // Strict deterministic diagnostics ("Suspeitos / Duplicidades") with exact per-line alert reasons
   const importDiagnostics = useMemo(() => {
     const hasDiff =
       importSummary.pdfDiff !== null && Math.abs(importSummary.pdfDiff) > 0.01;
     const absDiff = importSummary.pdfDiff !== null ? Math.abs(importSummary.pdfDiff) : 0;
     const suspectReasonsByTempId = new Map<string, string[]>();
 
-    if (!hasDiff) {
-      return {
-        hasDiff: false,
-        absDiff: 0,
-        suspectReasonsByTempId,
-        suspectCount: 0,
-        creditsMatchHint: false,
-        saldoAnteriorMatchHint: false,
-      };
-    }
-
-    // Detect in-preview duplicate fingerprints (normalized description + amount + purchaseDate)
-    const fpCount = new Map<string, number>();
-    for (const item of importSummary.debitItems) {
-      const fp = `${item.normalizedDescription}|${Math.abs(item.installmentAmount).toFixed(2)}|${item.purchaseDate}`;
-      fpCount.set(fp, (fpCount.get(fp) || 0) + 1);
-    }
+    const daysApartISO = (a: string, b: string): number => {
+      const ta = Date.parse(`${(a || '').slice(0, 10)}T12:00:00Z`);
+      const tb = Date.parse(`${(b || '').slice(0, 10)}T12:00:00Z`);
+      if (!Number.isFinite(ta) || !Number.isFinite(tb)) return 999;
+      return Math.round(Math.abs(ta - tb) / 86_400_000);
+    };
 
     const twoMonthsBeforeCycle = addMonthsToCompetencia(importCompetencia, -2);
-
+    const normalizedMerchants = new Map<string, string>();
     for (const item of importSummary.debitItems) {
+      normalizedMerchants.set(item.tempId, normalizeMerchantNameForDuplicity(item.description));
+    }
+
+    for (let i = 0; i < importSummary.debitItems.length; i += 1) {
+      const item = importSummary.debitItems[i];
       const reasons: string[] = [];
       const itemAbs = Math.abs(item.installmentAmount);
+      const itemMerchant = normalizedMerchants.get(item.tempId) || '';
 
-      if (Math.abs(itemAbs - absDiff) <= 0.02) {
-        reasons.push('Valor = delta');
-      } else if (absDiff >= 5 && Math.abs(itemAbs - absDiff) <= Math.max(2, absDiff * 0.12)) {
-        reasons.push('Próximo ao delta');
+      // 1. Real duplicate check: date (±1 day) + value (±R$ 0,01) + same k/N + normalized merchant name
+      let hasStrictPeerDuplicate = item.duplicateReason === 'exact';
+      if (!hasStrictPeerDuplicate) {
+        for (let j = 0; j < importSummary.debitItems.length; j += 1) {
+          if (i === j) continue;
+          const peer = importSummary.debitItems[j];
+          const peerMerchant = normalizedMerchants.get(peer.tempId) || '';
+          const sameName = itemMerchant.length > 0 && itemMerchant === peerMerchant;
+          const sameAmount = Math.abs(itemAbs - Math.abs(peer.installmentAmount)) <= 0.01;
+          const sameInstallment =
+            item.currentInstallment === peer.currentInstallment &&
+            item.totalInstallments === peer.totalInstallments;
+          const closeDate = daysApartISO(item.purchaseDate, peer.purchaseDate) <= 1;
+          if (sameName && sameAmount && sameInstallment && closeDate) {
+            hasStrictPeerDuplicate = true;
+            break;
+          }
+        }
+      }
+      if (hasStrictPeerDuplicate) {
+        reasons.push('Mesma data + valor + nome');
       }
 
-      const fp = `${item.normalizedDescription}|${itemAbs.toFixed(2)}|${item.purchaseDate}`;
-      if (item.isDuplicate || (fpCount.get(fp) || 0) > 1) {
-        reasons.push('Duplicidade provável');
-      }
-
+      // 2. Out-of-cycle installment check
       const purchaseYM = (item.purchaseDate || '').slice(0, 7);
       const invalidInstallment =
         item.currentInstallment < 1 || item.currentInstallment > item.totalInstallments;
@@ -1283,7 +1439,12 @@ export function FaturasCartoesTab({
         /^\d{4}-\d{2}$/.test(purchaseYM) &&
         purchaseYM < twoMonthsBeforeCycle;
       if (invalidInstallment || dateAfterCycle || singleOldDate) {
-        reasons.push('Data/parcela fora do ciclo');
+        reasons.push('Parcela k/N fora do ciclo');
+      }
+
+      // 3. Exact match with residual delta
+      if (hasDiff && Math.abs(itemAbs - absDiff) <= 0.01) {
+        reasons.push('Valor exato do delta');
       }
 
       if (reasons.length > 0) {
@@ -1292,9 +1453,11 @@ export function FaturasCartoesTab({
     }
 
     const creditsMatchHint =
+      hasDiff &&
       importSummary.creditsAndDiscountsTotal > 0 &&
       Math.abs(importSummary.creditsAndDiscountsTotal - absDiff) <= 0.05;
     const saldoAnteriorMatchHint =
+      hasDiff &&
       importSummary.saldoAnteriorTotal > 0 &&
       Math.abs(importSummary.saldoAnteriorTotal - absDiff) <= 0.05;
 
@@ -1303,13 +1466,14 @@ export function FaturasCartoesTab({
       absDiff,
       suspectReasonsByTempId,
       suspectCount: suspectReasonsByTempId.size,
+      doubleReadCount: importSummary.doubleReadDiscountItems.length,
       creditsMatchHint,
       saldoAnteriorMatchHint,
     };
   }, [importSummary, importCompetencia]);
 
   const visiblePreviewDebitItems = useMemo(() => {
-    if (!importFilterSuspectsOnly || !importDiagnostics.hasDiff) {
+    if (!importFilterSuspectsOnly) {
       return importSummary.debitItems;
     }
     return importSummary.debitItems.filter((item) =>
@@ -1900,11 +2064,19 @@ export function FaturasCartoesTab({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 border-b border-[#E2E8F0] dark:border-[#243044] px-5 py-3.5 bg-white dark:bg-[#141B29]">
                       <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3">
                         <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                          Total Calculado ({importSummary.selectedDebitsCount} débito(s))
+                          {importSummary.recognizedDiscountsTotal > 0
+                            ? `Total Líquido (${importSummary.selectedDebitsCount} débito(s))`
+                            : `Total Calculado (${importSummary.selectedDebitsCount} débito(s))`}
                         </p>
                         <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-0.5">
-                          {formatMoney(importSummary.selectedDebitsTotal, hideValues)}
+                          {formatMoney(importSummary.netCalculatedAfterDiscounts, hideValues)}
                         </p>
+                        {importSummary.recognizedDiscountsTotal > 0 && (
+                          <p className="text-[10px] text-[#047857] dark:text-[#34D399] font-semibold mt-0.5">
+                            Compras {formatMoney(importSummary.selectedDebitsTotal, hideValues)} − Descontos reconhecidos{' '}
+                            {formatMoney(importSummary.recognizedDiscountsTotal, hideValues)}
+                          </p>
+                        )}
                       </div>
                       <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3">
                         <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
@@ -1929,7 +2101,7 @@ export function FaturasCartoesTab({
                         }`}
                       >
                         <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8]">
-                          Diferença de Conferência (Resumo × Lançamentos)
+                          Delta residual após descontos conhecidos
                         </p>
                         <p
                           className={`text-lg font-extrabold num-value mt-0.5 ${
@@ -1944,13 +2116,66 @@ export function FaturasCartoesTab({
                             ? '—'
                             : Math.abs(importSummary.pdfDiff) <= 0.01
                               ? 'R$ 0,00 · Bate'
-                              : `${importSummary.pdfDiff > 0 ? '+' : ''}${formatMoney(importSummary.pdfDiff, hideValues)}`}
+                              : `${importSummary.pdfDiff > 0 ? '+' : '− '}${formatMoney(Math.abs(importSummary.pdfDiff), hideValues)}`}
                         </p>
                       </div>
                     </div>
 
-                    {/* Divergence Diagnostics / Adjustment Composer / Manual-Match Warnings */}
+                    {/* Separate Future Installments Counter (Strictly Outside Active Cycle Total) */}
+                    {importSummary.futureProjectedCount > 0 && (
+                      <div className="px-5 py-2 border-b border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC]/80 dark:bg-[#0B0F17]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                          <CalendarClock className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA]" />
+                          <span>
+                            Parcelas futuras projetadas (fora do total do ciclo):{' '}
+                            <strong>{importSummary.futureProjectedCount} parcela(s)</strong> ·{' '}
+                            <strong className="num-value">
+                              {formatMoney(importSummary.futureProjectedTotalBRL, hideValues)}
+                            </strong>
+                          </span>
+                        </span>
+                        {importSummary.futureProjectedCycles.length > 0 && (
+                          <span className="font-mono text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                            Ciclos: {importSummary.futureProjectedCycles.join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Divergence Diagnostics / Mandatory Backup Gate / Adjustment Composer / Manual-Match Warnings */}
                     <div className="px-5 pt-3 space-y-2">
+                      {pendingTotalChangeAction && (
+                        <div className="rounded-xl border border-[#0057B8]/40 bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 px-3.5 py-2.5 text-xs text-[#1E3A8A] dark:text-[#BFDBFE] flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#0057B8] dark:text-[#60A5FA]" />
+                            <div>
+                              <p className="font-bold">
+                                Snapshot obrigatório na pasta Backups antes de alterar o total
+                              </p>
+                              <p className="text-[11px] mt-0.5">
+                                Ação pendente: <strong>{pendingTotalChangeAction.label}</strong>. Salve o snapshot de segurança em <strong>Backups</strong> para prosseguir.
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleCapturePreviewBackupAndProceed}
+                              className="px-3 py-1.5 rounded-lg bg-[#0057B8] hover:bg-[#004694] text-white text-[11px] font-bold"
+                            >
+                              Salvar Snapshot (Backups) e aplicar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingTotalChangeAction(null)}
+                              className="px-2.5 py-1.5 rounded-lg border border-[#93C5FD] dark:border-[#3B82F6]/40 text-[11px] font-semibold"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {importDiagnostics.hasDiff && importSummary.pdfDiff !== null && (
                         <div className="rounded-xl border border-[#B45309]/40 bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1958,15 +2183,16 @@ export function FaturasCartoesTab({
                               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                               <div>
                                 <p className="font-bold">
-                                  Possível origem da diferença ({importSummary.pdfDiff > 0 ? '+' : '−'}{' '}
+                                  Delta residual após descontos conhecidos (
+                                  {importSummary.pdfDiff > 0 ? '+' : '− '}
                                   {formatMoney(importDiagnostics.absDiff, hideValues)}):
                                 </p>
                                 <p className="text-[11px] mt-0.5">
                                   {importSummary.pdfDiff > 0
-                                    ? 'A soma dos Lançamentos está acima do Total Impresso — revise duplicidades, itens fora do ciclo ou lance um ajuste/abatimento.'
-                                    : 'A soma dos Lançamentos está abaixo do Total Impresso — encargos/juros/IOF ou item ausente podem explicar a diferença.'}
+                                    ? 'O total líquido calculado está acima do Total Impresso — revise duplicidades reais, parcelas fora do ciclo ou lance um abatimento (−).'
+                                    : 'O total líquido calculado está abaixo do Total Impresso — encargos/juros/IOF ou item ausente podem explicar o delta residual (+).'}
                                   {importDiagnostics.creditsMatchHint
-                                    ? ` Dica: Créditos/Descontos separados (${formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}) batem com o delta.`
+                                    ? ` Dica: Créditos/estornos separados (${formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}) batem com o delta.`
                                     : ''}
                                   {importDiagnostics.saldoAnteriorMatchHint
                                     ? ` Dica: Saldo Anterior separado (${formatMoney(importSummary.saldoAnteriorTotal, hideValues)}) bate com o delta.`
@@ -1986,7 +2212,7 @@ export function FaturasCartoesTab({
                               >
                                 <Search className="w-3.5 h-3.5" />
                                 <span>
-                                  Suspeitos / Delta ({importDiagnostics.suspectCount})
+                                  Suspeitos / Duplicidades ({importDiagnostics.suspectCount})
                                 </span>
                               </button>
                               <button
@@ -1994,9 +2220,9 @@ export function FaturasCartoesTab({
                                 onClick={handleOpenAdjustmentComposer}
                                 className="inline-flex items-center gap-1 rounded-lg bg-[#B45309] text-white px-2.5 py-1.5 text-[11px] font-bold hover:bg-[#92400E]"
                               >
-                                <Plus className="w-3.5 h-3.5" />
                                 <span>
                                   + Adicionar Ajuste / Encargos (
+                                  {importSummary.pdfDiff > 0 ? '− ' : '+ '}
                                   {formatMoney(importDiagnostics.absDiff, hideValues)})
                                 </span>
                               </button>
@@ -2017,7 +2243,7 @@ export function FaturasCartoesTab({
                                   value={adjDescription}
                                   onChange={(e) => setAdjDescription(e.target.value)}
                                   className="w-full min-h-[34px] px-2.5 rounded-lg border border-[#B45309]/40 bg-white dark:bg-[#141B29] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
-                                  placeholder="Ex.: Ajuste/Encargos Fatura"
+                                  placeholder="Ex.: Ajuste/Abatimento ou Encargos Fatura"
                                 />
                               </div>
                               <div className="sm:col-span-3">
@@ -2094,13 +2320,32 @@ export function FaturasCartoesTab({
                               Possível match manual: {importSummary.manualMatchCount}
                             </span>
                           )}
-                          {importFilterSuspectsOnly && importDiagnostics.hasDiff && (
+                          {importDiagnostics.suspectCount > 0 && !importDiagnostics.hasDiff && (
+                            <button
+                              type="button"
+                              onClick={() => setImportFilterSuspectsOnly((v) => !v)}
+                              className={`px-2 py-0.5 rounded-md font-bold text-[11px] border ${
+                                importFilterSuspectsOnly
+                                  ? 'bg-[#0F172A] text-white border-transparent dark:bg-[#F8FAFC] dark:text-[#0F172A]'
+                                  : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] border-[#B45309]/30'
+                              }`}
+                            >
+                              Suspeitos / Duplicidades ({importDiagnostics.suspectCount})
+                            </button>
+                          )}
+                          {previewBackupDoneAt && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] font-semibold text-[11px]">
+                              <ShieldCheck className="w-3 h-3" />
+                              <span>Backup salvo ({previewBackupDoneAt})</span>
+                            </span>
+                          )}
+                          {importFilterSuspectsOnly && (
                             <button
                               type="button"
                               onClick={() => setImportFilterSuspectsOnly(false)}
                               className="px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] font-bold text-[11px] hover:underline"
                             >
-                              Filtro: Suspeitos / Delta · Mostrar todos ({importSummary.debitItems.length})
+                              Filtro: Suspeitos / Duplicidades · Mostrar todos ({importSummary.debitItems.length})
                             </button>
                           )}
                         </div>
@@ -2121,7 +2366,7 @@ export function FaturasCartoesTab({
                       <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl overflow-hidden">
                         {visiblePreviewDebitItems.length === 0 && (
                           <div className="px-4 py-6 text-center text-xs text-[#64748B] dark:text-[#94A3B8] space-y-2">
-                            <p>Nenhuma linha sinalizada no filtro Suspeitos / Delta.</p>
+                            <p>Nenhuma linha sinalizada no filtro Suspeitos / Duplicidades.</p>
                             <button
                               type="button"
                               onClick={() => setImportFilterSuspectsOnly(false)}
@@ -2158,22 +2403,32 @@ export function FaturasCartoesTab({
                                     type="checkbox"
                                     className="mt-0.5 accent-[#0057B8]"
                                     checked={item.selected}
-                                    onChange={(e) =>
-                                      setParsedItems((prev) =>
-                                        prev.map((p) =>
-                                          p.tempId === item.tempId
-                                            ? {
-                                                ...p,
-                                                selected: e.target.checked,
-                                                forceImportDuplicate:
-                                                  p.isDuplicate && e.target.checked
-                                                    ? true
-                                                    : p.forceImportDuplicate,
-                                              }
-                                            : p
-                                        )
-                                      )
-                                    }
+                                    onChange={(e) => {
+                                      const nextChecked = e.target.checked;
+                                      const applyToggle = () =>
+                                        setParsedItems((prev) =>
+                                          prev.map((p) =>
+                                            p.tempId === item.tempId
+                                              ? {
+                                                  ...p,
+                                                  selected: nextChecked,
+                                                  forceImportDuplicate:
+                                                    p.isDuplicate && nextChecked
+                                                      ? true
+                                                      : p.forceImportDuplicate,
+                                                }
+                                              : p
+                                          )
+                                        );
+                                      if (!nextChecked && item.selected) {
+                                        runWithPreviewBackupGate(
+                                          `Desmarcar "${item.description}"`,
+                                          applyToggle
+                                        );
+                                      } else {
+                                        applyToggle();
+                                      }
+                                    }}
                                   />
                                   <div className="min-w-0">
                                     <div className="flex flex-wrap items-center gap-1.5">
@@ -2483,31 +2738,85 @@ export function FaturasCartoesTab({
                         })}
                       </div>
 
-                      {/* Explicitly Separated Non-Purchase Items */}
+                      {/* Explicitly Separated Non-Purchase Items (with Compensados collapse & PDF double-read tag) */}
                       {importSummary.separatedItems.length > 0 && (
                         <div className="space-y-1.5">
                           <p className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
                             Separados automaticamente fora da soma de compras (
-                            {importSummary.separatedItems.length})
+                            {importSummary.remainingSeparatedItems.length +
+                              (importSummary.compensatedSaldoPagamento ? 1 : 0)}
+                            )
                           </p>
                           <div className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-dashed border-[#CBD5E1] dark:border-[#334155] rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17]/70">
-                            {importSummary.separatedItems.map((item) => (
+                            {importSummary.compensatedSaldoPagamento && (
+                              <div className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                                      Saldo Anterior + Pagamento de Fatura
+                                    </p>
+                                    <span className="px-1.5 py-0.5 rounded bg-[#E2E8F0] dark:bg-[#1E293B] text-[#334155] dark:text-[#CBD5E1] text-[10px] font-bold">
+                                      Compensados
+                                    </span>
+                                  </div>
+                                  <p className="text-[10px] mt-0.5">
+                                    {importSummary.compensatedSaldoPagamento.saldoLabel} e{' '}
+                                    {importSummary.compensatedSaldoPagamento.pagtoLabel} se anulam
+                                    exatamente (
+                                    {formatMoney(
+                                      importSummary.compensatedSaldoPagamento.amount,
+                                      hideValues
+                                    )}{' '}
+                                    cada · efeito líquido R$ 0,00)
+                                  </p>
+                                </div>
+                                <span className="font-bold num-value shrink-0 text-[#64748B] dark:text-[#94A3B8]">
+                                  R$ 0,00
+                                </span>
+                              </div>
+                            )}
+                            {importSummary.remainingSeparatedItems.map((item) => (
                               <div
                                 key={item.tempId}
                                 className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]"
                               >
                                 <div className="min-w-0">
-                                  <p className="font-semibold truncate">{item.description}</p>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <p className="font-semibold truncate">{item.description}</p>
+                                    {item.possiblePdfDoubleRead && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
+                                        Possível dupla leitura do PDF
+                                      </span>
+                                    )}
+                                    {item.category === 'desconto' && !item.possiblePdfDoubleRead && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] text-[10px] font-bold">
+                                        Abatimento reconhecido
+                                      </span>
+                                    )}
+                                  </div>
                                   <p className="text-[10px]">
                                     {formatISOToBR(item.purchaseDate)} ·{' '}
                                     {item.category === 'saldo_anterior'
                                       ? 'Saldo Anterior/Pendente'
                                       : item.category === 'desconto'
-                                        ? 'Desconto'
+                                        ? 'Desconto / Abatimento'
                                         : 'Crédito / Pagamento / Estorno'}
                                   </p>
                                 </div>
-                                <span className="font-bold num-value shrink-0">
+                                <span
+                                  className={`font-bold num-value shrink-0 ${
+                                    item.possiblePdfDoubleRead
+                                      ? 'line-through text-[#94A3B8]'
+                                      : item.category === 'desconto' ||
+                                          item.category === 'credito_pagamento'
+                                        ? 'text-[#047857] dark:text-[#10B981]'
+                                        : ''
+                                  }`}
+                                >
+                                  {item.category === 'desconto' ||
+                                  item.category === 'credito_pagamento'
+                                    ? '− '
+                                    : ''}
                                   {formatMoney(item.installmentAmount, hideValues)}
                                 </span>
                               </div>
@@ -2519,12 +2828,20 @@ export function FaturasCartoesTab({
 
                     {/* Modal Footer */}
                     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0F172A] px-5 py-3.5">
-                      <div className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                        {importSummary.creditsAndDiscountsTotal > 0 && (
-                          <span className="mr-3">
-                            Créditos/Desc.:{' '}
+                      <div className="text-xs text-[#475569] dark:text-[#94A3B8] flex flex-wrap items-center gap-3">
+                        {importSummary.recognizedDiscountsTotal > 0 && (
+                          <span>
+                            Descontos reconhecidos:{' '}
                             <strong className="num-value text-[#047857] dark:text-[#10B981]">
-                              {formatMoney(importSummary.creditsAndDiscountsTotal, hideValues)}
+                              − {formatMoney(importSummary.recognizedDiscountsTotal, hideValues)}
+                            </strong>
+                          </span>
+                        )}
+                        {importSummary.compensatedSaldoPagamento && (
+                          <span>
+                            Saldo + Pagto:{' '}
+                            <strong className="text-[#475569] dark:text-[#CBD5E1]">
+                              Compensados
                             </strong>
                           </span>
                         )}
