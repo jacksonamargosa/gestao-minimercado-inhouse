@@ -81,16 +81,20 @@ export function isDebitInvoiceCategory(cat: InvoiceItemCategory): boolean {
  */
 const GLOBAL_DISCARD_PATTERNS = [
   /parcele\s+f[aá]cil/i,
-  /parcelamento\s+da\s+fatura/i,
+  /parcelamento\s+d[ae]\s+fatura/i,
+  /parcelar\s+(?:sua\s+)?fatura/i,
+  /simula[çc][ãa]o\s+de\s+parcelamento/i,
   /op[çc][õo]es\s+de\s+parcelamento/i,
   /entrada\s*\+\s*\d+x/i,
+  /\b1\s*\+\s*(?:[2-9]|1[0-2])\b/,
   /custo\s+efetivo\s+total|\bcet\b/i,
-  /juros\s+rotativos?/i,
-  /cr[eé]dito\s+rotativo/i,
-  /juros\s+de\s+mora/i,
-  /multa\s+por\s+atraso/i,
   /taxa\s+de\s+juros/i,
   /encargos\s+contratuais/i,
+  /(?:juros\s+rotativos?|cr[eé]dito\s+rotativo|juros\s+de\s+mora|multa\s+por\s+atraso).*(?:%|a\.m\.|a\.a\.)/i,
+  /pontos?\s+loop/i,
+  /inter\s+loop/i,
+  /saldo\s+de\s+pontos/i,
+  /pontos\s+(?:acumulados|a\s+expirar|expirando|ganhos)/i,
   /ficha\s+de\s+compensa[çc][ãa]o/i,
   /autentica[çc][ãa]o\s+mec[âa]nica/i,
   /recibo\s+do\s+pagador/i,
@@ -108,8 +112,12 @@ const GLOBAL_DISCARD_PATTERNS = [
   /pagamento\s+m[ií]nimo/i,
   /m[ií]nimo\s+para\s+pagamento/i,
   /saldos?\s+futuros?/i,
+  /saldo\s+total\s+de\s+compras?\s+parceladas?/i,
+  /saldo\s+em\s+aberto\s+total/i,
   /compras?\s+parceladas?\s+a\s+vencer/i,
-  /limite\s+(?:total|dispon[ií]vel|de\s+cr[eé]dito|de\s+saque|utilizado)/i,
+  /limite\s+(?:total|dispon[ií]vel|de\s+cr[eé]dito|de\s+saque|utilizado|por\s+produto|emergencial|parcelado|de\s+compras?)/i,
+  /meus\s+limites/i,
+  /cr[eé]dito\s+dispon[ií]vel/i,
   /resumo\s+da\s+fatura/i,
   /total\s+dos?\s+lan[çc]amentos?/i,
   /total\s+de\s+despesas?/i,
@@ -210,9 +218,16 @@ const TOTAL_FATURA_FORBIDDEN_CONTEXT =
   /saldo\s+(?:da\s+fatura\s+)?anterior|fatura\s+anterior|m[eê]s\s+anterior|pagamento\s+m[ií]nimo|m[ií]nimo\s+para\s+pagamento|saldos?\s+futuros?|parcelas?\s+a\s+vencer|compras?\s+parceladas?\s+a\s+vencer|limite\s+(?:total|dispon[ií]vel|utilizado)/i;
 
 const SALDO_ANTERIOR_SUMMARY_PATTERNS: RegExp[] = [
+  /valor\s+pendente\s+do\s+m[eê]s\s+anterior/i,
+  /saldo\s+pendente\s+do\s+m[eê]s\s+anterior/i,
   /saldo\s+(?:da\s+fatura\s+)?anterior/i,
   /saldo\s+pendente\s+anterior/i,
   /total\s+da\s+fatura\s+anterior/i,
+];
+
+const INTER_PENDING_PREVIOUS_PATTERNS: RegExp[] = [
+  /valor\s+pendente\s+do\s+m[eê]s\s+anterior/i,
+  /saldo\s+pendente\s+do\s+m[eê]s\s+anterior/i,
 ];
 
 const CREDITOS_PAGAMENTOS_SUMMARY_PATTERNS: RegExp[] = [
@@ -236,9 +251,17 @@ const DEBITOS_ATUAIS_SUMMARY_PATTERNS: RegExp[] = [
 
 const SALDOS_FUTUROS_SUMMARY_PATTERNS: RegExp[] = [
   /saldos?\s+futuros?/i,
+  /saldo\s+total\s+de\s+compras?\s+parceladas?/i,
+  /saldo\s+em\s+aberto\s+total/i,
   /compras?\s+parceladas?\s+a\s+vencer/i,
   /total\s+(?:de\s+)?(?:parcelas|compras\s+parceladas)\s+a\s+vencer/i,
   /parcelas?\s+futuras?\s+a\s+vencer/i,
+  /total\s+pr[oó]xima\s+fatura/i,
+];
+
+const INTER_PARCELAMENTO_SALDO_PATTERNS: RegExp[] = [
+  /saldo\s+total\s+de\s+compras?\s+parceladas?/i,
+  /saldo\s+em\s+aberto\s+total/i,
 ];
 
 function extractFirstAmountFromText(text: string): {
@@ -342,13 +365,57 @@ export function extractInvoiceSummaryBlock(
     SALDOS_FUTUROS_SUMMARY_PATTERNS,
     { requireNonNegative: true }
   );
+  const interPendingPreviousFromLines = extractAmountAfterLabelInLines(
+    lines,
+    INTER_PENDING_PREVIOUS_PATTERNS,
+    { requireNonNegative: true }
+  );
+  const interParcelamentoSaldoFromLines = extractAmountAfterLabelInLines(
+    lines,
+    INTER_PARCELAMENTO_SALDO_PATTERNS,
+    { requireNonNegative: true }
+  );
+
+  const hasResumoXlsxTotal =
+    resumoSheetSummary?.totalFaturaAtual !== null &&
+    resumoSheetSummary?.totalFaturaAtual !== undefined;
+  const resolvedTotalFaturaAtual =
+    resumoSheetSummary?.totalFaturaAtual ?? totalFaturaAtualFromLines ?? null;
+
+  const totalSource: InvoiceSummaryBlock['totalSource'] = hasResumoXlsxTotal
+    ? 'resumo_xlsx'
+    : totalFaturaAtualFromLines !== null
+      ? 'pdf_total_fatura'
+      : 'calculado_linhas';
+
+  const totalSourceLabel =
+    totalSource === 'resumo_xlsx'
+      ? 'Aba Resumo (XLSX)'
+      : totalSource === 'pdf_total_fatura'
+        ? 'Total da Fatura Atual (PDF/Texto)'
+        : 'Soma literal das linhas (sem total impresso)';
+
+  const resolvedSaldoAnterior =
+    resumoSheetSummary?.saldoAnterior ?? saldoAnteriorFromLines ?? interPendingPreviousFromLines ?? null;
+  const resolvedCreditosPagamentos =
+    resumoSheetSummary?.creditosPagamentos ?? creditosPagamentosFromLines ?? null;
 
   return {
-    saldoAnterior: resumoSheetSummary?.saldoAnterior ?? saldoAnteriorFromLines ?? null,
-    creditosPagamentos: resumoSheetSummary?.creditosPagamentos ?? creditosPagamentosFromLines ?? null,
+    saldoAnterior: resolvedSaldoAnterior,
+    creditosPagamentos: resolvedCreditosPagamentos,
     debitosAtuais: resumoSheetSummary?.debitosAtuais ?? debitosAtuaisFromLines ?? null,
-    totalFaturaAtual: resumoSheetSummary?.totalFaturaAtual ?? totalFaturaAtualFromLines ?? null,
-    saldosFuturosBRL: resumoSheetSummary?.saldosFuturosBRL ?? saldosFuturosFromLines ?? null,
+    totalFaturaAtual: resolvedTotalFaturaAtual,
+    saldosFuturosBRL:
+      resumoSheetSummary?.saldosFuturosBRL ??
+      saldosFuturosFromLines ??
+      interParcelamentoSaldoFromLines ??
+      null,
+    totalSource,
+    totalSourceLabel,
+    interPendingPreviousBRL:
+      resumoSheetSummary?.interPendingPreviousBRL ?? interPendingPreviousFromLines ?? null,
+    interParcelamentoSaldoBRL:
+      resumoSheetSummary?.interParcelamentoSaldoBRL ?? interParcelamentoSaldoFromLines ?? null,
   };
 }
 
@@ -359,10 +426,11 @@ function extractStatementTotalBRL(lines: string[]): number | null {
 function extractAmountFromLine(line: string): {
   amount: number;
   isNegative: boolean;
+  hasPlusPrefix: boolean;
   matchedToken: string;
 } | null {
   const amountRegex =
-    /((?:[-−–]\s*)?(?:R\$\s*)?(?:[-−–]\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?:\s*[-−–C])?)/g;
+    /((?:[+\-−–]\s*)?(?:R\$\s*)?(?:[+\-−–]\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?:\s*[-−–C])?)/g;
   const matches = Array.from(line.matchAll(amountRegex));
   if (matches.length > 0) {
     const last = matches[matches.length - 1][1];
@@ -371,23 +439,27 @@ function extractAmountFromLine(line: string): {
       /^[-−–]/.test(trimmed) ||
       /R\$\s*[-−–]/.test(last) ||
       /[-−–C]\s*$/i.test(trimmed);
-    const cleanNumeric = last.replace(/[R$\sC\-−–]/gi, '');
+    const hasPlusPrefix =
+      !isNegative && (/^\+/.test(trimmed) || /R\$\s*\+/.test(last));
+    const cleanNumeric = last.replace(/[R$\sC+\-−–]/gi, '');
     const parsed = parseBRL(cleanNumeric);
     if (Number.isFinite(parsed) && parsed > 0) {
-      return { amount: parsed, isNegative, matchedToken: last };
+      return { amount: parsed, isNegative, hasPlusPrefix, matchedToken: last };
     }
   }
 
-  const dotRegex = /([-−–]?\d+\.\d{2}[-−–]?)(?:\s*$|[;\t,])/;
+  const dotRegex = /([+\-−–]?\d+\.\d{2}[-−–]?)(?:\s*$|[;\t,])/;
   const dotMatch = dotRegex.exec(line);
   if (dotMatch) {
     const rawToken = dotMatch[1];
     const isNegDot = /^[-−–]/.test(rawToken) || /[-−–]$/.test(rawToken);
-    const rawNum = Number.parseFloat(rawToken.replace(/[-−–]/g, ''));
+    const hasPlusDot = !isNegDot && /^\+/.test(rawToken);
+    const rawNum = Number.parseFloat(rawToken.replace(/[+\-−–]/g, ''));
     if (Number.isFinite(rawNum) && rawNum > 0) {
       return {
         amount: Math.abs(rawNum),
         isNegative: isNegDot,
+        hasPlusPrefix: hasPlusDot,
         matchedToken: rawToken,
       };
     }
@@ -556,18 +628,37 @@ function cleanDescriptionText(raw: string): string {
     .trim();
 }
 
+function isPartialPaymentLine(description: string, hasPlusPrefix?: boolean): boolean {
+  const norm = stripAccents(description || '').toLowerCase();
+  if (
+    /deb\s*aut\s*parcial|debito\s+automatico\s+parcial|pagamento\s+parcial|pgto\s+parcial/i.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+  if (
+    hasPlusPrefix &&
+    /deb\s*aut|pagamento|pgto|credito|abatimento|estorno|cashback|desconto/i.test(norm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function classifyStatementLine(
   description: string,
   isNegative: boolean,
   _cardName: ImportCardName,
-  explicitType?: string
+  explicitType?: string,
+  hasPlusPrefix?: boolean
 ): InvoiceItemCategory {
   const norm = stripAccents(description).toLowerCase();
   const normType = stripAccents(explicitType || '').toLowerCase();
 
   // Explicit structured Tipo column priority (XLSX / CSV)
   if (normType) {
-    if (/saldo[_\s-]*anterior|saldo[_\s-]*pendente|fatura[_\s-]*anterior/.test(normType)) {
+    if (/saldo[_\s-]*anterior|saldo[_\s-]*pendente|valor[_\s-]*pendente|fatura[_\s-]*anterior/.test(normType)) {
       return 'saldo_anterior';
     }
     if (/desconto/.test(normType)) {
@@ -579,14 +670,14 @@ function classifyStatementLine(
     if (/anuidade/.test(normType)) {
       return 'tarifa_anuidade';
     }
-    if (/encargo|tarifa|iof|juros/.test(normType)) {
+    if (/encargo|tarifa|iof|juros|rotativo/.test(normType)) {
       return 'encargo';
     }
   }
 
-  // Saldo Anterior / Pendente (ALWAYS separated outside month purchase sum)
+  // Saldo Anterior / Valor pendente do mês anterior (ALWAYS separated outside month purchase sum)
   if (
-    /saldo\s+anterior|saldo\s+pendente|fatura\s+anterior|saldo\s+restante|saldo\s+em\s+aberto/i.test(
+    /valor\s+pendente\s+do\s+m[eê]s\s+anterior|saldo\s+pendente\s+do\s+m[eê]s\s+anterior|saldo\s+anterior|saldo\s+pendente|fatura\s+anterior|saldo\s+restante|saldo\s+em\s+aberto/i.test(
       norm
     )
   ) {
@@ -598,9 +689,10 @@ function classifyStatementLine(
     return 'desconto';
   }
 
-  // Credits / Payments / Refunds (separated outside month purchase sum)
+  // Partial payments with "+" prefix (e.g. Banco Inter "DEB AUT PARCIAL +R$ 32,69") or Credits / Payments / Refunds
   if (
-    /pagamento\s+on\s*line|pagamento\s+(de\s+)?fatura|pagto\s+fatura|estorno|cr[eé]dito\s+em\s+fatura|cashback|pgto\s+debito|pagamento\s+recebido/i.test(
+    isPartialPaymentLine(description, hasPlusPrefix) ||
+    /pagamento\s+on\s*line|pagamento\s+(de\s+)?fatura|pagto\s+fatura|estorno|cr[eé]dito\s+em\s+fatura|cashback|pgto\s+debito|pagamento\s+recebido|deb\s*aut\s*fatura/i.test(
       norm
     ) ||
     isNegative
@@ -613,8 +705,8 @@ function classifyStatementLine(
     return 'tarifa_anuidade';
   }
 
-  // Encargos / IOF — DEBIT checked by default!
-  if (/\biof\b|rev\s+juros\s+projetados|juros\s+projetados|juros\s+rotativo|encargos|multa/i.test(norm)) {
+  // Encargos / IOF / Rotativo — DEBIT checked by default (outside Compras de Reposição)!
+  if (/\biof\b|rotativo|rev\s+juros\s+projetados|juros\s+projetados|juros\s+rotativo|juros\s+de\s+mora|encargos|multa/i.test(norm)) {
     return 'encargo';
   }
 
@@ -664,12 +756,17 @@ function isInterSectionStop(line: string): boolean {
   const norm = stripAccents(line).toUpperCase();
   return (
     /PARCELE\s+FACIL/.test(norm) ||
-    /PARCELAMENTO\s+DA\s+FATURA/.test(norm) ||
+    /PARCELAMENTO\s+D[AE]\s+FATURA/.test(norm) ||
+    /SIMULACAO\s+DE\s+PARCELAMENTO/.test(norm) ||
+    /OPCOES\s+DE\s+PARCELAMENTO/.test(norm) ||
+    /PONTOS?\s+LOOP/.test(norm) ||
+    /INTER\s+LOOP/.test(norm) ||
     /FICHA\s+DE\s+COMPENSACAO/.test(norm) ||
     /ENCARGOS\s+CONTRATUAIS/.test(norm) ||
     /TAXAS\s+E\s+ENCARGOS/.test(norm) ||
     /INFORMACOES\s+LEGAIS/.test(norm) ||
-    /DEMONSTRATIVO\s+DE\s+LIMITES/.test(norm)
+    /DEMONSTRATIVO\s+DE\s+LIMITES/.test(norm) ||
+    /LIMITES?\s+POR\s+PRODUTO/.test(norm)
   );
 }
 
@@ -694,6 +791,7 @@ function parseSingleTransactionLine(
   dueDate?: string;
   amount: number;
   isNegative: boolean;
+  isPartialPaymentCredit?: boolean;
   currentInstallment: number;
   totalInstallments: number;
   category: InvoiceItemCategory;
@@ -705,7 +803,7 @@ function parseSingleTransactionLine(
   const dateInfo = extractDateFromLine(line, competencia, cardName);
 
   const looksLikeNonDatedFeeOrSpecial =
-    /anuidade|pagamento\s+(?:de\s+fatura|on\s*line)|desconto|\bsaldo\s+(?:anterior|pendente|restante)\b|fatura\s+anterior|\biof\b|rev\s+juros/i.test(
+    /anuidade|pagamento\s+(?:de\s+fatura|on\s*line|parcial)|deb\s*aut\s*parcial|desconto|\b(?:saldo|valor)\s+(?:anterior|pendente(?:\s+do\s+m[eê]s\s+anterior)?|restante)\b|fatura\s+anterior|\biof\b|rotativo|rev\s+juros|encargos/i.test(
       line
     );
   if (!dateInfo.hasExplicitDate && !looksLikeNonDatedFeeOrSpecial) {
@@ -734,7 +832,14 @@ function parseSingleTransactionLine(
 
   if (/^[\d.,\s/%-]+$/.test(description)) return null;
 
-  const category = classifyStatementLine(description, amountInfo.isNegative, cardName);
+  const partialCredit = isPartialPaymentLine(description, amountInfo.hasPlusPrefix);
+  const category = classifyStatementLine(
+    description,
+    amountInfo.isNegative,
+    cardName,
+    undefined,
+    amountInfo.hasPlusPrefix
+  );
   const normalizedDescription = normalizeDescriptionForKey(description);
   const inlineMask = extractInterCardMask(line) || currentCardMask;
 
@@ -745,6 +850,7 @@ function parseSingleTransactionLine(
     purchaseDate: dateInfo.iso,
     amount: Number(amountInfo.amount.toFixed(2)),
     isNegative: amountInfo.isNegative,
+    isPartialPaymentCredit: partialCredit || undefined,
     currentInstallment: inst.current,
     totalInstallments: inst.total,
     category,
@@ -816,6 +922,7 @@ interface StructuredRowCandidate {
   dueDate?: string;
   amount: number;
   isNegative: boolean;
+  isPartialPaymentCredit?: boolean;
   currentInstallment: number;
   totalInstallments: number;
   category: InvoiceItemCategory;
@@ -912,7 +1019,8 @@ function tryParseStructuredRows(
 
     const isNegative =
       /^[-−–]/.test(rawVal) || /R\$\s*[-−–]/.test(rawVal) || /[-−–C]\s*$/i.test(rawVal);
-    const parsedNum = parseBRL(rawVal.replace(/[C\-−–]/gi, ''));
+    const hasPlusPrefix = !isNegative && (/^\+/.test(rawVal) || /R\$\s*\+/.test(rawVal));
+    const parsedNum = parseBRL(rawVal.replace(/[C+\-−–]/gi, ''));
     if (!Number.isFinite(parsedNum) || parsedNum <= 0) {
       discardedCount += 1;
       continue;
@@ -934,7 +1042,9 @@ function tryParseStructuredRows(
     }
 
     const rawTipo = idxTipo >= 0 ? String(row[idxTipo] ?? '').trim() : '';
-    const category = classifyStatementLine(cleanDesc, isNegative, rowCard, rawTipo);
+    const partialCredit = isPartialPaymentLine(cleanDesc, hasPlusPrefix);
+    const category = classifyStatementLine(cleanDesc, isNegative, rowCard, rawTipo, hasPlusPrefix);
+    const inlineMask = extractInterCardMask(rawDesc) || undefined;
 
     entries.push({
       cardName: rowCard,
@@ -944,9 +1054,11 @@ function tryParseStructuredRows(
       dueDate: dueIso,
       amount: Number(parsedNum.toFixed(2)),
       isNegative,
+      isPartialPaymentCredit: partialCredit || undefined,
       currentInstallment: inst.current,
       totalInstallments: inst.total,
       category,
+      cardMask: inlineMask,
       rawLine: row.join(' ; '),
     });
   }
@@ -1261,10 +1373,10 @@ export function parseInvoiceStatement(
     const nextComp = addMonthsToCompetencia(invoiceCompetencia, 1);
 
     for (const line of lines) {
-      if (cardName === 'Banco Inter') {
-        const detectedMask = extractInterCardMask(line);
-        if (detectedMask) currentCardMask = detectedMask;
+      const detectedMask = extractInterCardMask(line);
+      if (detectedMask) currentCardMask = detectedMask;
 
+      if (cardName === 'Banco Inter') {
         if (isInterProximaFaturaStart(line)) {
           sectionState = 'proxima_fatura';
           continue;
@@ -1291,8 +1403,8 @@ export function parseInvoiceStatement(
       }
 
       if (sectionState === 'idle' || sectionState === 'stopped') {
-        // Still capture explicit Saldo Anterior lines outside sections if they carry a value
-        if (/saldo\s+(?:anterior|pendente)/i.test(line)) {
+        // Still capture explicit Saldo Anterior / Valor pendente do mês anterior lines outside sections if they carry a value
+        if (/(?:saldo|valor)\s+(?:anterior|pendente(?:\s+do\s+m[eê]s\s+anterior)?)/i.test(line)) {
           const parsedSaldo = parseSingleTransactionLine(
             line,
             cardName,
@@ -1597,12 +1709,25 @@ export function parseInvoiceStatement(
 
     const nextInvoiceConfirmed = matchesNextInvoiceReference(entry, nextInvoiceReference);
 
+    const hasSaldoAnteriorInBatch =
+      (invoiceSummary.saldoAnterior !== null && invoiceSummary.saldoAnterior > 0) ||
+      rawCurrentEntries.some((r) => r.category === 'saldo_anterior');
+
     // Camada 1 (Débitos: compra, tarifa_anuidade, encargo) -> selecionados por padrão se não duplicados.
-    // Camada 2 (Descontos reconhecidos, sem dupla leitura) -> selecionados por padrão para compor o líquido importado.
+    // Camada 2 (Descontos reconhecidos sem dupla leitura e pagamentos parciais sem saldo anterior pendente) -> selecionados por padrão.
     // Camada 3 (Saldo Anterior e Pagamento de Fatura) e descontos em dupla leitura -> desmarcados por padrão.
     const defaultSelected =
       (isDebitInvoiceCategory(entry.category) && !isDuplicate) ||
-      (entry.category === 'desconto' && !possiblePdfDoubleRead && !isDuplicate);
+      (entry.category === 'desconto' && !possiblePdfDoubleRead && !isDuplicate) ||
+      (Boolean(entry.isPartialPaymentCredit) && !hasSaldoAnteriorInBatch && !isDuplicate);
+
+    const resolvedExpenseCategory =
+      entry.category === 'encargo' ||
+      entry.category === 'tarifa_anuidade' ||
+      entry.category === 'desconto' ||
+      entry.isPartialPaymentCredit
+        ? 'Impostos, Taxas e Bancos'
+        : inferExpenseCategory(entry.description, 'cartao', entry.category);
 
     items.push({
       tempId: generateId('TMP'),
@@ -1610,7 +1735,7 @@ export function parseInvoiceStatement(
       cardName: resolvedCard,
       cardMask: entry.cardMask,
       category: entry.category,
-      expenseCategory: inferExpenseCategory(entry.description, 'cartao', entry.category),
+      expenseCategory: resolvedExpenseCategory,
       description: entry.description,
       normalizedDescription: entry.normalizedDescription,
       purchaseDate: entry.purchaseDate,
@@ -1626,6 +1751,7 @@ export function parseInvoiceStatement(
       duplicateReason,
       duplicateMatchSummary,
       possiblePdfDoubleRead,
+      isPartialPaymentCredit: entry.isPartialPaymentCredit,
       forceImportDuplicate: false,
       futureInstallmentsToCreate,
       existingFutureCount,
@@ -1641,6 +1767,28 @@ export function parseInvoiceStatement(
       rawLine: entry.rawLine,
     });
   }
+
+  const partialPaymentItems = items.filter((i) => Boolean(i.isPartialPaymentCredit));
+  const summaryPartialVsSaldo =
+    invoiceSummary.saldoAnterior !== null &&
+    invoiceSummary.saldoAnterior > 0 &&
+    invoiceSummary.creditosPagamentos !== null &&
+    invoiceSummary.creditosPagamentos > 0 &&
+    invoiceSummary.creditosPagamentos + 0.01 < invoiceSummary.saldoAnterior;
+  const partialPaymentDetected = partialPaymentItems.length > 0 || summaryPartialVsSaldo;
+  const partialPaymentNote = partialPaymentDetected
+    ? partialPaymentItems.length > 0
+      ? `Pagamento parcial detectado (${partialPaymentItems
+          .map((p) => `${p.description}: R$ ${p.installmentAmount.toFixed(2).replace('.', ',')}`)
+          .join(' · ')}). Faça conferência cruzada com o extrato antes de confirmar.`
+      : `Pagamento/crédito no resumo (R$ ${(invoiceSummary.creditosPagamentos || 0).toFixed(2).replace('.', ',')}) inferior ao saldo anterior (R$ ${(invoiceSummary.saldoAnterior || 0).toFixed(2).replace('.', ',')}). Faça conferência cruzada com o extrato.`
+    : undefined;
+
+  const enrichedInvoiceSummary: InvoiceSummaryBlock = {
+    ...invoiceSummary,
+    partialPaymentDetected,
+    partialPaymentNote,
+  };
 
   let diagnosticsMessage = '';
   if (options?.isScannedPdfWarning) {
@@ -1671,7 +1819,7 @@ export function parseInvoiceStatement(
     nextInvoiceReference,
     statementTotalBRL,
     resumoSheetTotalBRL,
-    invoiceSummary,
+    invoiceSummary: enrichedInvoiceSummary,
     saldosFuturosBRL,
     detectedSheets: options?.detectedSheets,
     sectionUsed,

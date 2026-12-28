@@ -1982,12 +1982,13 @@ export function buildTransactionsFromImportedInvoice(
     }
 
     const isRecognizedDiscount =
-      item.category === 'desconto' && !item.possiblePdfDoubleRead;
+      (item.category === 'desconto' && !item.possiblePdfDoubleRead) ||
+      (item.category === 'credito_pagamento' && Boolean(item.isPartialPaymentCredit));
 
-    // Never import Saldo Anterior or Pagamento de Fatura / double-read discounts as cycle purchases
+    // Never import Saldo Anterior or regular Pagamento de Fatura / double-read discounts as cycle purchases
     if (
       item.category === 'saldo_anterior' ||
-      item.category === 'credito_pagamento' ||
+      (item.category === 'credito_pagamento' && !item.isPartialPaymentCredit) ||
       (item.category === 'desconto' && item.possiblePdfDoubleRead)
     ) {
       continue;
@@ -2157,17 +2158,30 @@ export function buildTransactionsFromImportedInvoice(
         );
       }
 
+      const isInvoiceFeeOrCharge =
+        item.category === 'encargo' || item.category === 'tarifa_anuidade';
+      const resolvedSubcategory = isRecognizedDiscount
+        ? 'Descontos / Abatimentos de Fatura'
+        : item.category === 'encargo'
+          ? /ajuste\s*\/?\s*(?:encargos|abatimento)/i.test(cleanItemDesc)
+            ? 'Ajustes / Encargos de Fatura'
+            : 'Encargos / IOF / Rotativo'
+          : item.category === 'tarifa_anuidade'
+            ? 'Anuidade / Tarifas de Cartão'
+            : undefined;
+
       const tx: FinanceTransaction = {
         id: `${groupId}-P${String(k).padStart(2, '0')}`,
         groupId,
         grupoParcelamentoId: deterministicGroupId,
         kind: 'cartao',
         sheetType: 'Cartão',
-        category: isRecognizedDiscount
-          ? 'Impostos, Taxas e Bancos'
-          : item.expenseCategory ||
-            inferExpenseCategory(cleanItemDesc, 'cartao', item.category),
-        subcategory: isRecognizedDiscount ? 'Descontos / Abatimentos de Fatura' : undefined,
+        category:
+          isRecognizedDiscount || isInvoiceFeeOrCharge
+            ? 'Impostos, Taxas e Bancos'
+            : item.expenseCategory ||
+              inferExpenseCategory(cleanItemDesc, 'cartao', item.category),
+        subcategory: resolvedSubcategory,
         cardName: item.cardName,
         paymentMethod: 'Crédito',
         description: cleanItemDesc,

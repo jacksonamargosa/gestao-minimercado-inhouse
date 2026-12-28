@@ -751,6 +751,7 @@ export interface ParsedInvoiceItem {
   duplicateReason?: DuplicateReason;
   duplicateMatchSummary?: string;
   possiblePdfDoubleRead?: boolean; // Desconto repetido no mesmo PDF (não é compra suspeita)
+  isPartialPaymentCredit?: boolean; // Pagamento parcial com "+" prefixado (ex.: DEB AUT PARCIAL +R$ 32,69)
   forceImportDuplicate?: boolean; // "Importar mesmo assim" com registro na observação
   importClassification?: 'novo' | 'ja_existe' | 'possivel_match_manual';
   manualMatchTxId?: string;
@@ -772,6 +773,12 @@ export interface InvoiceSummaryBlock {
   debitosAtuais: number | null;
   totalFaturaAtual: number | null;
   saldosFuturosBRL: number | null;
+  totalSource?: 'resumo_xlsx' | 'pdf_total_fatura' | 'calculado_linhas';
+  totalSourceLabel?: string;
+  interPendingPreviousBRL?: number | null;
+  interParcelamentoSaldoBRL?: number | null;
+  partialPaymentDetected?: boolean;
+  partialPaymentNote?: string;
 }
 
 export interface InvoiceParseResult {

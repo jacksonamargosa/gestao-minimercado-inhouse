@@ -42,6 +42,8 @@ export function CycleCardsStrip({
   const {
     cardTotals,
     allCardsTotal,
+    allCardsGross,
+    allCardsDiscounts,
     allCardsCount,
     evandroAdvancesOnCard,
     inCostUnpaidCount,
@@ -58,6 +60,9 @@ export function CycleCardsStrip({
       string,
       {
         total: number;
+        grossDebits: number;
+        discountsCredits: number;
+        interChargesPendingTotal: number;
         paid: number;
         count: number;
         unpaidCount: number;
@@ -70,6 +75,9 @@ export function CycleCardsStrip({
     for (const card of activeCards) {
       map.set(card.name, {
         total: 0,
+        grossDebits: 0,
+        discountsCredits: 0,
+        interChargesPendingTotal: 0,
         paid: 0,
         count: 0,
         unpaidCount: 0,
@@ -81,6 +89,8 @@ export function CycleCardsStrip({
     }
 
     let totalSum = 0;
+    let totalGross = 0;
+    let totalDiscounts = 0;
     let totalCount = 0;
     let evandroAdv = 0;
     let globalInCostUnpaidCount = 0;
@@ -93,9 +103,15 @@ export function CycleCardsStrip({
         }
         continue;
       }
+      const isNaoSaida = classifyTransactionFlow(tx, selectedCompetencia).isNaoSaida;
+      if (isNaoSaida) continue;
+
       const key = tx.cardName || 'Cartão Atacadão';
       const cur = map.get(key) || {
         total: 0,
+        grossDebits: 0,
+        discountsCredits: 0,
+        interChargesPendingTotal: 0,
         paid: 0,
         count: 0,
         unpaidCount: 0,
@@ -104,20 +120,39 @@ export function CycleCardsStrip({
         hasConsolidatedInvoice: false,
         hasPaidConsolidatedInvoice: false,
       };
-      const isNaoSaida = classifyTransactionFlow(tx, selectedCompetencia).isNaoSaida;
-      const isInCost = !tx.excludedFromMonthCost && !isNaoSaida;
+      const isInCost = !tx.excludedFromMonthCost;
       const isConsolidated = looksLikeConsolidatedInvoiceTx(tx);
+      const amt = Number(tx.amount) || 0;
 
-      cur.total = Number((cur.total + tx.amount).toFixed(2));
+      if (amt >= 0) {
+        cur.grossDebits = Number((cur.grossDebits + amt).toFixed(2));
+        totalGross = Number((totalGross + amt).toFixed(2));
+      } else {
+        cur.discountsCredits = Number((cur.discountsCredits + Math.abs(amt)).toFixed(2));
+        totalDiscounts = Number((totalDiscounts + Math.abs(amt)).toFixed(2));
+      }
+
+      if (
+        key === 'Banco Inter' &&
+        amt > 0 &&
+        (tx.statementType === 'Encargo' ||
+          /encargos|rotativo|\biof\b|juros|multa|valor\s+pendente\s+do\s+m[eê]s\s+anterior|saldo\s+pendente/i.test(
+            `${tx.description} ${tx.subcategory || ''}`
+          ))
+      ) {
+        cur.interChargesPendingTotal = Number((cur.interChargesPendingTotal + amt).toFixed(2));
+      }
+
+      cur.total = Number((cur.total + amt).toFixed(2));
       if (tx.checked) {
-        cur.paid = Number((cur.paid + (tx.paidAmount || tx.amount)).toFixed(2));
+        cur.paid = Number((cur.paid + (tx.paidAmount || amt)).toFixed(2));
       } else {
         cur.unpaidCount += 1;
         if (isInCost) {
           cur.inCostUnpaidCount += 1;
-          cur.inCostUnpaidTotal = Number((cur.inCostUnpaidTotal + tx.amount).toFixed(2));
+          cur.inCostUnpaidTotal = Number((cur.inCostUnpaidTotal + amt).toFixed(2));
           globalInCostUnpaidCount += 1;
-          globalInCostUnpaidTotal = Number((globalInCostUnpaidTotal + tx.amount).toFixed(2));
+          globalInCostUnpaidTotal = Number((globalInCostUnpaidTotal + amt).toFixed(2));
         }
       }
       if (isConsolidated) {
@@ -127,7 +162,7 @@ export function CycleCardsStrip({
       cur.count += 1;
       map.set(key, cur);
 
-      totalSum = Number((totalSum + tx.amount).toFixed(2));
+      totalSum = Number((totalSum + amt).toFixed(2));
       totalCount += 1;
     }
 
@@ -155,6 +190,8 @@ export function CycleCardsStrip({
     return {
       cardTotals: map,
       allCardsTotal: totalSum,
+      allCardsGross: totalGross,
+      allCardsDiscounts: totalDiscounts,
       allCardsCount: totalCount,
       evandroAdvancesOnCard: evandroAdv,
       inCostUnpaidCount: globalInCostUnpaidCount,
@@ -172,6 +209,9 @@ export function CycleCardsStrip({
         {activeCards.slice(0, 3).map((card) => {
           const stat = cardTotals.get(card.name) || {
             total: 0,
+            grossDebits: 0,
+            discountsCredits: 0,
+            interChargesPendingTotal: 0,
             paid: 0,
             count: 0,
             unpaidCount: 0,
@@ -182,6 +222,7 @@ export function CycleCardsStrip({
           };
           const active = selectedPaymentFilter === card.name;
           const isEvandro = card.name === 'Cartão Evandro';
+          const isInter = card.name === 'Banco Inter';
           const rec = reconciliationByCard.get(card.name);
           const hasDivergence = Boolean(rec && Math.abs(rec.diffBRL) > 0.01);
           const dotColor =
@@ -204,7 +245,7 @@ export function CycleCardsStrip({
                   : 'border-[#E2E8F0] dark:border-[#2A384C] hover:border-[#94A3B8] dark:hover:border-[#475569]'
               }`}
             >
-              <div>
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
                     <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
@@ -214,20 +255,61 @@ export function CycleCardsStrip({
                     Fecha dia {card.closingDay}
                   </span>
                 </div>
-                <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
-                  {formatMoney(stat.total, hideValues)}
-                </p>
-                <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+
+                {/* Compact 3-part card breakdown: (a) Valor da Fatura, (b) Descontos/Créditos (-), (c) Valor Final */}
+                <div className="space-y-0.5 text-[11px] pt-0.5">
+                  <div className="flex items-center justify-between gap-2 text-[#475569] dark:text-[#94A3B8]">
+                    <span>Valor da Fatura</span>
+                    <span className="font-semibold num-value text-[#0F172A] dark:text-[#E2E8F0]">
+                      {formatMoney(stat.grossDebits, hideValues)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[#475569] dark:text-[#94A3B8]">
+                    <span>Descontos / Abatimentos</span>
+                    <span
+                      className={`font-semibold num-value ${
+                        stat.discountsCredits > 0
+                          ? 'text-[#047857] dark:text-[#34D399]'
+                          : 'text-[#64748B] dark:text-[#64748B]'
+                      }`}
+                    >
+                      {stat.discountsCredits > 0
+                        ? `− ${formatMoney(stat.discountsCredits, hideValues)}`
+                        : formatMoney(0, hideValues)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="pt-1 border-t border-[#E2E8F0] dark:border-[#2A384C] flex items-baseline justify-between gap-2">
+                  <span className="text-[11px] font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Valor Final
+                  </span>
+                  <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(stat.total, hideValues)}
+                  </p>
+                </div>
+
+                <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                   <span>
                     {stat.count} lançamento(s) · Vence dia {card.dueDay}
                   </span>
                   {stat.inCostUnpaidCount > 0 && (
-                    <span className="text-[10px] font-bold text-[#B45309] dark:text-[#FCD34D]">
+                    <span className="font-bold text-[#B45309] dark:text-[#FCD34D]">
                       · {stat.inCostUnpaidCount} em aberto
                     </span>
                   )}
                 </p>
               </div>
+
+              {isInter && stat.interChargesPendingTotal > 0 && (
+                <p className="mt-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#2A384C] text-[10px] leading-snug text-[#475569] dark:text-[#94A3B8]">
+                  Encargos (Rotativo/IOF) ou pendente anterior separados de Compras de Reposição:{' '}
+                  <strong className="num-value text-[#0F172A] dark:text-[#E2E8F0]">
+                    {formatMoney(stat.interChargesPendingTotal, hideValues)}
+                  </strong>
+                  .
+                </p>
+              )}
 
               {hasDivergence && rec && (
                 <p className="mt-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#2A384C] text-[10px] font-bold text-[#B45309] dark:text-[#FCD34D] flex items-center gap-1">
@@ -252,7 +334,7 @@ export function CycleCardsStrip({
           );
         })}
 
-        {/* Final Card/Pill: Total Cartões + Official Resumo Divergence (> R$ 0.01) */}
+        {/* Final Card/Pill: Total Cartões (Líquido) + Official Resumo Divergence (> R$ 0.01) */}
         <div
           className={`bg-[#F1F5F9]/90 dark:bg-[#1E293B] border rounded-2xl p-3.5 transition-colors flex flex-col justify-between ${
             selectedPaymentFilter === 'Todos'
@@ -263,22 +345,49 @@ export function CycleCardsStrip({
           <button
             type="button"
             onClick={() => onSelectCardFilter('Todos')}
-            className="text-left w-full"
+            className="text-left w-full space-y-1.5"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#1E3A8A] dark:text-[#DBEAFE]">
                 <CreditCard className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
-                <span>Total Cartões</span>
+                <span>Total Cartões (Líquido)</span>
               </span>
               <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-white/85 dark:bg-[#0F172A] text-[#334155] dark:text-[#CBD5E1] border border-[#CBD5E1] dark:border-[#334155]">
                 Ciclo
               </span>
             </div>
-            <p className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] mt-1">
-              {formatMoney(allCardsTotal, hideValues)}
-            </p>
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
-              {allCardsCount} item(ns) somados nos cartões
+            <div className="space-y-0.5 text-[11px] pt-0.5">
+              <div className="flex items-center justify-between gap-2 text-[#475569] dark:text-[#94A3B8]">
+                <span>Débitos brutos</span>
+                <span className="font-semibold num-value text-[#0F172A] dark:text-[#E2E8F0]">
+                  {formatMoney(allCardsGross, hideValues)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[#475569] dark:text-[#94A3B8]">
+                <span>Descontos / Créditos</span>
+                <span
+                  className={`font-semibold num-value ${
+                    allCardsDiscounts > 0
+                      ? 'text-[#047857] dark:text-[#34D399]'
+                      : 'text-[#64748B]'
+                  }`}
+                >
+                  {allCardsDiscounts > 0
+                    ? `− ${formatMoney(allCardsDiscounts, hideValues)}`
+                    : formatMoney(0, hideValues)}
+                </span>
+              </div>
+            </div>
+            <div className="pt-1 border-t border-[#CBD5E1]/70 dark:border-[#2A384C] flex items-baseline justify-between gap-2">
+              <span className="text-[11px] font-bold text-[#1E3A8A] dark:text-[#DBEAFE]">
+                Líquido ciclo
+              </span>
+              <p className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(allCardsTotal, hideValues)}
+              </p>
+            </div>
+            <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
+              {allCardsCount} item(ns) · alimenta o custo do ciclo
             </p>
           </button>
 
