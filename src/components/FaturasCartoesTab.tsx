@@ -68,6 +68,7 @@ import {
 import type { ThemeMode } from '../hooks/useTheme';
 import {
   CategoryFilterControl,
+  hasActiveCategoryFilter,
   INITIAL_CATEGORY_FILTER_STATE,
   matchesCategoryFilter,
   type CategoryFilterState,
@@ -170,6 +171,21 @@ function matchesDynamicLaunchType(
     return getDueDateAlertTier(tx.dueDate || tx.purchaseDate, tx.checked).isDueSoonOrOverdue;
   }
   return true;
+}
+
+function getTransactionPaymentChannelKey(tx: FinanceTransaction): string {
+  const cleanCard = (tx.cardName || '').trim();
+  if (cleanCard) return cleanCard;
+  if (tx.boletoPixType === 'Boleto' || tx.paymentMethod === 'Boleto') return 'Boleto';
+  if (tx.boletoPixType === 'Pix' || tx.paymentMethod === 'Pix') return 'Pix';
+  if (tx.paymentMethod === 'Débito') return 'Débito';
+  if (tx.paymentMethod === 'Dinheiro') return 'Dinheiro';
+  return 'Outros';
+}
+
+function formatPaymentChannelLabel(channelKey: string): string {
+  if (channelKey === 'Banco Inter') return 'Cartão Inter';
+  return channelKey;
 }
 
 function detectCardOriginMismatch(tx: FinanceTransaction): string | null {
@@ -305,6 +321,7 @@ export function FaturasCartoesTab({
   const [subcategoryOverride, setSubcategoryOverride] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTypeChips, setActiveTypeChips] = useState<DynamicLaunchTypeKey[]>([]);
+  const [selectedCardMethodChip, setSelectedCardMethodChip] = useState<string>('Todos');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterState>(
     INITIAL_CATEGORY_FILTER_STATE
   );
@@ -371,6 +388,7 @@ export function FaturasCartoesTab({
     setPurchaseDate(clampDateInCompetencia(selectedCompetencia, todayDay));
     setSelectedIds(new Set());
     setActiveTypeChips([]);
+    setSelectedCardMethodChip('Todos');
     setBulkEditModalOpen(false);
     setBulkDeleteModalOpen(false);
     setBulkMarkPaidModalOpen(false);
@@ -380,6 +398,7 @@ export function FaturasCartoesTab({
 
   useEffect(() => {
     setActiveTypeChips([]);
+    setSelectedCardMethodChip('Todos');
   }, [selectedPaymentFilter, includeAllTypesInTodos]);
 
   useEffect(() => {
@@ -509,34 +528,129 @@ export function FaturasCartoesTab({
 
   const availableTypeChips = useMemo(() => {
     const opts = { cycleLocked, competencia: selectedCompetencia };
+    const scopedPool =
+      selectedCardMethodChip === 'Todos'
+        ? baseMonthPool
+        : baseMonthPool.filter(
+            (tx) => getTransactionPaymentChannelKey(tx) === selectedCardMethodChip
+          );
     return DYNAMIC_TYPE_CHIP_META.map((meta) => ({
       ...meta,
-      count: baseMonthPool.filter((tx) => matchesDynamicLaunchType(tx, meta.key, opts)).length,
-    })).filter((chip) => chip.count > 0);
-  }, [baseMonthPool, cycleLocked, selectedCompetencia]);
+      count: scopedPool.filter((tx) => matchesDynamicLaunchType(tx, meta.key, opts)).length,
+    })).filter((chip) => chip.count > 0 || activeTypeChips.includes(chip.key));
+  }, [baseMonthPool, selectedCardMethodChip, activeTypeChips, cycleLocked, selectedCompetencia]);
+
+  const poolBeforePaymentChannel = useMemo(() => {
+    const opts = { cycleLocked, competencia: selectedCompetencia };
+    return baseMonthPool.filter((tx) => {
+      if (
+        activeTypeChips.length > 0 &&
+        !activeTypeChips.some((chip) => matchesDynamicLaunchType(tx, chip, opts))
+      ) {
+        return false;
+      }
+      if (!matchesCategoryFilter(tx, categoryFilter)) {
+        return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        const haystack = `${tx.description} ${tx.cardName || ''} ${tx.boletoPixType || tx.paymentMethod || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${getTransactionOriginBadge(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
+        return haystack.includes(q);
+      }
+      return true;
+    });
+  }, [baseMonthPool, activeTypeChips, categoryFilter, searchQuery, cycleLocked, selectedCompetencia]);
+
+  const paymentChannelChips = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const tx of poolBeforePaymentChannel) {
+      const key = getTransactionPaymentChannelKey(tx);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+
+    const presentInMonth = new Set<string>();
+    for (const tx of baseMonthPool) {
+      presentInMonth.add(getTransactionPaymentChannelKey(tx));
+    }
+
+    const orderedKeys: string[] = [];
+    const seen = new Set<string>();
+    const pushKey = (key: string) => {
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      orderedKeys.push(key);
+    };
+
+    // 1. Registered active cards (e.g. Cartão Atacadão, Banco Inter -> Cartão Inter, Cartão Evandro, etc.)
+    for (const card of activeCards) {
+      if (
+        selectedPaymentFilter === 'Todos' ||
+        selectedPaymentFilter === 'Boletos e Pix' ||
+        selectedPaymentFilter === card.name
+      ) {
+        pushKey(card.name);
+      }
+    }
+
+    // 2. Pix and Boleto (always shown in combined view or when present in month)
+    if (includeAllTypesInTodos || presentInMonth.has('Pix') || selectedCardMethodChip === 'Pix') {
+      pushKey('Pix');
+    }
+    if (
+      includeAllTypesInTodos ||
+      presentInMonth.has('Boleto') ||
+      selectedCardMethodChip === 'Boleto'
+    ) {
+      pushKey('Boleto');
+    }
+
+    // 3. Any additional channels/cards present in the active month (e.g. Débito, Dinheiro, archived cards)
+    for (const key of presentInMonth) {
+      pushKey(key);
+    }
+    if (selectedCardMethodChip !== 'Todos') {
+      pushKey(selectedCardMethodChip);
+    }
+
+    return orderedKeys.map((key) => ({
+      key,
+      label: formatPaymentChannelLabel(key),
+      count: counts.get(key) || 0,
+    }));
+  }, [
+    poolBeforePaymentChannel,
+    baseMonthPool,
+    activeCards,
+    selectedPaymentFilter,
+    includeAllTypesInTodos,
+    selectedCardMethodChip,
+  ]);
 
   const monthCardTxs = useMemo(() => {
-    const opts = { cycleLocked, competencia: selectedCompetencia };
-    return baseMonthPool
-      .filter((tx) => {
-        if (
-          activeTypeChips.length > 0 &&
-          !activeTypeChips.some((chip) => matchesDynamicLaunchType(tx, chip, opts))
-        ) {
-          return false;
-        }
-        if (!matchesCategoryFilter(tx, categoryFilter)) {
-          return false;
-        }
-        if (searchQuery.trim()) {
-          const q = searchQuery.trim().toLowerCase();
-          const haystack = `${tx.description} ${tx.cardName || ''} ${tx.boletoPixType || tx.paymentMethod || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${getTransactionOriginBadge(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
-          return haystack.includes(q);
-        }
-        return true;
-      })
-      .sort((a, b) => (b.dueDate || b.purchaseDate).localeCompare(a.dueDate || a.purchaseDate));
-  }, [baseMonthPool, activeTypeChips, categoryFilter, searchQuery]);
+    const filtered =
+      selectedCardMethodChip === 'Todos'
+        ? poolBeforePaymentChannel
+        : poolBeforePaymentChannel.filter(
+            (tx) => getTransactionPaymentChannelKey(tx) === selectedCardMethodChip
+          );
+    return [...filtered].sort((a, b) =>
+      (b.dueDate || b.purchaseDate).localeCompare(a.dueDate || a.purchaseDate)
+    );
+  }, [poolBeforePaymentChannel, selectedCardMethodChip]);
+
+  const hasAnyListFilter =
+    selectedCardMethodChip !== 'Todos' ||
+    activeTypeChips.length > 0 ||
+    hasActiveCategoryFilter(categoryFilter) ||
+    Boolean(searchQuery.trim());
+
+  const handleResetAllListFilters = () => {
+    setActiveTypeChips([]);
+    setSelectedCardMethodChip('Todos');
+    setCategoryFilter(INITIAL_CATEGORY_FILTER_STATE);
+    setSearchQuery('');
+    setSelectedIds(new Set());
+  };
 
   useEffect(() => {
     if (bulkModeSignal > handledBulkSignalRef.current) {
@@ -3896,9 +4010,15 @@ export function FaturasCartoesTab({
                 </strong>
                 {selectedPaymentFilter !== 'Todos' && selectedPaymentFilter !== 'Boletos e Pix' && (
                   <span className="ml-1.5 text-[11px] font-semibold text-[#0057B8] dark:text-[#60A5FA]">
-                    · Cartão: {selectedPaymentFilter}
+                    · Cartão: {formatPaymentChannelLabel(selectedPaymentFilter)}
                   </span>
                 )}
+                {selectedCardMethodChip !== 'Todos' &&
+                  selectedCardMethodChip !== selectedPaymentFilter && (
+                    <span className="ml-1.5 text-[11px] font-semibold text-[#0057B8] dark:text-[#60A5FA]">
+                      · Forma/Cartão: {formatPaymentChannelLabel(selectedCardMethodChip)}
+                    </span>
+                  )}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -3945,13 +4065,14 @@ export function FaturasCartoesTab({
                   <button
                     key={chip.key}
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
                       setActiveTypeChips((prev) =>
                         prev.includes(chip.key)
                           ? prev.filter((k) => k !== chip.key)
                           : [...prev, chip.key]
-                      )
-                    }
+                      );
+                      setSelectedIds(new Set());
+                    }}
                     className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1 ${
                       active
                         ? chip.activeClass
@@ -3966,10 +4087,78 @@ export function FaturasCartoesTab({
               {activeTypeChips.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setActiveTypeChips([])}
+                  onClick={() => {
+                    setActiveTypeChips([]);
+                    setSelectedCardMethodChip('Todos');
+                    setSelectedIds(new Set());
+                  }}
                   className="min-h-[30px] px-2 rounded-lg text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:underline"
                 >
                   Limpar tipos
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Quick Filter Row by Specific Payment Method / Card (AND with Types, Category, Search) */}
+          {paymentChannelChips.length > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Filtros rápidos por forma de pagamento ou cartão específico"
+            >
+              <span className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8] mr-0.5">
+                Forma / Cartão:
+              </span>
+              <button
+                type="button"
+                aria-pressed={selectedCardMethodChip === 'Todos'}
+                onClick={() => {
+                  setSelectedCardMethodChip('Todos');
+                  setSelectedIds(new Set());
+                }}
+                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1 ${
+                  selectedCardMethodChip === 'Todos'
+                    ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-[#0057B8] dark:border-[#3B82F6]'
+                    : 'bg-[#F8FAFC] dark:bg-[#0F172A] text-[#475569] dark:text-[#CBD5E1] border-[#E2E8F0] dark:border-[#2A384C] hover:border-[#94A3B8]'
+                }`}
+              >
+                <span>Todos</span>
+                <span className="text-[10px] num-value opacity-80">
+                  ({poolBeforePaymentChannel.length})
+                </span>
+              </button>
+              {paymentChannelChips.map((chip) => {
+                const active = selectedCardMethodChip === chip.key;
+                return (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setSelectedCardMethodChip((prev) => (prev === chip.key ? 'Todos' : chip.key));
+                      setSelectedIds(new Set());
+                    }}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1 ${
+                      active
+                        ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-[#0057B8] dark:border-[#3B82F6]'
+                        : chip.count === 0
+                          ? 'bg-[#F8FAFC] dark:bg-[#0F172A] text-[#64748B] dark:text-[#64748B] border-[#E2E8F0] dark:border-[#2A384C] opacity-70 hover:opacity-100 hover:border-[#94A3B8]'
+                          : 'bg-[#F8FAFC] dark:bg-[#0F172A] text-[#475569] dark:text-[#CBD5E1] border-[#E2E8F0] dark:border-[#2A384C] hover:border-[#94A3B8]'
+                    }`}
+                  >
+                    <span>{chip.label}</span>
+                    <span className="text-[10px] num-value opacity-80">({chip.count})</span>
+                  </button>
+                );
+              })}
+              {hasAnyListFilter && (
+                <button
+                  type="button"
+                  onClick={handleResetAllListFilters}
+                  className="min-h-[30px] px-2 rounded-lg text-[11px] font-semibold text-[#0057B8] dark:text-[#60A5FA] hover:underline"
+                >
+                  Limpar filtros
                 </button>
               )}
             </div>
@@ -3981,68 +4170,117 @@ export function FaturasCartoesTab({
             onChange={setCategoryFilter}
           />
 
-          {/* Master Bulk Selection Bar (with Marcar selecionados como Pago + Editar + Excluir) */}
-          {isMaster && monthCardTxs.length > 0 && (() => {
+          {/* Sticky Dynamic Summary & Master Bulk Selection Bar */}
+          {monthCardTxs.length > 0 && (() => {
+            const visibleBillable = monthCardTxs.filter((tx) => !tx.linkedInvoiceId);
+            const visiblePaidCount = visibleBillable.filter((tx) => tx.checked).length;
+            const visibleOpenCount = visibleBillable.length - visiblePaidCount;
+            const visiblePaidSum = Number(
+              visibleBillable
+                .filter((tx) => tx.checked)
+                .reduce((acc, tx) => acc + tx.amount, 0)
+                .toFixed(2)
+            );
+            const visibleOpenSum = Number(
+              visibleBillable
+                .filter((tx) => !tx.checked)
+                .reduce((acc, tx) => acc + tx.amount, 0)
+                .toFixed(2)
+            );
+
             const selectedVisible = monthCardTxs.filter((tx) => selectedIds.has(tx.id));
             const selectedUnpaid = selectedVisible.filter((tx) => !tx.checked && !tx.linkedInvoiceId);
             const selectedSum = Number(
               selectedVisible.reduce((acc, tx) => acc + tx.amount, 0).toFixed(2)
             );
             const allSelected = selectedVisible.length === monthCardTxs.length;
+            const activeCategoryLabel =
+              categoryFilter.mode === 'single'
+                ? [categoryFilter.singleCategory, categoryFilter.singleSubcategory]
+                    .filter(Boolean)
+                    .join('/')
+                : [...categoryFilter.combinedCategories, ...categoryFilter.combinedSubcategories].join(
+                    '+'
+                  );
             const activeFilterDesc = `${selectedPaymentFilter}${
-              originFilter !== 'todos' ? ` · ${originFilter}` : ''
-            }${activeTypeChips.length > 0 ? ` · ${activeTypeChips.join('+')}` : ''}${
+              selectedCardMethodChip !== 'Todos' && selectedCardMethodChip !== selectedPaymentFilter
+                ? ` · ${formatPaymentChannelLabel(selectedCardMethodChip)}`
+                : ''
+            }${originFilter !== 'todos' ? ` · ${originFilter}` : ''}${
+              activeTypeChips.length > 0 ? ` · ${activeTypeChips.join('+')}` : ''
+            }${activeCategoryLabel ? ` · ${activeCategoryLabel}` : ''}${
               searchQuery.trim() ? ` · "${searchQuery.trim()}"` : ''
             }`;
 
             return (
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0F172A] border border-[#E2E8F0] dark:border-[#2A384C] px-3 py-2 text-xs">
-                  <label className="inline-flex items-center gap-2 font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={allSelected}
-                      onChange={() => {
-                        if (allSelected) {
-                          setSelectedIds(new Set());
-                        } else {
-                          setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
-                        }
-                      }}
-                      className="w-4 h-4 rounded accent-[#0057B8]"
-                    />
-                    <span>Selecionar todos os visíveis ({monthCardTxs.length})</span>
-                  </label>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {selectedVisible.length > 0 && (
-                      <span className="text-[11px] font-bold num-value text-[#0057B8] dark:text-[#60A5FA]">
-                        {selectedVisible.length} selecionado(s) ·{' '}
-                        {formatMoney(selectedSum, hideValues)}
-                      </span>
+              <>
+                <div className="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-[#F8FAFC] dark:bg-[#0F172A] border border-[#CBD5E1] dark:border-[#334155] shadow-sm px-3 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
+                    {isMaster && (
+                      <label className="inline-flex items-center gap-2 font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={allSelected}
+                          onChange={() => {
+                            if (allSelected) {
+                              setSelectedIds(new Set());
+                            } else {
+                              setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
+                            }
+                          }}
+                          className="w-4 h-4 rounded accent-[#0057B8]"
+                        />
+                        <span>Selecionar todos os visíveis ({monthCardTxs.length})</span>
+                      </label>
                     )}
-                    <button
-                      type="button"
-                      disabled={cycleLocked}
-                      title={
-                        cycleLocked
-                          ? 'Reabra o ciclo no perfil Master para alterar'
-                          : 'Limpar todos os lançamentos visíveis deste filtro/mês'
-                      }
-                      onClick={() => {
-                        setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
-                        setBulkDeleteFilterLabel(`Filtro atual (${activeFilterDesc})`);
-                        setBulkDeleteModalOpen(true);
-                      }}
-                      className="min-h-[32px] px-2.5 rounded-lg border border-[#B91C1C]/35 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#B91C1C]/10 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
-                    >
-                      {cycleLocked ? <Lock className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
-                      <span>Limpar este filtro/mês</span>
-                    </button>
+
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] sm:border-l sm:border-[#CBD5E1] dark:sm:border-[#334155] sm:pl-3">
+                      <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                        {monthCardTxs.length} {monthCardTxs.length === 1 ? 'visível' : 'visíveis'} •{' '}
+                        {formatMoney(filteredTotal, hideValues)}
+                      </span>
+                      <span className="num-value text-[#047857] dark:text-[#34D399] font-medium">
+                        Pago: {formatMoney(visiblePaidSum, hideValues)}{' '}
+                        <span className="opacity-75">({visiblePaidCount})</span>
+                      </span>
+                      <span className="num-value text-[#B45309] dark:text-[#FBBF24] font-medium">
+                        Em aberto: {formatMoney(visibleOpenSum, hideValues)}{' '}
+                        <span className="opacity-75">({visibleOpenCount})</span>
+                      </span>
+                    </div>
                   </div>
+
+                  {isMaster && (
+                    <div className="flex flex-wrap items-center gap-2 ml-auto">
+                      {selectedVisible.length > 0 && (
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[#0057B8]/12 dark:bg-[#3B82F6]/20 border border-[#0057B8]/30 dark:border-[#3B82F6]/40 text-[11px] font-bold num-value text-[#0057B8] dark:text-[#93C5FD]">
+                          Selecionados: {selectedVisible.length} •{' '}
+                          {formatMoney(selectedSum, hideValues)}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={cycleLocked}
+                        title={
+                          cycleLocked
+                            ? 'Reabra o ciclo no perfil Master para alterar'
+                            : 'Limpar todos os lançamentos visíveis deste filtro/mês'
+                        }
+                        onClick={() => {
+                          setSelectedIds(new Set(monthCardTxs.map((tx) => tx.id)));
+                          setBulkDeleteFilterLabel(`Filtro atual (${activeFilterDesc})`);
+                          setBulkDeleteModalOpen(true);
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-[#B91C1C]/35 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#B91C1C]/10 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        {cycleLocked ? <Lock className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
+                        <span>Limpar este filtro/mês</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {selectedVisible.length > 0 && (
+                {isMaster && selectedVisible.length > 0 && (
                   <div className="rounded-xl border-2 border-[#0057B8]/40 dark:border-[#3B82F6]/45 bg-[#EFF6FF]/70 dark:bg-[#1E3A5F]/40 p-3 flex flex-col gap-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
@@ -4105,7 +4343,7 @@ export function FaturasCartoesTab({
                     </div>
                   </div>
                 )}
-              </div>
+              </>
             );
           })()}
 

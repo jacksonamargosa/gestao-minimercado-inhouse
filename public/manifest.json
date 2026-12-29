@@ -1,10 +1,10 @@
 {
-  "id": "/gestao-minimercado-inhouse/",
+  "id": "/",
   "name": "Gestão Minimercado InHouse",
   "short_name": "InHouse",
   "description": "Controle financeiro de faturas, combustível, pagamentos do mês e fechamento do Minimercado InHouse.",
-  "start_url": "/gestao-minimercado-inhouse/",
-  "scope": "/gestao-minimercado-inhouse/",
+  "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#f8fafc",
