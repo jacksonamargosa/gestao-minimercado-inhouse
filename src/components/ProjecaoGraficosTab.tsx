@@ -11,12 +11,14 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlertTriangle,
   ArrowRight,
   BarChart3,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   CreditCard,
   Layers,
   ShieldCheck,
@@ -50,6 +52,7 @@ import {
 } from '../utils/format';
 import type { SalesThermometerSnapshot } from '../services/grossSalesAdapter';
 import { GrossSalesThermometerCard } from './GrossSalesThermometerCard';
+import { MasterZeuProjectionCard } from './MasterZeuProjectionCard';
 
 type ProjectionHorizon = '3M' | '6M' | '12M';
 
@@ -190,8 +193,9 @@ export function ProjecaoGraficosTab({
   onNotify,
 }: ProjecaoGraficosTabProps) {
   const [horizon, setHorizon] = useState<ProjectionHorizon>('6M');
-  const [marginDetailsOpen, setMarginDetailsOpen] = useState(false);
-  const [cardsDetailsOpen, setCardsDetailsOpen] = useState(false);
+  const [folgaDetailsOpen, setFolgaDetailsOpen] = useState(false);
+  // Collapsed by default: "Onde passar a compra (Limites dos Cartões)"
+  const [cardsAccordionOpen, setCardsAccordionOpen] = useState(false);
   const [compositionDetailsOpen, setCompositionDetailsOpen] = useState(false);
   const [dueDetailsOpen, setDueDetailsOpen] = useState(false);
   const [thermometerSnapshot, setThermometerSnapshot] =
@@ -202,10 +206,16 @@ export function ProjecaoGraficosTab({
   }, []);
 
   const isDark = theme === 'dark';
-  const isSocio = effectiveRole !== 'master';
+  const isEffectiveMaster = effectiveRole === 'master';
+  const isSocio = !isEffectiveMaster;
   const cycleLocked = useMemo(
     () => isCycleLocked(db, selectedCompetencia),
     [db, selectedCompetencia]
+  );
+
+  const nextCompetencia = useMemo(
+    () => addMonthsToCompetencia(selectedCompetencia, 1),
+    [selectedCompetencia]
   );
 
   const {
@@ -214,7 +224,12 @@ export function ProjecaoGraficosTab({
     cardSlackRows,
     totalCardSlackBRL,
     tightestCard,
-    safeMargin,
+    currentCycleFixedBRL,
+    currentCycleCardsBRL,
+    nextMonthFixedBRL,
+    nextMonthCardsCommittedBRL,
+    baseEntradas6m,
+    base6mLabel,
     composition,
     upcomingDueItems,
     upcomingDueTotalBRL,
@@ -235,11 +250,11 @@ export function ProjecaoGraficosTab({
           )
         : 0;
 
-    // Also evaluate active restock ceiling & current cycle inflows
     const restock = computeRestockCeilingSummary(db, selectedCompetencia);
     const currentInter = computeInterCashSummary(db, selectedCompetencia);
     const currentTotals = computeMonthTotals(db, selectedCompetencia);
     const currentBreakdown = computeCyclePayableBreakdown(db, selectedCompetencia);
+    const nextBreakdown = computeCyclePayableBreakdown(db, nextCompetencia);
 
     const currentCycleInflows =
       currentInter.interGrossDeposited > 0
@@ -248,7 +263,6 @@ export function ProjecaoGraficosTab({
           currentTotals.faturamento ||
           0;
 
-    // Reference recurring/fixed baseline for future projection months when rules are active
     const activeRecurringBaseline = round2(
       db.recurringRules
         .filter((r) => r.active !== false)
@@ -258,6 +272,13 @@ export function ProjecaoGraficosTab({
       currentBreakdown.recorrentes.total > 0
         ? currentBreakdown.recorrentes.total
         : activeRecurringBaseline;
+
+    // Next closing commitments (Fixed + Committed Cards/Installments k/N for nextCompetencia)
+    const nextFixed =
+      nextBreakdown.recorrentes.total > 0
+        ? round2(nextBreakdown.recorrentes.total)
+        : currentFixedBaseline;
+    const nextCardsCommitted = round2(Math.max(0, nextBreakdown.cartoes.total));
 
     // a) Timeline: Past vs. Future
     const histByComp = new Map(histSeries.map((p) => [p.competencia, p]));
@@ -316,7 +337,7 @@ export function ProjecaoGraficosTab({
       };
     });
 
-    // b) Termômetro de Folga dos Cartões (Cartão Atacadão, Banco Inter, Cartão Evandro + outros ativos)
+    // b) Card Limits Reference ("Onde passar a compra")
     const activeCards = getActiveCards(db);
     const futureCardComps = Array.from({ length: monthsSpan }, (_, i) =>
       addMonthsToCompetencia(selectedCompetencia, i + 1)
@@ -388,8 +409,8 @@ export function ProjecaoGraficosTab({
         ? [...cardsWithLimit].sort((a, b) => a.slackPct - b.slackPct)[0]
         : cardRows[0] || null;
 
-    // c) Margem Segura para Compra no Mês (Base histórica 6m)
-    const baseEntradas =
+    // Historical 6m baseline for inflows
+    const base6m =
       avgInflows > 0
         ? avgInflows
         : currentCycleInflows > 0
@@ -397,7 +418,7 @@ export function ProjecaoGraficosTab({
           : restock.hasActiveCeiling && restock.tetoAtivo > 0
             ? restock.tetoAtivo
             : 0;
-    const baseLabel =
+    const label6m =
       avgInflows > 0
         ? `Base histórica (${recentInflows.length}m)`
         : currentCycleInflows > 0
@@ -406,23 +427,7 @@ export function ProjecaoGraficosTab({
             ? 'Teto de reposição ativo'
             : 'Sem histórico de entradas';
 
-    const fixosRecorrentesMes = round2(currentBreakdown.recorrentes.total);
-    const parcelasCartoesMes = round2(currentBreakdown.cartoes.total);
-    const totalJaComprometidoMes = round2(fixosRecorrentesMes + parcelasCartoesMes);
-    const margemSeguraBRL = round2(baseEntradas - totalJaComprometidoMes);
-    const margemPct =
-      baseEntradas > 0 ? Math.round((margemSeguraBRL / baseEntradas) * 100) : 0;
-
-    const trafficLight: 'verde' | 'amarelo' | 'vermelho' =
-      baseEntradas <= 0
-        ? 'amarelo'
-        : margemSeguraBRL <= 0 || margemPct < 10
-          ? 'vermelho'
-          : margemPct < 25
-            ? 'amarelo'
-            : 'verde';
-
-    // d) Composição das Saídas (Custo Reposição/Giro vs. Acertos/Transferências de Sócios)
+    // d) Composição das Saídas (Reposição/Giro vs. Acertos Sócios)
     let acertosSociosTotal = 0;
     let acertosSociosCount = 0;
     for (const tx of currentEffectiveTxs) {
@@ -505,16 +510,12 @@ export function ProjecaoGraficosTab({
       cardSlackRows: cardRows,
       totalCardSlackBRL: totalSlack,
       tightestCard: tightest,
-      safeMargin: {
-        baseEntradas,
-        baseLabel,
-        fixosRecorrentesMes,
-        parcelasCartoesMes,
-        totalJaComprometidoMes,
-        margemSeguraBRL,
-        margemPct,
-        trafficLight,
-      },
+      currentCycleFixedBRL: round2(currentBreakdown.recorrentes.total),
+      currentCycleCardsBRL: round2(currentBreakdown.cartoes.total),
+      nextMonthFixedBRL: nextFixed,
+      nextMonthCardsCommittedBRL: nextCardsCommitted,
+      baseEntradas6m: base6m,
+      base6mLabel: label6m,
       composition: {
         custoGiroTotal,
         cartoesTotal: currentBreakdown.cartoes.total,
@@ -529,16 +530,56 @@ export function ProjecaoGraficosTab({
       upcomingDueItems: dueItems.slice(0, 7),
       upcomingDueTotalBRL: totalDueBRL,
     };
-  }, [db, selectedCompetencia, horizon]);
+  }, [db, selectedCompetencia, nextCompetencia, horizon]);
 
   const tightestShortName = tightestCard?.shortName || 'Atacadão';
+  const reserveTargetBRL = thermometerSnapshot?.reserveTargetBRL || 0;
   const hasSimulatedSales = Boolean(
     thermometerSnapshot && thermometerSnapshot.effectiveGrossSales > 0
   );
+  const estimatedNetFromSalesBRL = thermometerSnapshot?.estimatedNetReceiptBRL || 0;
 
-  // Standardized traffic lights + direct guidance message
+  // Card Principal: Folga Global de Compra (Ciclo Atual → Próximo Fechamento)
+  // Folga Global = Recebimento Líquido Estimado − Despesas Recorrentes/Fixas − Compras Parceladas e Faturas Comprometidas Próximo Mês − Reserva/Meta
+  const totalNextCommitmentsWithReserveBRL = round2(
+    nextMonthFixedBRL + nextMonthCardsCommittedBRL + reserveTargetBRL
+  );
+  const folgaGlobalSimuladaBRL = round2(
+    estimatedNetFromSalesBRL - totalNextCommitmentsWithReserveBRL
+  );
+  const folgaGlobalHistorica6mBRL = round2(
+    baseEntradas6m - totalNextCommitmentsWithReserveBRL
+  );
+
+  // Active primary metric uses Simulated when Venda Bruta is informed, else Base histórica 6m
+  const primaryInflowBaseBRL = hasSimulatedSales ? estimatedNetFromSalesBRL : baseEntradas6m;
+  const primaryFolgaGlobalBRL = hasSimulatedSales
+    ? folgaGlobalSimuladaBRL
+    : folgaGlobalHistorica6mBRL;
+  const primaryFolgaPct =
+    primaryInflowBaseBRL > 0 ? Math.round((primaryFolgaGlobalBRL / primaryInflowBaseBRL) * 100) : 0;
+
+  // Preventive Alert: future installments (k/N + committed cards in next month) > 70% of average pass-through
+  const passThroughReferenceFor70Pct =
+    avgMonthlyInflows > 0 ? avgMonthlyInflows : estimatedNetFromSalesBRL;
+  const futureInstallmentsRatioPct =
+    passThroughReferenceFor70Pct > 0
+      ? Math.round((nextMonthCardsCommittedBRL / passThroughReferenceFor70Pct) * 100)
+      : 0;
+  const showFutureInstallments70Alert =
+    passThroughReferenceFor70Pct > 0 && futureInstallmentsRatioPct > 70;
+
+  const folgaTrafficLight: 'verde' | 'amarelo' | 'vermelho' =
+    primaryInflowBaseBRL <= 0
+      ? 'amarelo'
+      : primaryFolgaGlobalBRL <= 0 || primaryFolgaPct < 10
+        ? 'vermelho'
+        : primaryFolgaPct < 25 || showFutureInstallments70Alert
+          ? 'amarelo'
+          : 'verde';
+
   const trafficConfig =
-    safeMargin.trafficLight === 'verde'
+    folgaTrafficLight === 'verde'
       ? {
           badge: 'Margem livre',
           dot: 'bg-[#047857] dark:bg-[#10B981]',
@@ -547,14 +588,14 @@ export function ProjecaoGraficosTab({
           text: 'text-[#047857] dark:text-[#34D399]',
           hint: 'Folga liberada: pode programar a reposição.',
         }
-      : safeMargin.trafficLight === 'amarelo'
+      : folgaTrafficLight === 'amarelo'
         ? {
             badge: 'Atenção',
             dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
             border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
             bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
             text: 'text-[#B45309] dark:text-[#FCD34D]',
-            hint: `Atenção no giro: priorize itens rápidos e evite parcelar no ${tightestShortName}.`,
+            hint: `Atenção no giro: priorize itens rápidos e segure parcelamentos no ${tightestShortName}.`,
           }
         : {
             badge: 'Limite estourado',
@@ -564,35 +605,6 @@ export function ProjecaoGraficosTab({
             text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
             hint: `Margem baixa: evite novas compras no ${tightestShortName}.`,
           };
-
-  const overallCardsTraffic =
-    tightestCard && tightestCard.limit > 0
-      ? tightestCard.slackPct < 15
-        ? {
-            badge: 'Limite estourado',
-            dot: 'bg-[#B91C1C] dark:bg-[#EF4444]',
-            text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
-            hint: `Margem baixa: evite novas compras no ${tightestCard.shortName}.`,
-          }
-        : tightestCard.slackPct < 35
-          ? {
-              badge: 'Atenção',
-              dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
-              text: 'text-[#B45309] dark:text-[#FCD34D]',
-              hint: `Atenção: folga apertada no ${tightestCard.shortName}; prefira outro cartão ou Pix.`,
-            }
-          : {
-              badge: 'Margem livre',
-              dot: 'bg-[#047857] dark:bg-[#10B981]',
-              text: 'text-[#047857] dark:text-[#34D399]',
-              hint: 'Folga liberada: pode programar a reposição.',
-            }
-      : {
-          badge: 'Atenção',
-          dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
-          text: 'text-[#B45309] dark:text-[#FCD34D]',
-          hint: 'Configure os limites dos cartões para acompanhar a folga automática.',
-        };
 
   return (
     <div className="space-y-4">
@@ -616,8 +628,8 @@ export function ProjecaoGraficosTab({
           </div>
           <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
             {isSocio
-              ? 'Resumo operacional enxuto: saldo simulado, margem de compra e folga dos cartões.'
-              : 'Termômetro de vendas, linha do tempo, folga dos cartões e margem segura do ciclo.'}
+              ? 'Visão operacional enxuta: venda bruta, folga global de compra e vencimentos do mês.'
+              : 'Venda bruta, folga global para o próximo fechamento, simulação 70/30 (Zeu) e linha do tempo.'}
           </p>
         </div>
 
@@ -657,7 +669,7 @@ export function ProjecaoGraficosTab({
         </div>
       </section>
 
-      {/* Caixa destacada no topo: Termômetro de Vendas → Repasse & Margem de Compra */}
+      {/* Termômetro de Vendas → Venda Bruta (Ciclo), Taxa de Repasse e Recebimento Líquido Estimado */}
       <GrossSalesThermometerCard
         db={db}
         competencia={selectedCompetencia}
@@ -665,46 +677,60 @@ export function ProjecaoGraficosTab({
         realRole={realRole}
         currentUserEmail={currentUserEmail}
         currentUserName={currentUserName}
-        fixedRecurringBRL={safeMargin.fixosRecorrentesMes}
-        cardInstallmentsMonthBRL={safeMargin.parcelasCartoesMes}
+        fixedRecurringBRL={nextMonthFixedBRL}
+        cardInstallmentsMonthBRL={nextMonthCardsCommittedBRL}
         tightestCardShortName={tightestShortName}
         hideValues={hideValues}
         onSnapshotChange={handleThermometerSnapshot}
         onNotify={onNotify}
       />
 
-      {/* Bloco (c) — Margem Segura para Compra no Mês (Expandable + Comparativo Simulado vs. Base histórica 6m) */}
+      {/* Card Principal: Folga Global de Compra (Ciclo Atual → Próximo Fechamento) */}
       <section className={`rounded-2xl border p-4 sm:p-5 space-y-3 ${trafficConfig.border} ${trafficConfig.bg}`}>
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="space-y-0.5 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+          <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${trafficConfig.dot}`} />
-              <h2 className="text-sm font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
-                Margem Segura para Compra no Mês
+              <h2 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
+                Folga Global de Compra ({formatCompetenciaShort(selectedCompetencia)} →{' '}
+                {formatCompetenciaShort(nextCompetencia)})
               </h2>
               <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-white/85 dark:bg-[#141B29]/85 ${trafficConfig.text}`}>
                 {trafficConfig.badge}
-                {safeMargin.baseEntradas > 0 ? ` · ${hideValues ? '••%' : `${safeMargin.margemPct}%`}` : ''}
+                {primaryInflowBaseBRL > 0 ? ` · ${hideValues ? '••%' : `${primaryFolgaPct}%`}` : ''}
               </span>
             </div>
             <p className={`text-xs font-semibold ${trafficConfig.text}`}>{trafficConfig.hint}</p>
+            {thermometerSnapshot?.latestRecord && thermometerSnapshot.relativeAge && (
+              <p className="text-[11px] text-[#475569] dark:text-[#CBD5E1] inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span>{thermometerSnapshot.relativeAge.label}</span>
+                </span>
+                <span>
+                  · por <strong>{thermometerSnapshot.latestRecord.updatedByName}</strong> em{' '}
+                  {thermometerSnapshot.lastUpdatedExactBR}
+                </span>
+              </p>
+            )}
           </div>
+
           <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
             <div className="text-left sm:text-right">
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-                Base histórica 6m
+                {hasSimulatedSales ? 'Simulado pela venda informada' : 'Base histórica 6m'}
               </span>
               <strong className={`text-2xl font-extrabold num-value ${trafficConfig.text}`}>
-                {formatMoney(safeMargin.margemSeguraBRL, hideValues)}
+                {formatMoney(primaryFolgaGlobalBRL, hideValues)}
               </strong>
             </div>
             <button
               type="button"
-              onClick={() => setMarginDetailsOpen((v) => !v)}
+              onClick={() => setFolgaDetailsOpen((v) => !v)}
               className="min-h-[34px] px-2.5 rounded-lg bg-white/90 dark:bg-[#141B29]/90 border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0] inline-flex items-center gap-1"
             >
-              <span>{marginDetailsOpen ? 'Ocultar' : 'Detalhes'}</span>
-              {marginDetailsOpen ? (
+              <span>{folgaDetailsOpen ? 'Ocultar' : 'Ver detalhes'}</span>
+              {folgaDetailsOpen ? (
                 <ChevronUp className="w-3.5 h-3.5" />
               ) : (
                 <ChevronDown className="w-3.5 h-3.5" />
@@ -712,6 +738,25 @@ export function ProjecaoGraficosTab({
             </button>
           </div>
         </div>
+
+        {/* Preventive Alert when future installments (k/N) exceed 70% of average pass-through */}
+        {showFutureInstallments70Alert && (
+          <div className="rounded-xl border border-[#DC2626]/40 dark:border-[#EF4444]/40 bg-[#FEF2F2] dark:bg-[#EF4444]/15 px-3 py-2 flex items-start gap-2 text-xs text-[#991B1B] dark:text-[#FECACA]">
+            <AlertTriangle className="w-4 h-4 text-[#B91C1C] dark:text-[#FCA5A5] shrink-0 mt-0.5" />
+            <span>
+              <strong>Alerta preventivo (&gt; 70%):</strong> as parcelas futuras (k/N) e faturas
+              comprometidas em {formatCompetenciaShort(nextCompetencia)} (
+              <strong className="num-value">
+                {formatMoney(nextMonthCardsCommittedBRL, hideValues)}
+              </strong>
+              ) já consomem{' '}
+              <strong className="num-value">
+                {hideValues ? '••%' : `${futureInstallmentsRatioPct}%`}
+              </strong>{' '}
+              da média de repasse. Evite novos parcelamentos.
+            </span>
+          </div>
+        )}
 
         {/* Explicit Comparison Strip: "Simulado pela venda informada" vs. "Base histórica 6m" */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
@@ -721,8 +766,8 @@ export function ProjecaoGraficosTab({
                 Simulado pela venda informada
               </span>
               <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
-                {hasSimulatedSales && thermometerSnapshot
-                  ? `Repasse est. ${formatMoney(thermometerSnapshot.estimatedNetReceiptBRL, hideValues)}`
+                {hasSimulatedSales
+                  ? `Repasse est. ${formatMoney(estimatedNetFromSalesBRL, hideValues)}`
                   : 'Informe a Venda Bruta no termômetro acima'}
               </span>
             </div>
@@ -730,14 +775,12 @@ export function ProjecaoGraficosTab({
               className={`text-sm font-extrabold num-value shrink-0 ${
                 !hasSimulatedSales
                   ? 'text-[#64748B] dark:text-[#94A3B8]'
-                  : thermometerSnapshot && thermometerSnapshot.dynamicBuyingMarginBRL <= 0
+                  : folgaGlobalSimuladaBRL <= 0
                     ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
                     : 'text-[#047857] dark:text-[#34D399]'
               }`}
             >
-              {hasSimulatedSales && thermometerSnapshot
-                ? formatMoney(thermometerSnapshot.dynamicBuyingMarginBRL, hideValues)
-                : '—'}
+              {hasSimulatedSales ? formatMoney(folgaGlobalSimuladaBRL, hideValues) : '—'}
             </strong>
           </div>
 
@@ -747,32 +790,38 @@ export function ProjecaoGraficosTab({
                 Base histórica 6m
               </span>
               <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
-                Entradas ref. {formatMoney(safeMargin.baseEntradas, hideValues)}
+                {base6mLabel}: {formatMoney(baseEntradas6m, hideValues)}
               </span>
             </div>
-            <strong className={`text-sm font-extrabold num-value shrink-0 ${trafficConfig.text}`}>
-              {formatMoney(safeMargin.margemSeguraBRL, hideValues)}
+            <strong
+              className={`text-sm font-extrabold num-value shrink-0 ${
+                folgaGlobalHistorica6mBRL <= 0
+                  ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                  : 'text-[#047857] dark:text-[#34D399]'
+              }`}
+            >
+              {formatMoney(folgaGlobalHistorica6mBRL, hideValues)}
             </strong>
           </div>
         </div>
 
-        {/* Comparative Bar */}
+        {/* Comparative Commitment Bar */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1]">
             <span>
-              Comprometido no mês:{' '}
+              Comprometido p/ {formatCompetenciaShort(nextCompetencia)}:{' '}
               <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(safeMargin.totalJaComprometidoMes, hideValues)}
+                {formatMoney(totalNextCommitmentsWithReserveBRL, hideValues)}
               </strong>
             </span>
             <span className="num-value">
-              {safeMargin.baseEntradas > 0
+              {primaryInflowBaseBRL > 0
                 ? hideValues
                   ? '••% usado'
                   : `${Math.min(
                       999,
-                      Math.round((safeMargin.totalJaComprometidoMes / safeMargin.baseEntradas) * 100)
-                    )}% da base histórica 6m`
+                      Math.round((totalNextCommitmentsWithReserveBRL / primaryInflowBaseBRL) * 100)
+                    )}% do repasse`
                 : 'Sem base'}
             </span>
           </div>
@@ -781,65 +830,210 @@ export function ProjecaoGraficosTab({
               className="h-full bg-[#F59E0B] transition-all"
               style={{
                 width: `${
-                  safeMargin.baseEntradas > 0
-                    ? Math.min(100, (safeMargin.fixosRecorrentesMes / safeMargin.baseEntradas) * 100)
+                  primaryInflowBaseBRL > 0
+                    ? Math.min(100, (nextMonthFixedBRL / primaryInflowBaseBRL) * 100)
                     : 0
                 }%`,
               }}
-              title={`Fixos / Recorrentes: ${formatMoney(safeMargin.fixosRecorrentesMes, hideValues)}`}
+              title={`Fixos / Recorrentes: ${formatMoney(nextMonthFixedBRL, hideValues)}`}
             />
             <div
               className="h-full bg-[#0284C7] transition-all"
               style={{
                 width: `${
-                  safeMargin.baseEntradas > 0
+                  primaryInflowBaseBRL > 0
                     ? Math.min(
-                        Math.max(
-                          0,
-                          100 - (safeMargin.fixosRecorrentesMes / safeMargin.baseEntradas) * 100
-                        ),
-                        (safeMargin.parcelasCartoesMes / safeMargin.baseEntradas) * 100
+                        Math.max(0, 100 - (nextMonthFixedBRL / primaryInflowBaseBRL) * 100),
+                        (nextMonthCardsCommittedBRL / primaryInflowBaseBRL) * 100
                       )
                     : 0
                 }%`,
               }}
-              title={`Parcelas / Cartões: ${formatMoney(safeMargin.parcelasCartoesMes, hideValues)}`}
+              title={`Parcelas/Faturas ${formatCompetenciaShort(nextCompetencia)}: ${formatMoney(nextMonthCardsCommittedBRL, hideValues)}`}
             />
           </div>
         </div>
 
-        {/* Expandable 3-Bucket Breakdown */}
-        {marginDetailsOpen && (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+        {/* Expandable 4-Term Breakdown */}
+        {folgaDetailsOpen && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs pt-1">
             <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
               <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-                (+) {safeMargin.baseLabel}
+                (+) {hasSimulatedSales ? 'Recebimento Estimado' : base6mLabel}
               </span>
               <strong className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-                {formatMoney(safeMargin.baseEntradas, hideValues)}
+                {formatMoney(primaryInflowBaseBRL, hideValues)}
               </strong>
             </div>
             <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
               <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-                (−) Fixos / Recorrentes do mês
+                (−) Despesas Fixas / Recorrentes
               </span>
               <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(safeMargin.fixosRecorrentesMes, hideValues)}
+                {formatMoney(nextMonthFixedBRL, hideValues)}
               </strong>
             </div>
             <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
               <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-                (−) Parcelas / Cartões já caídos no mês
+                (−) Parcelas/Faturas ({formatCompetenciaShort(nextCompetencia)})
               </span>
               <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(safeMargin.parcelasCartoesMes, hideValues)}
+                {formatMoney(nextMonthCardsCommittedBRL, hideValues)}
+              </strong>
+            </div>
+            <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
+                (−) Meta / Reserva de Lucro
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(reserveTargetBRL, hideValues)}
               </strong>
             </div>
           </div>
         )}
       </section>
 
-      {/* Bloco (a) — Linha do tempo Passado vs. Futuro (with Compact Mobile Tooltip) */}
+      {/* EXCLUSIVO MODO MASTER: Caixa Recebidos de Zeu + Previsão Gerencial 70/30 (COM/SEM Zeu) */}
+      {/* Nunca exibido para usuários "socio" nem durante o Modo Simulação: Visão Sócio */}
+      {isEffectiveMaster && (
+        <MasterZeuProjectionCard
+          competencia={selectedCompetencia}
+          currentUserEmail={currentUserEmail}
+          currentUserName={currentUserName}
+          estimatedNetReceiptFromSalesBRL={estimatedNetFromSalesBRL}
+          fixedRecurringBRL={currentCycleFixedBRL}
+          cardsInstallmentsCycleBRL={currentCycleCardsBRL}
+          hideValues={hideValues}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Acordeão Recolhido por Padrão: "Onde passar a compra (Limites dos Cartões)" */}
+      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setCardsAccordionOpen((v) => !v)}
+          aria-expanded={cardsAccordionOpen}
+          className="w-full px-4 sm:px-5 py-3.5 text-left flex items-center justify-between gap-3 hover:bg-[#F8FAFC] dark:hover:bg-[#0B0F17]/60 transition-colors"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <CreditCard className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Onde passar a compra (Limites dos Cartões)
+              </h2>
+            </div>
+            <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+              Referência de limite disponível por cartão — não define o teto de compra do mês.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs font-extrabold num-value text-[#334155] dark:text-[#CBD5E1] hidden sm:inline">
+              Limite livre: {formatMoney(totalCardSlackBRL, hideValues)}
+            </span>
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0]">
+              <span>{cardsAccordionOpen ? 'Recolher' : 'Expandir'}</span>
+              {cardsAccordionOpen ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </span>
+          </div>
+        </button>
+
+        {cardsAccordionOpen && (
+          <div className="px-4 sm:px-5 pb-4 pt-1 border-t border-[#E2E8F0] dark:border-[#243044] space-y-3">
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] pt-2">
+              Use estes limites apenas para escolher em qual cartão passar uma compra já aprovada na{' '}
+              <strong>Folga Global de Compra</strong> acima.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {cardSlackRows.map((card) => {
+                const hasLimit = card.limit > 0;
+                const isTight = hasLimit && card.slackPct < 15;
+                const isWarn = hasLimit && card.slackPct >= 15 && card.slackPct < 35;
+                const statusDot = isTight
+                  ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+                  : isWarn
+                    ? 'bg-[#D97706] dark:bg-[#F59E0B]'
+                    : 'bg-[#047857] dark:bg-[#10B981]';
+                const statusText = isTight
+                  ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                  : isWarn
+                    ? 'text-[#B45309] dark:text-[#FCD34D]'
+                    : 'text-[#047857] dark:text-[#34D399]';
+
+                return (
+                  <div
+                    key={card.id}
+                    className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`} />
+                        <span className="truncate">{card.name}</span>
+                      </span>
+                      {hasLimit ? (
+                        <span className={`text-xs font-extrabold num-value ${statusText}`}>
+                          {hideValues ? '••%' : `${card.slackPct}%`}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-[#64748B]">s/ limite</span>
+                      )}
+                    </div>
+
+                    <div className="h-2 w-full rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden flex">
+                      <div
+                        className="h-full bg-[#0057B8] dark:bg-[#3B82F6]"
+                        style={{ width: `${Math.min(100, card.usedPct)}%` }}
+                      />
+                      <div
+                        className="h-full bg-[#F59E0B]"
+                        style={{
+                          width: `${Math.min(100 - Math.min(100, card.usedPct), card.projectedPct)}%`,
+                        }}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1 text-[11px]">
+                      <span className="text-[#64748B] dark:text-[#94A3B8]">Limite livre</span>
+                      <strong className={`num-value font-extrabold ${statusText}`}>
+                        {hasLimit ? formatMoney(card.slackBRL, hideValues) : '—'}
+                      </strong>
+                    </div>
+
+                    <div className="pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1 text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                      <div className="flex justify-between">
+                        <span>Ciclo atual</span>
+                        <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatMoney(card.usedCurrentCycle, hideValues)}
+                        </strong>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Projetado ({horizon})</span>
+                        <strong className="num-value text-[#B45309] dark:text-[#FCD34D]">
+                          {formatMoney(card.projectedFuture, hideValues)}
+                        </strong>
+                      </div>
+                      {hasLimit && (
+                        <div className="flex justify-between">
+                          <span>Fecha {card.closingDay} · Vence {card.dueDay}</span>
+                          <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                            {formatMoney(card.limit, hideValues)}
+                          </strong>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Linha do Tempo Passado vs. Futuro (with Compact Mobile Tooltip) */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
@@ -957,138 +1151,8 @@ export function ProjecaoGraficosTab({
         </div>
       </section>
 
-      {/* Bloco (b) — Termômetro de Folga dos Cartões (Expandable Summary Card) */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="space-y-0.5 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <CreditCard className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
-              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Termômetro de Folga dos Cartões
-              </h2>
-              <span className={`inline-flex items-center gap-1 text-[11px] font-extrabold ${overallCardsTraffic.text}`}>
-                <span className={`w-2 h-2 rounded-full ${overallCardsTraffic.dot}`} />
-                <span>{overallCardsTraffic.badge}</span>
-              </span>
-            </div>
-            <p className={`text-xs font-semibold ${overallCardsTraffic.text}`}>
-              {overallCardsTraffic.hint}
-            </p>
-          </div>
-
-          <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-            <div className="text-left sm:text-right">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-                Folga total ({horizon})
-              </span>
-              <strong className={`text-lg font-extrabold num-value ${overallCardsTraffic.text}`}>
-                {formatMoney(totalCardSlackBRL, hideValues)}
-              </strong>
-            </div>
-            <button
-              type="button"
-              onClick={() => setCardsDetailsOpen((v) => !v)}
-              className="min-h-[34px] px-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0] inline-flex items-center gap-1"
-            >
-              <span>{cardsDetailsOpen ? 'Ocultar' : 'Ver detalhes'}</span>
-              {cardsDetailsOpen ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Always-visible Compact Slack Summary per Card */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          {cardSlackRows.map((card) => {
-            const hasLimit = card.limit > 0;
-            const isTight = hasLimit && card.slackPct < 15;
-            const isWarn = hasLimit && card.slackPct >= 15 && card.slackPct < 35;
-            const statusDot = isTight
-              ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
-              : isWarn
-                ? 'bg-[#D97706] dark:bg-[#F59E0B]'
-                : 'bg-[#047857] dark:bg-[#10B981]';
-            const statusText = isTight
-              ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
-              : isWarn
-                ? 'text-[#B45309] dark:text-[#FCD34D]'
-                : 'text-[#047857] dark:text-[#34D399]';
-
-            return (
-              <div
-                key={card.id}
-                className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-1.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`} />
-                    <span className="truncate">{card.shortName}</span>
-                  </span>
-                  {hasLimit ? (
-                    <span className={`text-xs font-extrabold num-value ${statusText}`}>
-                      {hideValues ? '••%' : `${card.slackPct}%`}
-                    </span>
-                  ) : (
-                    <span className="text-[10px] text-[#64748B]">s/ limite</span>
-                  )}
-                </div>
-
-                <div className="h-2 w-full rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden flex">
-                  <div
-                    className="h-full bg-[#0057B8] dark:bg-[#3B82F6]"
-                    style={{ width: `${Math.min(100, card.usedPct)}%` }}
-                  />
-                  <div
-                    className="h-full bg-[#F59E0B]"
-                    style={{
-                      width: `${Math.min(100 - Math.min(100, card.usedPct), card.projectedPct)}%`,
-                    }}
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-1 text-[11px]">
-                  <span className="text-[#64748B] dark:text-[#94A3B8]">Folga</span>
-                  <strong className={`num-value font-extrabold ${statusText}`}>
-                    {hasLimit ? formatMoney(card.slackBRL, hideValues) : '—'}
-                  </strong>
-                </div>
-
-                {cardsDetailsOpen && (
-                  <div className="pt-1.5 mt-1 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1 text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                    <div className="flex justify-between">
-                      <span>Ciclo atual</span>
-                      <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatMoney(card.usedCurrentCycle, hideValues)}
-                      </strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Projetado ({horizon})</span>
-                      <strong className="num-value text-[#B45309] dark:text-[#FCD34D]">
-                        {formatMoney(card.projectedFuture, hideValues)}
-                      </strong>
-                    </div>
-                    {hasLimit && (
-                      <div className="flex justify-between">
-                        <span>Limite · fecha {card.closingDay} / vence {card.dueDay}</span>
-                        <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                          {formatMoney(card.limit, hideValues)}
-                        </strong>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Bloco (d) — Composição das Saídas & Próximos Vencimentos (Expandable Summary Cards) */}
+      {/* Composição das Saídas & Próximos Vencimentos (Expandable Summary Cards) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Composição das Saídas */}
         <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
@@ -1123,7 +1187,6 @@ export function ProjecaoGraficosTab({
 
           {compositionDetailsOpen && (
             <div className="space-y-3 pt-1">
-              {/* Grupo 1: Custo de Reposição / Giro */}
               <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC]">
@@ -1184,7 +1247,6 @@ export function ProjecaoGraficosTab({
                 </div>
               </div>
 
-              {/* Grupo 2: Acertos / Transferências de Sócios */}
               <div className="rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] p-3.5 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
@@ -1212,7 +1274,6 @@ export function ProjecaoGraficosTab({
           )}
         </section>
 
-        {/* Próximos Vencimentos do Ciclo */}
         <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
@@ -1293,7 +1354,11 @@ export function ProjecaoGraficosTab({
           ) : (
             <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 flex items-center justify-between gap-2 text-xs">
               <span className="text-[#475569] dark:text-[#CBD5E1] truncate">
-                Próximo: <strong className="text-[#0F172A] dark:text-[#F8FAFC]">{upcomingDueItems[0].title}</strong> ({formatISOToBR(upcomingDueItems[0].dueDate)})
+                Próximo:{' '}
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                  {upcomingDueItems[0].title}
+                </strong>{' '}
+                ({formatISOToBR(upcomingDueItems[0].dueDate)})
               </span>
               <strong className="num-value font-extrabold text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
                 {formatMoney(upcomingDueItems[0].amount, hideValues)}

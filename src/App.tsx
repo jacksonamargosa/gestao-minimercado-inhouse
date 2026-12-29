@@ -4526,13 +4526,13 @@ export default function App() {
 
       {/* FIXED Top Header — Never has overflow-hidden ancestors */}
       <header className="print:hidden fixed top-0 inset-x-0 z-40 bg-white/95 dark:bg-[#141B29]/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-[#243044]">
-        {/* Mobile Compact Header (< md, or forced when displayMode === 'compact') — Zero overlap between InHouse and Instalar */}
+        {/* Mobile Compact Header (< md, or forced when displayMode === 'compact') — Zero overlap between InHouse, role badge and Instalar */}
         <div
           className={`${
             isCompactMode ? 'flex' : 'flex md:hidden'
-          } h-14 ${isCompactMode ? 'max-w-md mx-auto' : 'w-full'} px-2.5 sm:px-3 items-center justify-between gap-2`}
+          } h-14 ${isCompactMode ? 'max-w-md mx-auto' : 'w-full'} px-2.5 sm:px-3 items-center justify-between gap-2 overflow-hidden`}
         >
-          <div className="flex items-center gap-1.5 min-w-0 shrink">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
             <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white flex items-center justify-center shrink-0">
               <Store className="w-4 h-4" />
             </div>
