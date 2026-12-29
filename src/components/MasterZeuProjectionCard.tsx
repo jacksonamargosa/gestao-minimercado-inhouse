@@ -11,6 +11,11 @@ import {
   UserCheck,
   Wallet,
 } from 'lucide-react';
+import type {
+  CycleSimulationState,
+  LocalFinanceDB,
+  SimulationCloudSettings,
+} from '../types/finance';
 import {
   computeMasterProjection7030,
   deleteZeuReceiptItem,
@@ -28,6 +33,7 @@ import {
 } from '../utils/format';
 
 interface MasterZeuProjectionCardProps {
+  db: LocalFinanceDB;
   competencia: string;
   currentUserEmail: string;
   currentUserName: string;
@@ -35,6 +41,15 @@ interface MasterZeuProjectionCardProps {
   fixedRecurringBRL: number;
   cardsInstallmentsCycleBRL: number;
   hideValues: boolean;
+  onUpdateCycleSimulation?: (
+    competencia: string,
+    updater: (prev: CycleSimulationState) => CycleSimulationState,
+    summary: string
+  ) => void;
+  onUpdateSimulationSettings?: (
+    patch: Partial<SimulationCloudSettings>,
+    summary: string
+  ) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -55,6 +70,7 @@ function defaultDateForCycle(competencia: string): string {
 }
 
 export function MasterZeuProjectionCard({
+  db,
   competencia,
   currentUserEmail,
   currentUserName,
@@ -62,12 +78,10 @@ export function MasterZeuProjectionCard({
   fixedRecurringBRL,
   cardsInstallmentsCycleBRL,
   hideValues,
+  onUpdateCycleSimulation,
+  onUpdateSimulationSettings,
   onNotify,
 }: MasterZeuProjectionCardProps) {
-  const [items, setItems] = useState<ZeuReceiptSimItem[]>([]);
-  const [includeZeu, setIncludeZeu] = useState<boolean>(
-    () => loadZeuReceiptsSimStore().includeZeuInProjection
-  );
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
   const [detailsOpen, setDetailsOpen] = useState(false);
 
@@ -79,10 +93,28 @@ export function MasterZeuProjectionCard({
   const [noteInput, setNoteInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Cloud-first state from LocalFinanceDB, with localStorage strictly as temporary offline fallback
+  const cloudCycleSim = db.simulationByCycle?.[competencia];
+  const items: ZeuReceiptSimItem[] = useMemo(() => {
+    const raw = cloudCycleSim
+      ? cloudCycleSim.zeuReceipts || []
+      : getZeuReceiptsForCycle(competencia);
+    return [...raw].sort(
+      (a, b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt)
+    );
+  }, [cloudCycleSim, competencia]);
+
+  const includeZeu: boolean = useMemo(() => {
+    if (cloudCycleSim && typeof cloudCycleSim.includeZeuInProjection === 'boolean') {
+      return cloudCycleSim.includeZeuInProjection;
+    }
+    if (db.simulationSettings && typeof db.simulationSettings.includeZeuInProjection === 'boolean') {
+      return db.simulationSettings.includeZeuInProjection;
+    }
+    return loadZeuReceiptsSimStore().includeZeuInProjection;
+  }, [cloudCycleSim, db.simulationSettings]);
+
   useEffect(() => {
-    const store = loadZeuReceiptsSimStore();
-    setIncludeZeu(store.includeZeuInProjection);
-    setItems(getZeuReceiptsForCycle(competencia));
     setDateInput(defaultDateForCycle(competencia));
     setEditingId(null);
     setAmountInput('');
@@ -119,12 +151,27 @@ export function MasterZeuProjectionCard({
 
   const handleToggleIncludeZeu = () => {
     const nextVal = !includeZeu;
-    setIncludeZeu(nextVal);
     setIncludeZeuInProjection(nextVal);
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => ({
+        ...prev,
+        includeZeuInProjection: nextVal,
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUserEmail,
+      }),
+      nextVal
+        ? `Simulação 70/30 (${formatCompetenciaShort(competencia)}): COM Zeu`
+        : `Simulação 70/30 (${formatCompetenciaShort(competencia)}): SEM Zeu`
+    );
+    onUpdateSimulationSettings?.(
+      { includeZeuInProjection: nextVal },
+      nextVal ? 'Preferência 70/30: COM Zeu' : 'Preferência 70/30: SEM Zeu'
+    );
     onNotify?.(
       nextVal
-        ? 'Simulação 70/30 atualizada: COM Recebidos de Zeu.'
-        : 'Simulação 70/30 atualizada: SEM Recebidos de Zeu.'
+        ? 'Simulação 70/30 atualizada e sincronizada: COM Recebidos de Zeu.'
+        : 'Simulação 70/30 atualizada e sincronizada: SEM Recebidos de Zeu.'
     );
   };
 
@@ -159,7 +206,7 @@ export function MasterZeuProjectionCard({
       return;
     }
 
-    upsertZeuReceiptItem({
+    const saved = upsertZeuReceiptItem({
       id: editingId || undefined,
       competencia,
       date: dateInput,
@@ -169,7 +216,27 @@ export function MasterZeuProjectionCard({
       updatedByEmail: currentUserEmail,
     });
 
-    setItems(getZeuReceiptsForCycle(competencia));
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => {
+        const list = prev.zeuReceipts || [];
+        const nextList = editingId
+          ? list.some((x) => x.id === editingId)
+            ? list.map((x) => (x.id === editingId ? saved : x))
+            : [saved, ...list]
+          : [saved, ...list];
+        return {
+          ...prev,
+          zeuReceipts: nextList,
+          updatedAt: saved.updatedAt,
+          updatedBy: currentUserEmail,
+        };
+      },
+      editingId
+        ? `Recebidos de Zeu editado (${formatCompetenciaShort(competencia)})`
+        : `Recebidos de Zeu +${formatMoney(parsedAmount, false)} (${formatCompetenciaShort(competencia)})`
+    );
+
     setNowTick(new Date());
     setFormOpen(false);
     setEditingId(null);
@@ -178,14 +245,23 @@ export function MasterZeuProjectionCard({
     setFormError(null);
     onNotify?.(
       editingId
-        ? 'Depósito de Zeu atualizado na simulação (sem alterar lançamentos reais).'
-        : 'Depósito de Zeu adicionado ao acumulador do ciclo (sem alterar lançamentos reais).'
+        ? 'Depósito de Zeu atualizado e sincronizado (sem alterar lançamentos reais).'
+        : 'Depósito de Zeu adicionado e sincronizado no acumulador do ciclo.'
     );
   };
 
   const handleDeleteItem = (item: ZeuReceiptSimItem) => {
     deleteZeuReceiptItem(competencia, item.id);
-    setItems(getZeuReceiptsForCycle(competencia));
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => ({
+        ...prev,
+        zeuReceipts: (prev.zeuReceipts || []).filter((x) => x.id !== item.id),
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUserEmail,
+      }),
+      `Depósito de Zeu removido (${formatCompetenciaShort(competencia)})`
+    );
     setNowTick(new Date());
     if (editingId === item.id) {
       setEditingId(null);

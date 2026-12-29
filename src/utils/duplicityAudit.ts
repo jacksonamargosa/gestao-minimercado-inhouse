@@ -77,6 +77,9 @@ export interface SnapshotOriginInfo {
   originLabel: string;
   originTone: 'sheets' | 'local_pending' | 'offline_cache';
   lastSyncedAt: string | null;
+  lastUpdatedAt: string | null;
+  lastUpdatedTimeShort: string;
+  auditSealLabel: string;
   competencia: string;
   cycleTxCount: number;
   cycleOperationalTotalBRL: number;
@@ -215,7 +218,7 @@ function describeKeepReason(tx: FinanceTransaction): string {
 export function computeCycleSnapshotHash(
   db: LocalFinanceDB,
   competencia: string
-): { hash: string; count: number; totalBRL: number } {
+): { hash: string; count: number; totalBRL: number; latestActivityAt: string | null } {
   const effective = getEffectiveTransactionsForCompetencia(db, competencia).filter(
     (tx) => !classifyTransactionFlow(tx, competencia).isNaoSaida
   );
@@ -228,8 +231,35 @@ export function computeCycleSnapshotHash(
     })
     .sort();
 
+  // Include cloud-synced cycle simulation state (Venda Bruta, Recebidos de Zeu, toggle COM/SEM Zeu, reserva)
+  // and confirmed invoices in the deterministic parity hash so PC & Mobile match 100%.
+  const sim = db.simulationByCycle?.[competencia];
+  const simGrossSig = (sim?.grossSalesRecords || [])
+    .map((r) => `${r.id}|${r.referenceDate}|${r.mode}|${Math.round(Number(r.amount || 0) * 100)}`)
+    .sort()
+    .join(',');
+  const simZeuSig = (sim?.zeuReceipts || [])
+    .map((z) => `${z.id}|${z.date}|${Math.round(Number(z.amount || 0) * 100)}`)
+    .sort()
+    .join(',');
+  const includeZeuFlag =
+    sim?.includeZeuInProjection ?? db.simulationSettings?.includeZeuInProjection ?? true;
+  const reserveCents = Math.round(Number(sim?.reserveTargetBRL || 0) * 100);
+  const invRecs = db.invoiceReconciliationByCycle?.[competencia] || [];
+  const invSig = invRecs
+    .map(
+      (rec) =>
+        `${rec.cardName.toLowerCase()}|${Math.round(Number(rec.resumoTotalBRL || 0) * 100)}|${
+          rec.adjustmentConfirmed ? 1 : 0
+        }`
+    )
+    .sort()
+    .join(',');
+
   let h = 0x811c9dc5;
-  const raw = `${competencia}#${sortedSignatures.join(';')}`;
+  const raw = `${competencia}#${sortedSignatures.join(';')}#GS:${simGrossSig}#ZEU:${simZeuSig}|INC:${
+    includeZeuFlag ? 1 : 0
+  }|RES:${reserveCents}#INV:${invSig}`;
   for (let i = 0; i < raw.length; i += 1) {
     h ^= raw.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
@@ -238,7 +268,25 @@ export function computeCycleSnapshotHash(
   const totalBRL = Number(
     effective.reduce((acc, tx) => acc + Number(tx.amount || 0), 0).toFixed(2)
   );
-  return { hash, count: effective.length, totalBRL };
+
+  // Determine latest activity timestamp across cycle txs, simulation, invoice reconciliation and last sheet sync
+  const candidateTimestamps: string[] = [];
+  if (db.sheetsMeta?.lastSyncedAt) candidateTimestamps.push(db.sheetsMeta.lastSyncedAt);
+  if (sim?.updatedAt) candidateTimestamps.push(sim.updatedAt);
+  if (db.simulationSettings?.updatedAt) candidateTimestamps.push(db.simulationSettings.updatedAt);
+  for (const rec of invRecs) {
+    if (rec.updatedAt) candidateTimestamps.push(rec.updatedAt);
+  }
+  for (const tx of effective) {
+    if (tx.updatedAt) candidateTimestamps.push(tx.updatedAt);
+  }
+  const validDates = candidateTimestamps
+    .map((iso) => ({ iso, ms: Date.parse(iso) }))
+    .filter((entry) => Number.isFinite(entry.ms))
+    .sort((a, b) => b.ms - a.ms);
+  const latestActivityAt = validDates[0]?.iso || null;
+
+  return { hash, count: effective.length, totalBRL, latestActivityAt };
 }
 
 /**
@@ -729,6 +777,30 @@ export function buildCycleComparisonDiff(params: {
   };
 }
 
+function formatShortCompetenciaSeal(competencia: string): string {
+  const m = /^(\d{4})-(\d{2})$/.exec((competencia || '').trim());
+  if (!m) return competencia;
+  const months = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+  const idx = Number.parseInt(m[2], 10) - 1;
+  return `${months[idx] || m[2]}/${m[1].slice(2)}`;
+}
+
+function formatTimeHHMMBR(iso: string | null): string {
+  if (!iso) return '--:--';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '--:--';
+  try {
+    return new Intl.DateTimeFormat('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(dt);
+  } catch {
+    return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+  }
+}
+
 export function getSnapshotOriginInfo(params: {
   db: LocalFinanceDB;
   competencia: string;
@@ -737,8 +809,12 @@ export function getSnapshotOriginInfo(params: {
   pendingSyncCount: number;
 }): SnapshotOriginInfo {
   const { db, competencia, isOnline, hasGoogleToken, pendingSyncCount } = params;
-  const { hash, count, totalBRL } = computeCycleSnapshotHash(db, competencia);
+  const { hash, count, totalBRL, latestActivityAt } = computeCycleSnapshotHash(db, competencia);
   const lastSyncedAt = db.sheetsMeta?.lastSyncedAt || null;
+  const lastUpdatedAt = latestActivityAt || lastSyncedAt;
+  const lastUpdatedTimeShort = formatTimeHHMMBR(lastUpdatedAt);
+  const shortHash = hash.slice(0, 6);
+  const auditSealLabel = `${formatShortCompetenciaSeal(competencia)} · #${shortHash} · ${lastUpdatedTimeShort}`;
 
   let originLabel = 'Cache Local (Offline)';
   let originTone: SnapshotOriginInfo['originTone'] = 'offline_cache';
@@ -761,6 +837,9 @@ export function getSnapshotOriginInfo(params: {
     originLabel,
     originTone,
     lastSyncedAt,
+    lastUpdatedAt,
+    lastUpdatedTimeShort,
+    auditSealLabel,
     competencia,
     cycleTxCount: count,
     cycleOperationalTotalBRL: totalBRL,

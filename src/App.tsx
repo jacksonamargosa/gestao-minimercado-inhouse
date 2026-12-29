@@ -35,6 +35,7 @@ import type {
   CashflowCheckpoint,
   CategoryConfig,
   CreditCardConfig,
+  CycleSimulationState,
   DisplayMode,
   DuplicateConflictPair,
   DuplicateResolutionDecision,
@@ -56,6 +57,7 @@ import type {
   SheetComparisonReport,
   SheetConflictItem,
   ShoppbudTracker,
+  SimulationCloudSettings,
   TrashItem,
   UserRole,
 } from './types/finance';
@@ -393,7 +395,18 @@ export default function App() {
 
   // Navigation & UI state (5 tabs: Balanço, Entradas, Saídas, Extrato, Fechamento)
   const [activeTab, setActiveTab] = useState<MainTab>('balanco');
-  const [selectedCompetencia, setSelectedCompetencia] = useState<string>(getCurrentCompetencia);
+  const [selectedCompetencia, setSelectedCompetencia] = useState<string>(() =>
+    db.activeCycleId && /^\d{4}-\d{2}$/.test(db.activeCycleId)
+      ? db.activeCycleId
+      : getCurrentCompetencia()
+  );
+  const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
+
+  useEffect(() => {
+    const handleSwUpdate = () => setSwUpdateAvailable(true);
+    window.addEventListener('inhouse:sw-update-available', handleSwUpdate);
+    return () => window.removeEventListener('inhouse:sw-update-available', handleSwUpdate);
+  }, []);
   const [selectedPaymentFilter, setSelectedPaymentFilter] = useState<OfficialPaymentFilter>('Todos');
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const [auditDrawerSection, setAuditDrawerSection] = useState<AuditDrawerSection>('checkpoint');
@@ -440,6 +453,142 @@ export default function App() {
       return true;
     },
     [outdatedRemoteVersion, notify]
+  );
+
+  const pushConfigToSheetsBackground = useCallback(
+    async (nextDb: LocalFinanceDB) => {
+      const sheetId = nextDb.sheetsMeta.spreadsheetId?.trim();
+      if (!sheetId) return;
+      const token = accessToken || getCachedAccessToken();
+      if (!token) return;
+      try {
+        await syncConfigUsuariosBackground(token, sheetId, nextDb);
+        setDb((prev) => ({
+          ...prev,
+          sheetsMeta: {
+            ...prev.sheetsMeta,
+            lastSyncedAt: new Date().toISOString(),
+          },
+        }));
+      } catch (err) {
+        if (err instanceof WorkspaceAuthError) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        }
+      }
+    },
+    [accessToken]
+  );
+
+  const handleChangeCompetencia = useCallback(
+    (nextComp: string) => {
+      if (!/^\d{4}-\d{2}$/.test(nextComp)) return;
+      setSelectedCompetencia(nextComp);
+      if (dbRef.current.activeCycleId === nextComp) return;
+      const nowIso = new Date().toISOString();
+      const prevSettings = dbRef.current.simulationSettings;
+      const nextDb: LocalFinanceDB = {
+        ...dbRef.current,
+        activeCycleId: nextComp,
+        simulationSettings: {
+          allowSocioEdit: prevSettings?.allowSocioEdit ?? true,
+          manualPassThroughPctOverride: prevSettings?.manualPassThroughPctOverride ?? null,
+          activeSource: prevSettings?.activeSource ?? 'manual',
+          includeZeuInProjection: prevSettings?.includeZeuInProjection ?? true,
+          updatedAt: nowIso,
+          updatedBy: session?.email || prevSettings?.updatedBy || 'master',
+        },
+      };
+      dbRef.current = nextDb;
+      saveLocalDB(nextDb);
+      setDb(nextDb);
+      if (isOnline && (accessToken || getCachedAccessToken())) {
+        void pushConfigToSheetsBackground(nextDb);
+      }
+    },
+    [isOnline, accessToken, session?.email, pushConfigToSheetsBackground]
+  );
+
+  const handleUpdateCycleSimulation = useCallback(
+    (
+      competencia: string,
+      updater: (prev: CycleSimulationState) => CycleSimulationState,
+      summary: string
+    ) => {
+      if (!guardVersionWrite('Simulação do ciclo')) return;
+      const nowIso = new Date().toISOString();
+      const actor = session?.email || 'master';
+      const defaultIncludeZeu =
+        dbRef.current.simulationSettings?.includeZeuInProjection ?? true;
+      const prevSim: CycleSimulationState = dbRef.current.simulationByCycle?.[competencia] || {
+        cycleId: competencia,
+        grossSalesRecords: [],
+        zeuReceipts: [],
+        includeZeuInProjection: defaultIncludeZeu,
+        updatedAt: nowIso,
+        updatedBy: actor,
+      };
+      const updatedSim: CycleSimulationState = {
+        ...updater(prevSim),
+        cycleId: competencia,
+        updatedAt: nowIso,
+        updatedBy: actor,
+      };
+      const baseDb: LocalFinanceDB = {
+        ...dbRef.current,
+        activeCycleId: competencia,
+        simulationByCycle: {
+          ...(dbRef.current.simulationByCycle || {}),
+          [competencia]: updatedSim,
+        },
+      };
+      const loggedDb = appendAuditLog(baseDb, actor, 'Simulação na nuvem', summary);
+      const hasCloudToken = isOnline && Boolean(accessToken || getCachedAccessToken());
+      const nextDb = hasCloudToken ? loggedDb : enqueuePendingSync(loggedDb, 'other', summary);
+      dbRef.current = nextDb;
+      saveLocalDB(nextDb);
+      setDb(nextDb);
+      if (hasCloudToken) {
+        void pushConfigToSheetsBackground(nextDb);
+      }
+    },
+    [guardVersionWrite, session?.email, isOnline, accessToken, pushConfigToSheetsBackground]
+  );
+
+  const handleUpdateSimulationSettings = useCallback(
+    (patch: Partial<SimulationCloudSettings>, summary: string) => {
+      if (!guardVersionWrite('Configuração de simulação')) return;
+      const nowIso = new Date().toISOString();
+      const actor = session?.email || 'master';
+      const prevSettings: SimulationCloudSettings = dbRef.current.simulationSettings || {
+        allowSocioEdit: true,
+        manualPassThroughPctOverride: null,
+        activeSource: 'manual',
+        includeZeuInProjection: true,
+        updatedAt: nowIso,
+        updatedBy: actor,
+      };
+      const nextSettings: SimulationCloudSettings = {
+        ...prevSettings,
+        ...patch,
+        updatedAt: nowIso,
+        updatedBy: actor,
+      };
+      const baseDb: LocalFinanceDB = {
+        ...dbRef.current,
+        simulationSettings: nextSettings,
+      };
+      const loggedDb = appendAuditLog(baseDb, actor, 'Configuração simulação', summary);
+      const hasCloudToken = isOnline && Boolean(accessToken || getCachedAccessToken());
+      const nextDb = hasCloudToken ? loggedDb : enqueuePendingSync(loggedDb, 'other', summary);
+      dbRef.current = nextDb;
+      saveLocalDB(nextDb);
+      setDb(nextDb);
+      if (hasCloudToken) {
+        void pushConfigToSheetsBackground(nextDb);
+      }
+    },
+    [guardVersionWrite, session?.email, isOnline, accessToken, pushConfigToSheetsBackground]
   );
 
   useEffect(() => {
@@ -614,6 +763,9 @@ export default function App() {
         if (cancelled) return;
         if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
           setOutdatedRemoteVersion(remoteSyncVersion);
+        }
+        if (mergedDb.activeCycleId && /^\d{4}-\d{2}$/.test(mergedDb.activeCycleId)) {
+          setSelectedCompetencia(mergedDb.activeCycleId);
         }
         setDb({
           ...mergedDb,
@@ -1072,6 +1224,9 @@ export default function App() {
       if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
         setOutdatedRemoteVersion(remoteSyncVersion);
       }
+      if (mergedDb.activeCycleId && /^\d{4}-\d{2}$/.test(mergedDb.activeCycleId)) {
+        setSelectedCompetencia(mergedDb.activeCycleId);
+      }
       setDb({
         ...mergedDb,
         sheetsMeta: {
@@ -1269,6 +1424,9 @@ export default function App() {
         });
       if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
         setOutdatedRemoteVersion(remoteSyncVersion);
+      }
+      if (mergedDb.activeCycleId && /^\d{4}-\d{2}$/.test(mergedDb.activeCycleId)) {
+        setSelectedCompetencia(mergedDb.activeCycleId);
       }
       setDb(
         appendAuditLog(
@@ -2160,93 +2318,99 @@ export default function App() {
 
   const handleRecordInvoiceReconciliation = (rec: InvoiceReconciliationRecord) => {
     const actor = session?.email || 'master';
-    setDb((prev) => {
-      const existingList = prev.invoiceReconciliationByCycle?.[rec.competencia] || [];
-      const filtered = existingList.filter(
-        (item) => item.cardName.toLowerCase() !== rec.cardName.toLowerCase()
-      );
-      const nextByCycle = {
-        ...(prev.invoiceReconciliationByCycle || {}),
-        [rec.competencia]: [...filtered, rec],
-      };
-      const detail = `Conferência Resumo vs. Lançamentos (${rec.cardName} · ${rec.competencia}): diferença ${formatMoney(
-        rec.diffBRL,
-        false
-      )}${rec.adjustmentLineAdded ? ' (Ajuste/Encargos adicionado)' : ''}`;
-      return enqueuePendingSync(
-        appendAuditLog(
-          { ...prev, invoiceReconciliationByCycle: nextByCycle },
-          actor,
-          'Conferência de fatura',
-          detail
-        ),
-        'tx',
-        detail
-      );
-    });
+    const prev = dbRef.current;
+    const existingList = prev.invoiceReconciliationByCycle?.[rec.competencia] || [];
+    const filtered = existingList.filter(
+      (item) => item.cardName.toLowerCase() !== rec.cardName.toLowerCase()
+    );
+    const nextByCycle = {
+      ...(prev.invoiceReconciliationByCycle || {}),
+      [rec.competencia]: [...filtered, rec],
+    };
+    const detail = `Conferência Resumo vs. Lançamentos (${rec.cardName} · ${rec.competencia}): diferença ${formatMoney(
+      rec.diffBRL,
+      false
+    )}${rec.adjustmentLineAdded ? ' (Ajuste/Encargos adicionado)' : ''}`;
+    const loggedDb = appendAuditLog(
+      { ...prev, invoiceReconciliationByCycle: nextByCycle },
+      actor,
+      'Conferência de fatura',
+      detail
+    );
+    const hasCloudToken = isOnline && Boolean(accessToken || getCachedAccessToken());
+    const nextDb = hasCloudToken ? loggedDb : enqueuePendingSync(loggedDb, 'tx', detail);
+    dbRef.current = nextDb;
+    saveLocalDB(nextDb);
+    setDb(nextDb);
+    if (hasCloudToken) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
   };
 
   const handleConfirmInvoiceAdjustment = (competencia: string, cardName: string) => {
     const actor = session?.email || 'master';
     const nowIso = new Date().toISOString();
-    setDb((prev) => {
-      const existingList = prev.invoiceReconciliationByCycle?.[competencia] || [];
-      const exists = existingList.some(
-        (item) => item.cardName.toLowerCase() === cardName.toLowerCase()
+    const prev = dbRef.current;
+    const existingList = prev.invoiceReconciliationByCycle?.[competencia] || [];
+    const exists = existingList.some(
+      (item) => item.cardName.toLowerCase() === cardName.toLowerCase()
+    );
+    let updated: InvoiceReconciliationRecord[];
+    if (exists) {
+      updated = existingList.map((item) =>
+        item.cardName.toLowerCase() === cardName.toLowerCase()
+          ? { ...item, adjustmentConfirmed: true, updatedAt: nowIso }
+          : item
       );
-      let updated: InvoiceReconciliationRecord[];
-      if (exists) {
-        updated = existingList.map((item) =>
-          item.cardName.toLowerCase() === cardName.toLowerCase()
-            ? { ...item, adjustmentConfirmed: true, updatedAt: nowIso }
-            : item
-        );
-      } else {
-        const cardNetTotal = Number(
-          prev.transactions
-            .filter(
-              (tx) =>
-                tx.competencia === competencia &&
-                (tx.cardName || '').toLowerCase() === cardName.toLowerCase() &&
-                !tx.linkedInvoiceId &&
-                tx.flowClassification !== 'nao_saida' &&
-                !tx.isPartnerAdvance
-            )
-            .reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0)
-            .toFixed(2)
-        );
-        updated = [
-          ...existingList,
-          {
-            competencia,
-            cardName,
-            resumoTotalBRL: cardNetTotal,
-            lancamentosTotalBRL: cardNetTotal,
-            diffBRL: 0,
-            adjustmentLineAdded: false,
-            adjustmentConfirmed: true,
-            updatedAt: nowIso,
-          },
-        ];
-      }
-      const detail = `Fatura ${cardName} (${competencia}) marcada como conferida sem alterar valores líquidos.`;
-      return enqueuePendingSync(
-        appendAuditLog(
-          {
-            ...prev,
-            invoiceReconciliationByCycle: {
-              ...(prev.invoiceReconciliationByCycle || {}),
-              [competencia]: updated,
-            },
-          },
-          actor,
-          'Fatura marcada como conferida',
-          detail
-        ),
-        'closing',
-        detail
+    } else {
+      const cardNetTotal = Number(
+        prev.transactions
+          .filter(
+            (tx) =>
+              tx.competencia === competencia &&
+              (tx.cardName || '').toLowerCase() === cardName.toLowerCase() &&
+              !tx.linkedInvoiceId &&
+              tx.flowClassification !== 'nao_saida' &&
+              !tx.isPartnerAdvance
+          )
+          .reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0)
+          .toFixed(2)
       );
-    });
+      updated = [
+        ...existingList,
+        {
+          competencia,
+          cardName,
+          resumoTotalBRL: cardNetTotal,
+          lancamentosTotalBRL: cardNetTotal,
+          diffBRL: 0,
+          adjustmentLineAdded: false,
+          adjustmentConfirmed: true,
+          updatedAt: nowIso,
+        },
+      ];
+    }
+    const detail = `Fatura ${cardName} (${competencia}) marcada como conferida sem alterar valores líquidos.`;
+    const loggedDb = appendAuditLog(
+      {
+        ...prev,
+        invoiceReconciliationByCycle: {
+          ...(prev.invoiceReconciliationByCycle || {}),
+          [competencia]: updated,
+        },
+      },
+      actor,
+      'Fatura marcada como conferida',
+      detail
+    );
+    const hasCloudToken = isOnline && Boolean(accessToken || getCachedAccessToken());
+    const nextDb = hasCloudToken ? loggedDb : enqueuePendingSync(loggedDb, 'closing', detail);
+    dbRef.current = nextDb;
+    saveLocalDB(nextDb);
+    setDb(nextDb);
+    if (hasCloudToken) {
+      void pushConfigToSheetsBackground(nextDb);
+    }
     notify(`Fatura ${cardName} (${competencia}) marcada como conferida.`);
   };
 
@@ -2479,30 +2643,6 @@ export default function App() {
     );
   };
 
-  const pushConfigToSheetsBackground = useCallback(
-    async (nextDb: LocalFinanceDB) => {
-      const sheetId = nextDb.sheetsMeta.spreadsheetId?.trim();
-      if (!sheetId) return;
-      const token = accessToken || getCachedAccessToken();
-      if (!token) return;
-      try {
-        await syncConfigUsuariosBackground(token, sheetId, nextDb);
-        setDb((prev) => ({
-          ...prev,
-          sheetsMeta: {
-            ...prev.sheetsMeta,
-            lastSyncedAt: new Date().toISOString(),
-          },
-        }));
-      } catch (err) {
-        if (err instanceof WorkspaceAuthError) {
-          clearCachedAccessToken();
-          setAccessToken(null);
-        }
-      }
-    },
-    [accessToken]
-  );
 
   const handleAddCheckpoint = (checkpoint: CashflowCheckpoint) => {
     if (accessStatus.role !== 'master') return;
@@ -4652,33 +4792,41 @@ export default function App() {
             </span>
           </div>
 
-          {/* Desktop Navigation Tabs — horizontal scroll only on this strip if viewport is tight */}
+          {/* Desktop Navigation Tabs — Compact labels below 2xl so "Lançamento Rápido" never clips before Master | Visão Sócio */}
           <nav
             aria-label="Navegação desktop"
-            className="flex items-center gap-1 min-w-0 overflow-x-auto scroll-strip py-1"
+            className="flex items-center gap-0.5 lg:gap-1 min-w-0 flex-1 justify-center overflow-x-auto scroll-strip py-1 px-1"
           >
             {visibleTabs.map((tab) => {
               const active = activeTab === tab.id;
-              const label = effectiveRole === 'master' ? tab.label : tab.userLabel;
+              const fullLabel = effectiveRole === 'master' ? tab.label : tab.userLabel;
+              const compactLabel =
+                effectiveRole === 'master'
+                  ? tab.shortLabel
+                  : tab.id === 'balanco'
+                    ? 'Teto'
+                    : tab.shortLabel;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`min-h-[40px] px-2.5 lg:px-3 py-2 rounded-xl text-xs lg:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  title={fullLabel}
+                  className={`min-h-[38px] px-2 lg:px-2.5 xl:px-3 py-1.5 rounded-xl text-xs lg:text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#3B82F6]'
                       : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
                   }`}
                 >
-                  {label}
+                  <span className="2xl:hidden">{compactLabel}</span>
+                  <span className="hidden 2xl:inline">{fullLabel}</span>
                 </button>
               );
             })}
           </nav>
 
           {/* Desktop Right Controls: shrink-0 so buttons never wrap or overlap */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 pl-1">
             <PWAInstallButton
               variant="header-desktop"
               onInstalled={() => notify('App InHouse instalado com sucesso!')}
@@ -4692,7 +4840,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setPreviewAsSecundario(false)}
-                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                  className={`min-h-[32px] px-2 lg:px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                     !previewAsSecundario
                       ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white shadow-xs'
                       : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
@@ -4704,14 +4852,16 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setPreviewAsSecundario(true)}
-                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                  className={`min-h-[32px] px-2 lg:px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                     previewAsSecundario
                       ? 'bg-[#0284C7] dark:bg-[#38BDF8] text-white dark:text-[#0B0F17] shadow-xs'
                       : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
                   }`}
+                  title="Simular Visão Sócio"
                 >
                   <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                  <span>Visão Sócio</span>
+                  <span className="hidden lg:inline">Visão Sócio</span>
+                  <span className="lg:hidden">Sócio</span>
                 </button>
               </div>
             )}
@@ -4827,6 +4977,59 @@ export default function App() {
           isCompactMode ? 'pt-16 pb-32' : 'pt-16 md:pt-20 pb-32 md:pb-14'
         }`}
       >
+        {/* Discreet PWA New Version Banner (when a newer Service Worker bundle is waiting) */}
+        {swUpdateAvailable &&
+          !(outdatedRemoteVersion && isRemoteVersionNewer(outdatedRemoteVersion)) && (
+            <div
+              role="status"
+              className="print:hidden mb-3 px-3 py-2 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 border border-[#0057B8]/30 dark:border-[#3B82F6]/35 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <span className="font-semibold text-[#0057B8] dark:text-[#93C5FD]">
+                Nova versão do InHouse disponível para atualizar este aparelho.
+              </span>
+              <button
+                type="button"
+                onClick={() => void forceReloadToLatestBundle()}
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#0057B8] dark:bg-[#3B82F6] text-white font-bold text-[11px] inline-flex items-center gap-1 shrink-0 hover:opacity-95"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Atualizar agora</span>
+              </button>
+            </div>
+          )}
+
+        {/* Discreet Cycle Audit Parity Seal (Mobile & Desktop) — Immediate cross-device hash & timestamp */}
+        <div className="print:hidden mb-3 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white/80 dark:bg-[#141B29]/80 border border-[#E2E8F0]/80 dark:border-[#243044]/80 text-[11px] text-[#475569] dark:text-[#94A3B8] num-value">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                snapshotOriginInfo.originTone === 'sheets' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+              }`}
+              title={`Origem: ${snapshotOriginInfo.originLabel}`}
+            />
+            <span
+              className="font-semibold text-[#0F172A] dark:text-[#E2E8F0] truncate"
+              title={`Selo de paridade do ciclo ${snapshotOriginInfo.competencia} (${snapshotOriginInfo.cycleTxCount} lanç. · ${snapshotOriginInfo.originLabel})`}
+            >
+              {snapshotOriginInfo.auditSealLabel}
+            </span>
+            <span className="hidden sm:inline text-[#94A3B8] dark:text-[#64748B]">·</span>
+            <span className="hidden sm:inline truncate">
+              {snapshotOriginInfo.originTone === 'sheets' ? 'Nuvem' : 'Cache local'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={isSyncing}
+            onClick={() => void handleForceRefreshSnapshot()}
+            className="min-h-[26px] px-2 rounded-lg text-[11px] font-semibold text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#EFF6FF] dark:hover:bg-[#1E293B] inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+            title="Sincronizar ciclo e atualizar snapshot"
+          >
+            <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>Atualizar</span>
+          </button>
+        </div>
+
         {/* Discreet Banner when Master is actively simulating Visão Sócio */}
         {accessStatus.role === 'master' && previewAsSecundario && (
           <div className="print:hidden mb-4 px-3.5 py-2.5 rounded-xl bg-[#0284C7]/10 dark:bg-[#38BDF8]/12 border border-[#0284C7]/30 dark:border-[#38BDF8]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -4982,10 +5185,17 @@ export default function App() {
             currentUserEmail={session.email}
             currentUserName={session.displayName || session.email}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
+            snapshotOriginInfo={snapshotOriginInfo}
+            onForceRefreshSnapshot={() => void handleForceRefreshSnapshot()}
+            onUpdateCycleSimulation={handleUpdateCycleSimulation}
+            onUpdateSimulationSettings={handleUpdateSimulationSettings}
             theme={theme}
             hideValues={hideValues}
-            onNavigateTab={setActiveTab}
+            onNavigateTab={(tab, paymentFilter) => {
+              if (paymentFilter) setSelectedPaymentFilter(paymentFilter);
+              setActiveTab(tab);
+            }}
             onNotify={notify}
           />
         )}
@@ -4998,7 +5208,7 @@ export default function App() {
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
             theme={theme}
             hideValues={hideValues}
             onAddCheckpoint={handleAddCheckpoint}
@@ -5032,7 +5242,7 @@ export default function App() {
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
             hideValues={hideValues}
             isOnline={isOnline}
             onRequestAddTransactions={handleRequestAddTransactions}
@@ -5049,7 +5259,7 @@ export default function App() {
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
             theme={theme}
             hideValues={hideValues}
             onAddCheckpoint={handleAddCheckpoint}
@@ -5077,7 +5287,7 @@ export default function App() {
             effectiveRole={effectiveRole}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
             selectedPaymentFilter={selectedPaymentFilter}
             onChangePaymentFilter={setSelectedPaymentFilter}
             theme={theme}
@@ -5142,7 +5352,7 @@ export default function App() {
             db={db}
             effectiveRole={effectiveRole}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
             hideValues={hideValues}
             onToggleChecked={handleToggleChecked}
             onToggleExcludedFromMonthCost={handleToggleExcludedFromMonthCost}
@@ -5168,7 +5378,7 @@ export default function App() {
             db={db}
             currentUserEmail={session.email}
             selectedCompetencia={selectedCompetencia}
-            onChangeCompetencia={setSelectedCompetencia}
+            onChangeCompetencia={handleChangeCompetencia}
             theme={theme}
             hideValues={hideValues}
             isSyncing={isSyncing}
@@ -5291,6 +5501,13 @@ export default function App() {
             </span>
             <span aria-hidden="true">·</span>
             <span
+              className="font-semibold text-[#0F172A] dark:text-[#E2E8F0]"
+              title={`Selo de paridade do ciclo ${snapshotOriginInfo.competencia}: ${snapshotOriginInfo.cycleTxCount} lançamento(s)`}
+            >
+              {snapshotOriginInfo.auditSealLabel}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
               className={`font-semibold ${
                 snapshotOriginInfo.originTone === 'sheets'
                   ? 'text-[#047857] dark:text-[#34D399]'
@@ -5299,17 +5516,12 @@ export default function App() {
             >
               Origem: {snapshotOriginInfo.originLabel}
             </span>
-            <span aria-hidden="true">·</span>
-            <span
-              title={`Fingerprint do ciclo ${snapshotOriginInfo.competencia}: ${snapshotOriginInfo.cycleTxCount} lançamento(s)`}
-            >
-              Snapshot <strong>#{snapshotOriginInfo.snapshotHash}</strong> (
-              {snapshotOriginInfo.cycleTxCount} lanç.)
-            </span>
             <span aria-hidden="true" className="hidden sm:inline">
               ·
             </span>
-            <span className="hidden sm:inline">Build {APP_BUILD_TIME_BR}</span>
+            <span className="hidden sm:inline">
+              {snapshotOriginInfo.cycleTxCount} lanç. · Build {APP_BUILD_TIME_BR}
+            </span>
           </div>
           <button
             type="button"

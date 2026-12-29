@@ -31,7 +31,7 @@ export default defineConfig(({command}) => {
   );
 
   return {
-    base: command === 'build' ? './' : '/',
+    base: '/',
     define: {
       __APP_VERSION__: JSON.stringify(appVersion),
       __APP_BUILD_TIME_ISO__: JSON.stringify(buildTimeIso),

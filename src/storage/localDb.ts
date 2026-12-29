@@ -476,6 +476,16 @@ export function createInitialDB(): LocalFinanceDB {
     hasSeenGuideByEmail: {},
     reconciliationToleranceBRL: DEFAULT_RECONCILIATION_TOLERANCE_BRL,
     ignoredDuplicatePairs: [],
+    invoiceReconciliationByCycle: {},
+    simulationByCycle: {},
+    simulationSettings: {
+      allowSocioEdit: true,
+      manualPassThroughPctOverride: null,
+      activeSource: 'manual',
+      includeZeuInProjection: true,
+      updatedAt: now,
+    },
+    activeCycleId: undefined,
     sheetsMeta: {},
   };
 }
@@ -856,6 +866,109 @@ export function loadLocalDB(): LocalFinanceDB {
         typeof parsed.invoiceReconciliationByCycle === 'object'
           ? parsed.invoiceReconciliationByCycle
           : {},
+      simulationByCycle: (() => {
+        if (
+          parsed.simulationByCycle &&
+          typeof parsed.simulationByCycle === 'object' &&
+          Object.keys(parsed.simulationByCycle).length > 0
+        ) {
+          return parsed.simulationByCycle;
+        }
+        // One-time safe migration from legacy offline-only localStorage simulation caches into cloud-synced LocalFinanceDB
+        const migrated: NonNullable<LocalFinanceDB['simulationByCycle']> = {};
+        try {
+          const rawGs = window.localStorage.getItem('inhouse_gross_sales_thermometer_v1');
+          const rawZeu = window.localStorage.getItem('inhouse_zeu_receipts_sim_v1');
+          const gsParsed = rawGs ? (JSON.parse(rawGs) as Record<string, unknown>) : null;
+          const zeuParsed = rawZeu ? (JSON.parse(rawZeu) as Record<string, unknown>) : null;
+          const gsByCycle = (gsParsed?.recordsByCycle || {}) as Record<string, unknown[]>;
+          const gsSettings = (gsParsed?.settings || {}) as Record<string, unknown>;
+          const reserveByCycle = (gsSettings?.reserveTargetBRLByCycle || {}) as Record<string, number>;
+          const zeuByCycle = (zeuParsed?.itemsByCycle || {}) as Record<string, unknown[]>;
+          const defaultIncludeZeu = zeuParsed?.includeZeuInProjection !== false;
+          const allCycles = new Set<string>([
+            ...Object.keys(gsByCycle),
+            ...Object.keys(reserveByCycle),
+            ...Object.keys(zeuByCycle),
+          ]);
+          const nowIso = new Date().toISOString();
+          for (const cycleId of allCycles) {
+            if (!/^\d{4}-\d{2}$/.test(cycleId)) continue;
+            const grossSalesRecords = Array.isArray(gsByCycle[cycleId])
+              ? (gsByCycle[cycleId] as NonNullable<LocalFinanceDB['simulationByCycle']>[string]['grossSalesRecords'])
+              : [];
+            const zeuReceipts = Array.isArray(zeuByCycle[cycleId])
+              ? (zeuByCycle[cycleId] as NonNullable<LocalFinanceDB['simulationByCycle']>[string]['zeuReceipts'])
+              : [];
+            const reserveTargetBRL = Number(reserveByCycle[cycleId]) || 0;
+            if (grossSalesRecords.length === 0 && zeuReceipts.length === 0 && reserveTargetBRL <= 0) {
+              continue;
+            }
+            const latestIso =
+              [...grossSalesRecords.map((r) => r.updatedAt), ...zeuReceipts.map((z) => z.updatedAt)]
+                .filter(Boolean)
+                .sort()
+                .reverse()[0] || nowIso;
+            migrated[cycleId] = {
+              cycleId,
+              grossSalesRecords,
+              reserveTargetBRL,
+              zeuReceipts,
+              includeZeuInProjection: defaultIncludeZeu,
+              updatedAt: latestIso,
+            };
+          }
+        } catch {
+          // Ignore malformed legacy caches
+        }
+        return migrated;
+      })(),
+      simulationSettings: (() => {
+        if (parsed.simulationSettings && typeof parsed.simulationSettings === 'object') {
+          return {
+            allowSocioEdit: parsed.simulationSettings.allowSocioEdit !== false,
+            manualPassThroughPctOverride:
+              typeof parsed.simulationSettings.manualPassThroughPctOverride === 'number' &&
+              Number.isFinite(parsed.simulationSettings.manualPassThroughPctOverride)
+                ? parsed.simulationSettings.manualPassThroughPctOverride
+                : null,
+            activeSource:
+              parsed.simulationSettings.activeSource === 'shopbuddy_api'
+                ? 'shopbuddy_api'
+                : 'manual',
+            includeZeuInProjection: parsed.simulationSettings.includeZeuInProjection !== false,
+            updatedAt: parsed.simulationSettings.updatedAt || new Date().toISOString(),
+            updatedBy: parsed.simulationSettings.updatedBy,
+          };
+        }
+        try {
+          const rawGs = window.localStorage.getItem('inhouse_gross_sales_thermometer_v1');
+          const rawZeu = window.localStorage.getItem('inhouse_zeu_receipts_sim_v1');
+          const gsSettings = rawGs
+            ? ((JSON.parse(rawGs) as { settings?: Record<string, unknown> }).settings || {})
+            : {};
+          const zeuParsed = rawZeu
+            ? (JSON.parse(rawZeu) as { includeZeuInProjection?: boolean })
+            : {};
+          return {
+            allowSocioEdit: gsSettings.allowSocioEdit !== false,
+            manualPassThroughPctOverride:
+              typeof gsSettings.manualPassThroughPctOverride === 'number'
+                ? gsSettings.manualPassThroughPctOverride
+                : null,
+            activeSource:
+              gsSettings.activeSource === 'shopbuddy_api' ? 'shopbuddy_api' : 'manual',
+            includeZeuInProjection: zeuParsed.includeZeuInProjection !== false,
+            updatedAt: new Date().toISOString(),
+          };
+        } catch {
+          return base.simulationSettings;
+        }
+      })(),
+      activeCycleId:
+        typeof parsed.activeCycleId === 'string' && /^\d{4}-\d{2}$/.test(parsed.activeCycleId)
+          ? parsed.activeCycleId
+          : undefined,
       sheetsMeta:
         parsed.sheetsMeta && typeof parsed.sheetsMeta === 'object' ? parsed.sheetsMeta : {},
     };

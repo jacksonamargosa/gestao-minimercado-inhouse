@@ -13,7 +13,12 @@ import {
   Trash2,
   UserCheck,
 } from 'lucide-react';
-import type { LocalFinanceDB, UserRole } from '../types/finance';
+import type {
+  CycleSimulationState,
+  LocalFinanceDB,
+  SimulationCloudSettings,
+  UserRole,
+} from '../types/finance';
 import {
   computeHistoricalPassThroughRate,
   computeSalesThermometerSnapshot,
@@ -45,6 +50,15 @@ interface GrossSalesThermometerCardProps {
   cardInstallmentsMonthBRL: number;
   tightestCardShortName?: string;
   hideValues: boolean;
+  onUpdateCycleSimulation?: (
+    competencia: string,
+    updater: (prev: CycleSimulationState) => CycleSimulationState,
+    summary: string
+  ) => void;
+  onUpdateSimulationSettings?: (
+    patch: Partial<SimulationCloudSettings>,
+    summary: string
+  ) => void;
   onSnapshotChange?: (snapshot: SalesThermometerSnapshot) => void;
   onNotify?: (msg: string) => void;
 }
@@ -76,13 +90,11 @@ export function GrossSalesThermometerCard({
   cardInstallmentsMonthBRL,
   tightestCardShortName = 'Atacadão',
   hideValues,
+  onUpdateCycleSimulation,
+  onUpdateSimulationSettings,
   onSnapshotChange,
   onNotify,
 }: GrossSalesThermometerCardProps) {
-  const [records, setRecords] = useState<GrossSalesRecord[]>([]);
-  const [settings, setSettings] = useState<GrossSalesThermometerSettings>(
-    () => loadGrossSalesStore().settings
-  );
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
   // Expandable summary (clean by default) + forms
@@ -103,26 +115,62 @@ export function GrossSalesThermometerCard({
   const [manualRateInput, setManualRateInput] = useState('');
   const [reserveInput, setReserveInput] = useState('');
 
+  // Cloud-first state from LocalFinanceDB (synced with Google Sheets), with localStorage only as offline fallback
+  const cloudCycleSim = db.simulationByCycle?.[competencia];
+  const cloudSettings = db.simulationSettings;
+
+  const settings: GrossSalesThermometerSettings = useMemo(() => {
+    const offline = loadGrossSalesStore().settings;
+    if (cloudSettings) {
+      return {
+        allowSocioEdit: cloudSettings.allowSocioEdit !== false,
+        manualPassThroughPctOverride: cloudSettings.manualPassThroughPctOverride ?? null,
+        reserveTargetBRLByCycle: {
+          ...offline.reserveTargetBRLByCycle,
+          ...(cloudCycleSim?.reserveTargetBRL !== undefined
+            ? { [competencia]: cloudCycleSim.reserveTargetBRL }
+            : {}),
+        },
+        activeSource:
+          cloudSettings.activeSource === 'shopbuddy_api' ? 'shopbuddy_api' : 'manual',
+      };
+    }
+    return offline;
+  }, [cloudSettings, cloudCycleSim?.reserveTargetBRL, competencia]);
+
+  const records: GrossSalesRecord[] = useMemo(() => {
+    const rawList = cloudCycleSim
+      ? cloudCycleSim.grossSalesRecords || []
+      : getGrossSalesAdapter(settings.activeSource).getCycleRecords(competencia);
+    return [...rawList].sort(
+      (a, b) =>
+        b.referenceDate.localeCompare(a.referenceDate) ||
+        b.updatedAt.localeCompare(a.updatedAt)
+    );
+  }, [cloudCycleSim, settings.activeSource, competencia]);
+
+  const cycleReserveTargetBRL =
+    cloudCycleSim?.reserveTargetBRL !== undefined
+      ? Number(cloudCycleSim.reserveTargetBRL) || 0
+      : settings.reserveTargetBRLByCycle[competencia] || 0;
+
   const isEffectiveMaster = effectiveRole === 'master';
   const isRealMaster = realRole === 'master';
   const canEdit = isEffectiveMaster || settings.allowSocioEdit;
 
-  // Load records & settings whenever cycle changes
+  // Reset form defaults when cycle or cloud settings change
   useEffect(() => {
-    const store = loadGrossSalesStore();
-    const adapter = getGrossSalesAdapter(store.settings.activeSource);
-    setSettings(store.settings);
-    setRecords(adapter.getCycleRecords(competencia));
     setReferenceDate(defaultReferenceDateForCycle(competencia));
     setManualRateInput(
-      store.settings.manualPassThroughPctOverride !== null
-        ? String(store.settings.manualPassThroughPctOverride).replace('.', ',')
+      settings.manualPassThroughPctOverride !== null
+        ? String(settings.manualPassThroughPctOverride).replace('.', ',')
         : ''
     );
-    const reserve = store.settings.reserveTargetBRLByCycle[competencia] || 0;
-    setReserveInput(reserve > 0 ? String(reserve).replace('.', ',') : '');
+    setReserveInput(
+      cycleReserveTargetBRL > 0 ? String(cycleReserveTargetBRL).replace('.', ',') : ''
+    );
     setFormError(null);
-  }, [competencia]);
+  }, [competencia, settings.manualPassThroughPctOverride, cycleReserveTargetBRL]);
 
   // Keep relative update age fresh every 60s
   useEffect(() => {
@@ -134,8 +182,6 @@ export function GrossSalesThermometerCard({
     () => computeHistoricalPassThroughRate(db, competencia),
     [db, competencia]
   );
-
-  const cycleReserveTargetBRL = settings.reserveTargetBRLByCycle[competencia] || 0;
 
   const snapshot = useMemo(
     () =>
@@ -179,7 +225,7 @@ export function GrossSalesThermometerCard({
     }
 
     const adapter = getGrossSalesAdapter(settings.activeSource);
-    adapter.saveRecord({
+    const savedRec = adapter.saveRecord({
       competencia,
       referenceDate,
       mode: entryMode,
@@ -190,14 +236,24 @@ export function GrossSalesThermometerCard({
       source: 'manual',
     });
 
-    setRecords(adapter.getCycleRecords(competencia));
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => ({
+        ...prev,
+        grossSalesRecords: [savedRec, ...(prev.grossSalesRecords || [])].slice(0, 120),
+        updatedAt: savedRec.updatedAt,
+        updatedBy: currentUserEmail,
+      }),
+      `Venda Bruta ${formatCompetenciaShort(competencia)}: ${formatMoney(parsedAmount, false)}`
+    );
+
     setNowTick(new Date());
     setAmountInput('');
     setNoteInput('');
     setFormError(null);
     setShowForm(false);
     onNotify?.(
-      `Termômetro de Venda Bruta atualizado (${formatCompetenciaShort(competencia)}) — sem alterar lançamentos reais.`
+      `Termômetro de Venda Bruta atualizado (${formatCompetenciaShort(competencia)}) e sincronizado.`
     );
   };
 
@@ -209,7 +265,16 @@ export function GrossSalesThermometerCard({
     }
     const adapter = getGrossSalesAdapter(settings.activeSource);
     adapter.deleteRecord(competencia, rec.id);
-    setRecords(adapter.getCycleRecords(competencia));
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => ({
+        ...prev,
+        grossSalesRecords: (prev.grossSalesRecords || []).filter((r) => r.id !== rec.id),
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUserEmail,
+      }),
+      `Venda Bruta removida (${formatCompetenciaShort(competencia)})`
+    );
     setNowTick(new Date());
     onNotify?.('Registro removido do histórico do Termômetro de Vendas.');
   };
@@ -236,40 +301,73 @@ export function GrossSalesThermometerCard({
       return;
     }
 
-    let nextStore = updateGrossSalesSettings({
+    updateGrossSalesSettings({
       manualPassThroughPctOverride: nextManualRate,
     });
-    nextStore = setCycleReserveTargetBRL(competencia, parsedReserve);
-    setSettings(nextStore.settings);
+    setCycleReserveTargetBRL(competencia, parsedReserve);
+
+    onUpdateSimulationSettings?.(
+      { manualPassThroughPctOverride: nextManualRate },
+      `Taxa de repasse (${nextManualRate !== null ? `${nextManualRate}%` : 'automática'})`
+    );
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => ({
+        ...prev,
+        reserveTargetBRL: parsedReserve,
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUserEmail,
+      }),
+      `Reserva/Meta ${formatCompetenciaShort(competencia)}: ${formatMoney(parsedReserve, false)}`
+    );
+
     setShowSettings(false);
-    onNotify?.('Parâmetros do Termômetro de Vendas atualizados.');
+    onNotify?.('Parâmetros do Termômetro de Vendas atualizados e sincronizados.');
   };
 
   const handleResetAutoRate = () => {
-    const nextStore = updateGrossSalesSettings({
+    updateGrossSalesSettings({
       manualPassThroughPctOverride: null,
     });
-    setSettings(nextStore.settings);
+    onUpdateSimulationSettings?.(
+      { manualPassThroughPctOverride: null },
+      'Taxa de repasse restaurada para automático'
+    );
     setManualRateInput('');
     onNotify?.('Taxa de repasse restaurada para o cálculo automático do histórico.');
   };
 
   const handleToggleAllowSocio = () => {
     if (!isRealMaster) return;
-    const nextStore = updateGrossSalesSettings({
-      allowSocioEdit: !settings.allowSocioEdit,
+    const nextAllow = !settings.allowSocioEdit;
+    updateGrossSalesSettings({
+      allowSocioEdit: nextAllow,
     });
-    setSettings(nextStore.settings);
+    onUpdateSimulationSettings?.(
+      { allowSocioEdit: nextAllow },
+      nextAllow ? 'Sócio liberado para Venda Bruta' : 'Venda Bruta restrita ao Master'
+    );
     onNotify?.(
-      nextStore.settings.allowSocioEdit
+      nextAllow
         ? 'Perfil Sócio habilitado para atualizar a Venda Bruta no termômetro.'
         : 'Atualização da Venda Bruta restrita ao Master.'
     );
   };
 
-  // Standardized traffic lights: Verde = margem livre, Amarelo = atenção, Vermelho = limite estourado
-  const lightStyles =
-    snapshot.trafficLight === 'verde'
+  // Standardized traffic lights: Aguardando venda (quando R$ 0,00), Verde = margem livre, Amarelo = atenção, Vermelho = limite estourado
+  const isWaitingSales = snapshot.effectiveGrossSales <= 0;
+  const lightStyles = isWaitingSales
+    ? {
+        badge: 'Aguardando venda',
+        guidance:
+          'Informe a Venda Bruta acumulada ou do dia para liberar a margem simulada do ciclo.',
+        dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
+        border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
+        bg: 'bg-[#FFFBEB]/70 dark:bg-[#F59E0B]/10',
+        text: 'text-[#B45309] dark:text-[#FCD34D]',
+        bar: 'bg-[#D97706] dark:bg-[#F59E0B]',
+      }
+    : snapshot.trafficLight === 'verde'
       ? {
           badge: 'Margem livre',
           guidance: 'Folga liberada: pode programar a reposição com segurança.',
@@ -282,10 +380,7 @@ export function GrossSalesThermometerCard({
       : snapshot.trafficLight === 'amarelo'
         ? {
             badge: 'Atenção',
-            guidance:
-              snapshot.effectiveGrossSales <= 0
-                ? 'Informe a Venda Bruta acumulada ou do dia para liberar a margem simulada.'
-                : `Atenção no giro: priorize itens rápidos e segure compras no ${tightestCardShortName}.`,
+            guidance: `Atenção no giro: priorize itens rápidos e segure compras no ${tightestCardShortName}.`,
             dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
             border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
             bg: 'bg-[#FFFBEB]/70 dark:bg-[#F59E0B]/10',
@@ -347,10 +442,14 @@ export function GrossSalesThermometerCard({
 
         <div className="text-left sm:text-right shrink-0">
           <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-            Margem dinâmica ({formatCompetenciaShort(competencia)})
+            {isWaitingSales
+              ? `Simulado (${formatCompetenciaShort(competencia)})`
+              : `Margem dinâmica (${formatCompetenciaShort(competencia)})`}
           </span>
-          <strong className={`text-2xl font-extrabold num-value ${lightStyles.text}`}>
-            {formatMoney(snapshot.dynamicBuyingMarginBRL, hideValues)}
+          <strong className={`text-xl sm:text-2xl font-extrabold num-value ${lightStyles.text}`}>
+            {isWaitingSales
+              ? 'Aguardando venda'
+              : formatMoney(snapshot.dynamicBuyingMarginBRL, hideValues)}
           </strong>
           <span className="text-[11px] text-[#475569] dark:text-[#CBD5E1] block">
             Venda:{' '}

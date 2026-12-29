@@ -23,20 +23,20 @@ function fallbackPtBrNow(): string {
 const rawVersion =
   typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()
     ? __APP_VERSION__.trim()
-    : '1.3.0';
+    : '1.4.0';
 
 export const APP_VERSION = rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`;
 
 /**
- * Schema / sync contract version bumped whenever sync invariants (e.g. Tombstones, canonical key) change.
+ * Schema / sync contract version bumped whenever sync invariants (e.g. Tombstones, cloud simulation parity) change.
  * Remote writes stamp both APP_VERSION and SCHEMA_VERSION in Config_Usuarios (SYNC_META).
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /**
- * Service Worker cache name — strictly newer than legacy inhouse-pwa-v2 / inhouse-pwa-v3.
+ * Service Worker cache name — strictly newer than legacy inhouse-pwa-v2 / v3 / v4.
  */
-export const SW_CACHE_VERSION = 'inhouse-pwa-v4';
+export const SW_CACHE_VERSION = 'inhouse-pwa-v5';
 
 export const APP_BUILD_TIME_ISO =
   typeof __APP_BUILD_TIME_ISO__ === 'string' && __APP_BUILD_TIME_ISO__.trim()

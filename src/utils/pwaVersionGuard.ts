@@ -32,7 +32,10 @@ export function assertLocalVersionNotOutdated(remoteMeta?: RemoteSyncVersionMeta
  * Forces Service Worker update check and purges caches older than SW_CACHE_VERSION.
  * Safe to invoke on `visibilitychange` and immediately before any write/sync/import.
  */
-export async function forceServiceWorkerUpdate(reason: string): Promise<{
+export async function forceServiceWorkerUpdate(
+  reason: string,
+  options?: { autoActivate?: boolean }
+): Promise<{
   updated: boolean;
   waitingWorkerFound: boolean;
   clearedLegacyCaches: number;
@@ -67,7 +70,9 @@ export async function forceServiceWorkerUpdate(reason: string): Promise<{
         updated = true;
         if (reg.waiting) {
           waitingWorkerFound = true;
-          reg.waiting.postMessage({ type: 'SKIP_WAITING', reason });
+          if (options?.autoActivate) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING', reason });
+          }
         } else if (reg.active) {
           reg.active.postMessage({ type: 'CLEAR_STALE_CACHE', reason });
         }

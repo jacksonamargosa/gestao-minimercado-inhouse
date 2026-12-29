@@ -778,6 +778,50 @@ export interface LockedCycleImportConflict {
   sheetCycleHistorico?: HistoricalClosingSummary;
 }
 
+export interface CycleSimulationGrossSalesRecord {
+  id: string;
+  competencia: string; // YYYY-MM
+  referenceDate: string; // YYYY-MM-DD
+  mode: 'diaria' | 'acumulada';
+  amount: number;
+  source: 'manual' | 'shopbuddy_api';
+  note?: string;
+  updatedByName: string;
+  updatedByEmail: string;
+  updatedAt: string; // ISO-8601
+  externalRefId?: string;
+}
+
+export interface CycleSimulationZeuItem {
+  id: string;
+  competencia: string; // YYYY-MM
+  date: string; // YYYY-MM-DD
+  amount: number;
+  note?: string;
+  updatedByName: string;
+  updatedByEmail: string;
+  updatedAt: string; // ISO-8601
+}
+
+export interface CycleSimulationState {
+  cycleId: string; // YYYY-MM (ex.: 2026-12)
+  grossSalesRecords: CycleSimulationGrossSalesRecord[];
+  reserveTargetBRL?: number;
+  zeuReceipts: CycleSimulationZeuItem[];
+  includeZeuInProjection: boolean;
+  updatedAt: string; // ISO-8601
+  updatedBy?: string;
+}
+
+export interface SimulationCloudSettings {
+  allowSocioEdit: boolean;
+  manualPassThroughPctOverride: number | null;
+  activeSource: 'manual' | 'shopbuddy_api';
+  includeZeuInProjection: boolean;
+  updatedAt: string; // ISO-8601
+  updatedBy?: string;
+}
+
 export interface LocalFinanceDB {
   version: number;
   masterEmail: string;
@@ -807,6 +851,9 @@ export interface LocalFinanceDB {
   reconciliationToleranceBRL?: number; // Tolerância configurável em centavos (padrão R$ 0,05)
   ignoredDuplicatePairs?: string[]; // Pares marcados como "Ignorar" na Conferência Anti-Duplicidade
   invoiceReconciliationByCycle?: Record<string, InvoiceReconciliationRecord[]>;
+  simulationByCycle?: Record<string, CycleSimulationState>; // Venda Bruta, Recebidos de Zeu, toggle COM/SEM Zeu e reserva sincronizados na nuvem por cycleId
+  simulationSettings?: SimulationCloudSettings; // Configurações globais da simulação sincronizadas na nuvem
+  activeCycleId?: string; // Ciclo ativo sincronizado entre dispositivos (ex.: 2026-12)
   tombstones?: SyncTombstone[]; // Exclusões lógicas persistidas localmente e sincronizadas na aba Tombstones
   pendingDeletedTransactionIds?: string[]; // Tombstones legados pendentes para sync com Google Sheets
   pendingDeletedCanonicalKeys?: string[]; // Chaves canônicas removidas aguardando push para o Sheets

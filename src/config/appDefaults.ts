@@ -15,6 +15,19 @@ export const DEFAULT_SPREADSHEET_NAME = '20261228_InHouse_PalmVille_v2_DB';
 
 export const DEFAULT_SPREADSHEET_ID = '1tn3R9B2EAIpXhxy2R2LhBql0utwMevmsuOIuDTkzhCg';
 
+export const PRODUCTION_APP_URL = 'https://gestao-minimercado-inhouse.vercel.app';
+
+export function resolveProductionAppUrl(): string {
+  const envUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? ((import.meta.env.VITE_PRODUCTION_APP_URL as string | undefined) || '').trim()
+      : '';
+  if (envUrl && /^https:\/\//i.test(envUrl)) {
+    return envUrl.replace(/\/+$/, '');
+  }
+  return PRODUCTION_APP_URL;
+}
+
 /**
  * Detecta referências a planilhas antigas do MeuBolso para impedir qualquer fallback legado.
  */

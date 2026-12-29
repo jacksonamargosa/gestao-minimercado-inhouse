@@ -17,16 +17,27 @@ import {
   CalendarClock,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
   CreditCard,
   Layers,
+  RefreshCw,
   ShieldCheck,
   TrendingUp,
   Zap,
 } from 'lucide-react';
-import type { LocalFinanceDB, MainTab, OfficialPaymentFilter, UserRole } from '../types/finance';
+import type {
+  CycleSimulationState,
+  LocalFinanceDB,
+  MainTab,
+  OfficialPaymentFilter,
+  SimulationCloudSettings,
+  UserRole,
+} from '../types/finance';
 import type { ThemeMode } from '../hooks/useTheme';
+import type { SnapshotOriginInfo } from '../utils/duplicityAudit';
 import {
   classifyTransactionFlow,
   computeCyclePayableBreakdown,
@@ -64,6 +75,17 @@ interface ProjecaoGraficosTabProps {
   currentUserName: string;
   selectedCompetencia: string;
   onChangeCompetencia: (comp: string) => void;
+  snapshotOriginInfo?: SnapshotOriginInfo;
+  onForceRefreshSnapshot?: () => void;
+  onUpdateCycleSimulation?: (
+    competencia: string,
+    updater: (prev: CycleSimulationState) => CycleSimulationState,
+    summary: string
+  ) => void;
+  onUpdateSimulationSettings?: (
+    patch: Partial<SimulationCloudSettings>,
+    summary: string
+  ) => void;
   theme: ThemeMode;
   hideValues: boolean;
   onNavigateTab: (tab: MainTab, paymentFilter?: OfficialPaymentFilter) => void;
@@ -138,10 +160,10 @@ interface CompactTooltipProps {
 }
 
 const COMPACT_SERIES_LABELS: Record<string, string> = {
-  entradasRealizadas: 'Entradas',
-  entradasEsperadas: 'Média 6m',
-  cartoesComprometido: 'Cartões',
-  recorrentesFixos: 'Fixos',
+  entradasRealizadas: 'Entr.',
+  entradasEsperadas: 'Média',
+  cartoesComprometido: 'Cart.',
+  recorrentesFixos: 'Fixo',
 };
 
 function CompactTimelineTooltip({ active, label, payload, hideValues }: CompactTooltipProps) {
@@ -150,8 +172,8 @@ function CompactTimelineTooltip({ active, label, payload, hideValues }: CompactT
   if (visibleItems.length === 0) return null;
 
   return (
-    <div className="pointer-events-none max-w-[162px] sm:max-w-[210px] rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white/95 dark:bg-[#0F172A]/95 shadow-md px-2.5 py-1.5 text-[10px] sm:text-[11px] space-y-1">
-      <p className="font-extrabold text-[#0F172A] dark:text-[#F8FAFC] border-b border-[#E2E8F0] dark:border-[#1E293B] pb-0.5">
+    <div className="pointer-events-none max-w-[126px] sm:max-w-[186px] rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white/95 dark:bg-[#0F172A]/95 shadow-sm px-2 py-1 text-[9px] sm:text-[11px] leading-tight space-y-0.5">
+      <p className="font-extrabold text-[#0F172A] dark:text-[#F8FAFC] border-b border-[#E2E8F0] dark:border-[#1E293B] pb-0.5 truncate">
         {label}
       </p>
       <div className="space-y-0.5">
@@ -160,10 +182,10 @@ function CompactTimelineTooltip({ active, label, payload, hideValues }: CompactT
           const shortName = COMPACT_SERIES_LABELS[key] || String(entry.name || '');
           const val = Number(entry.value) || 0;
           return (
-            <div key={key} className="flex items-center justify-between gap-2">
+            <div key={key} className="flex items-center justify-between gap-1.5">
               <span className="inline-flex items-center gap-1 text-[#475569] dark:text-[#CBD5E1] truncate">
                 <span
-                  className="w-2 h-2 rounded-full shrink-0"
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{ backgroundColor: entry.color || '#0057B8' }}
                 />
                 <span className="truncate">{shortName}</span>
@@ -187,6 +209,10 @@ export function ProjecaoGraficosTab({
   currentUserName,
   selectedCompetencia,
   onChangeCompetencia,
+  snapshotOriginInfo,
+  onForceRefreshSnapshot,
+  onUpdateCycleSimulation,
+  onUpdateSimulationSettings,
   theme,
   hideValues,
   onNavigateTab,
@@ -551,7 +577,8 @@ export function ProjecaoGraficosTab({
     baseEntradas6m - totalNextCommitmentsWithReserveBRL
   );
 
-  // Active primary metric uses Simulated when Venda Bruta is informed, else Base histórica 6m
+  // Active primary metric uses Simulated when Venda Bruta is informed; when Venda Bruta === R$ 0,00
+  // NEVER show green "Margem livre" / "pode programar a reposição" as if the simulated scenario were unlocked!
   const primaryInflowBaseBRL = hasSimulatedSales ? estimatedNetFromSalesBRL : baseEntradas6m;
   const primaryFolgaGlobalBRL = hasSimulatedSales
     ? folgaGlobalSimuladaBRL
@@ -569,53 +596,89 @@ export function ProjecaoGraficosTab({
   const showFutureInstallments70Alert =
     passThroughReferenceFor70Pct > 0 && futureInstallmentsRatioPct > 70;
 
-  const folgaTrafficLight: 'verde' | 'amarelo' | 'vermelho' =
-    primaryInflowBaseBRL <= 0
-      ? 'amarelo'
-      : primaryFolgaGlobalBRL <= 0 || primaryFolgaPct < 10
-        ? 'vermelho'
-        : primaryFolgaPct < 25 || showFutureInstallments70Alert
-          ? 'amarelo'
-          : 'verde';
+  const folgaTrafficLight: 'aguardando' | 'verde' | 'amarelo' | 'vermelho' = !hasSimulatedSales
+    ? 'aguardando'
+    : folgaGlobalSimuladaBRL <= 0 || primaryFolgaPct < 10
+      ? 'vermelho'
+      : primaryFolgaPct < 25 || showFutureInstallments70Alert
+        ? 'amarelo'
+        : 'verde';
 
   const trafficConfig =
-    folgaTrafficLight === 'verde'
+    folgaTrafficLight === 'aguardando'
       ? {
-          badge: 'Margem livre',
-          dot: 'bg-[#047857] dark:bg-[#10B981]',
-          border: 'border-[#047857]/35 dark:border-[#10B981]/35',
-          bg: 'bg-[#ECFDF5]/70 dark:bg-[#10B981]/10',
-          text: 'text-[#047857] dark:text-[#34D399]',
-          hint: 'Folga liberada: pode programar a reposição.',
+          badge: 'Simulado: aguardando venda',
+          dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
+          border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
+          bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
+          text: 'text-[#B45309] dark:text-[#FCD34D]',
+          hint: 'Informe a Venda Bruta no termômetro acima para liberar a margem simulada (abaixo, apenas referência histórica 6m).',
         }
-      : folgaTrafficLight === 'amarelo'
+      : folgaTrafficLight === 'verde'
         ? {
-            badge: 'Atenção',
-            dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
-            border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
-            bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
-            text: 'text-[#B45309] dark:text-[#FCD34D]',
-            hint: `Atenção no giro: priorize itens rápidos e segure parcelamentos no ${tightestShortName}.`,
+            badge: 'Margem livre',
+            dot: 'bg-[#047857] dark:bg-[#10B981]',
+            border: 'border-[#047857]/35 dark:border-[#10B981]/35',
+            bg: 'bg-[#ECFDF5]/70 dark:bg-[#10B981]/10',
+            text: 'text-[#047857] dark:text-[#34D399]',
+            hint: 'Folga liberada: pode programar a reposição.',
           }
-        : {
-            badge: 'Limite estourado',
-            dot: 'bg-[#B91C1C] dark:bg-[#EF4444]',
-            border: 'border-[#DC2626]/40 dark:border-[#EF4444]/40',
-            bg: 'bg-[#FEF2F2]/80 dark:bg-[#EF4444]/10',
-            text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
-            hint: `Margem baixa: evite novas compras no ${tightestShortName}.`,
-          };
+        : folgaTrafficLight === 'amarelo'
+          ? {
+              badge: 'Atenção',
+              dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
+              border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
+              bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
+              text: 'text-[#B45309] dark:text-[#FCD34D]',
+              hint: `Atenção no giro: priorize itens rápidos e segure parcelamentos no ${tightestShortName}.`,
+            }
+          : {
+              badge: 'Limite estourado',
+              dot: 'bg-[#B91C1C] dark:bg-[#EF4444]',
+              border: 'border-[#DC2626]/40 dark:border-[#EF4444]/40',
+              bg: 'bg-[#FEF2F2]/80 dark:bg-[#EF4444]/10',
+              text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
+              hint: `Margem baixa: evite novas compras no ${tightestShortName}.`,
+            };
 
   return (
     <div className="space-y-4">
-      {/* Header + Period Filter (3M / 6M / 12M) */}
+      {/* Header + Unified Cycle Selector + Audit Parity Seal + Period Filter (3M / 6M / 12M) */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="min-w-0">
+        <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
               <BarChart3 className="w-5 h-5 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
-              <span>Projeção &amp; Gráficos — {formatCompetenciaLong(selectedCompetencia)}</span>
+              <span>Projeção &amp; Gráficos</span>
             </h1>
+
+            {/* Unified Cycle Selector (Desktop & Mobile) */}
+            <div
+              className="inline-flex items-center rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] p-0.5"
+              role="group"
+              aria-label="Selecionar ciclo ativo"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, -1))}
+                aria-label="Ciclo anterior"
+                className="min-h-[30px] min-w-[30px] rounded-lg flex items-center justify-center text-[#475569] dark:text-[#CBD5E1] hover:bg-white dark:hover:bg-[#141B29] transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <span className="px-2 text-xs font-extrabold text-[#0F172A] dark:text-[#F8FAFC] whitespace-nowrap">
+                {formatCompetenciaLong(selectedCompetencia)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onChangeCompetencia(addMonthsToCompetencia(selectedCompetencia, 1))}
+                aria-label="Próximo ciclo"
+                className="min-h-[30px] min-w-[30px] rounded-lg flex items-center justify-center text-[#475569] dark:text-[#CBD5E1] hover:bg-white dark:hover:bg-[#141B29] transition-colors"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
             <span
               className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
                 cycleLocked
@@ -625,8 +688,20 @@ export function ProjecaoGraficosTab({
             >
               {cycleLocked ? 'Ciclo Travado' : 'Ciclo Aberto'}
             </span>
+
+            {snapshotOriginInfo && (
+              <button
+                type="button"
+                onClick={() => onForceRefreshSnapshot?.()}
+                title={`Selo de paridade entre PC e celular · Origem: ${snapshotOriginInfo.originLabel} · Toque para atualizar`}
+                className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border border-[#E2E8F0] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] hover:border-[#0057B8] transition-colors"
+              >
+                <RefreshCw className="w-2.5 h-2.5 shrink-0" />
+                <span>{snapshotOriginInfo.auditSealLabel}</span>
+              </button>
+            )}
           </div>
-          <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+          <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
             {isSocio
               ? 'Visão operacional enxuta: venda bruta, folga global de compra e vencimentos do mês.'
               : 'Venda bruta, folga global para o próximo fechamento, simulação 70/30 (Zeu) e linha do tempo.'}
@@ -681,6 +756,8 @@ export function ProjecaoGraficosTab({
         cardInstallmentsMonthBRL={nextMonthCardsCommittedBRL}
         tightestCardShortName={tightestShortName}
         hideValues={hideValues}
+        onUpdateCycleSimulation={onUpdateCycleSimulation}
+        onUpdateSimulationSettings={onUpdateSimulationSettings}
         onSnapshotChange={handleThermometerSnapshot}
         onNotify={onNotify}
       />
@@ -697,7 +774,9 @@ export function ProjecaoGraficosTab({
               </h2>
               <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-white/85 dark:bg-[#141B29]/85 ${trafficConfig.text}`}>
                 {trafficConfig.badge}
-                {primaryInflowBaseBRL > 0 ? ` · ${hideValues ? '••%' : `${primaryFolgaPct}%`}` : ''}
+                {hasSimulatedSales && primaryInflowBaseBRL > 0
+                  ? ` · ${hideValues ? '••%' : `${primaryFolgaPct}%`}`
+                  : ''}
               </span>
             </div>
             <p className={`text-xs font-semibold ${trafficConfig.text}`}>{trafficConfig.hint}</p>
@@ -718,11 +797,23 @@ export function ProjecaoGraficosTab({
           <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
             <div className="text-left sm:text-right">
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-                {hasSimulatedSales ? 'Simulado pela venda informada' : 'Base histórica 6m'}
+                {hasSimulatedSales
+                  ? 'Simulado pela venda informada'
+                  : 'Simulado: aguardando venda'}
               </span>
-              <strong className={`text-2xl font-extrabold num-value ${trafficConfig.text}`}>
-                {formatMoney(primaryFolgaGlobalBRL, hideValues)}
+              <strong className={`text-xl sm:text-2xl font-extrabold num-value block ${trafficConfig.text}`}>
+                {hasSimulatedSales
+                  ? formatMoney(folgaGlobalSimuladaBRL, hideValues)
+                  : 'Aguardando venda'}
               </strong>
+              {!hasSimulatedSales && (
+                <span className="text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1] block">
+                  Referência 6m:{' '}
+                  <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(folgaGlobalHistorica6mBRL, hideValues)}
+                  </strong>
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -758,12 +849,14 @@ export function ProjecaoGraficosTab({
           </div>
         )}
 
-        {/* Explicit Comparison Strip: "Simulado pela venda informada" vs. "Base histórica 6m" */}
+        {/* Explicit Comparison Strip: "Simulado" vs. "Referência 6m" */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
           <div className="rounded-xl bg-white/95 dark:bg-[#141B29]/95 border border-[#CBD5E1] dark:border-[#334155] px-3 py-2 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#0057B8] dark:text-[#60A5FA] block">
-                Simulado pela venda informada
+                {hasSimulatedSales
+                  ? 'Simulado pela venda informada'
+                  : 'Simulado: aguardando venda'}
               </span>
               <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
                 {hasSimulatedSales
@@ -774,20 +867,20 @@ export function ProjecaoGraficosTab({
             <strong
               className={`text-sm font-extrabold num-value shrink-0 ${
                 !hasSimulatedSales
-                  ? 'text-[#64748B] dark:text-[#94A3B8]'
+                  ? 'text-[#B45309] dark:text-[#FCD34D]'
                   : folgaGlobalSimuladaBRL <= 0
                     ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
                     : 'text-[#047857] dark:text-[#34D399]'
               }`}
             >
-              {hasSimulatedSales ? formatMoney(folgaGlobalSimuladaBRL, hideValues) : '—'}
+              {hasSimulatedSales ? formatMoney(folgaGlobalSimuladaBRL, hideValues) : 'Aguardando'}
             </strong>
           </div>
 
           <div className="rounded-xl bg-white/95 dark:bg-[#141B29]/95 border border-[#CBD5E1] dark:border-[#334155] px-3 py-2 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] block">
-                Base histórica 6m
+                Referência 6m (histórico)
               </span>
               <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
                 {base6mLabel}: {formatMoney(baseEntradas6m, hideValues)}
@@ -797,7 +890,7 @@ export function ProjecaoGraficosTab({
               className={`text-sm font-extrabold num-value shrink-0 ${
                 folgaGlobalHistorica6mBRL <= 0
                   ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
-                  : 'text-[#047857] dark:text-[#34D399]'
+                  : 'text-[#0F172A] dark:text-[#F8FAFC]'
               }`}
             >
               {formatMoney(folgaGlobalHistorica6mBRL, hideValues)}
@@ -821,7 +914,7 @@ export function ProjecaoGraficosTab({
                   : `${Math.min(
                       999,
                       Math.round((totalNextCommitmentsWithReserveBRL / primaryInflowBaseBRL) * 100)
-                    )}% do repasse`
+                    )}% ${hasSimulatedSales ? 'do repasse' : 'da ref. 6m'}`
                 : 'Sem base'}
             </span>
           </div>
@@ -859,7 +952,7 @@ export function ProjecaoGraficosTab({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs pt-1">
             <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
               <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-                (+) {hasSimulatedSales ? 'Recebimento Estimado' : base6mLabel}
+                (+) {hasSimulatedSales ? 'Recebimento Estimado' : `Ref. 6m (${base6mLabel})`}
               </span>
               <strong className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
                 {formatMoney(primaryInflowBaseBRL, hideValues)}
@@ -897,6 +990,7 @@ export function ProjecaoGraficosTab({
       {/* Nunca exibido para usuários "socio" nem durante o Modo Simulação: Visão Sócio */}
       {isEffectiveMaster && (
         <MasterZeuProjectionCard
+          db={db}
           competencia={selectedCompetencia}
           currentUserEmail={currentUserEmail}
           currentUserName={currentUserName}
@@ -904,6 +998,8 @@ export function ProjecaoGraficosTab({
           fixedRecurringBRL={currentCycleFixedBRL}
           cardsInstallmentsCycleBRL={currentCycleCardsBRL}
           hideValues={hideValues}
+          onUpdateCycleSimulation={onUpdateCycleSimulation}
+          onUpdateSimulationSettings={onUpdateSimulationSettings}
           onNotify={onNotify}
         />
       )}
@@ -1052,11 +1148,11 @@ export function ProjecaoGraficosTab({
           </span>
         </div>
 
-        <div className="w-full h-[250px] sm:h-[290px]">
+        <div className="w-full min-w-0 h-[256px] sm:h-[296px]">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               data={timelinePoints}
-              margin={{ top: 10, right: 8, left: 0, bottom: 4 }}
+              margin={{ top: 26, right: 6, left: -6, bottom: 4 }}
               onClick={(state) => {
                 const payload = (state as { activePayload?: Array<{ payload?: TimelineMonthPoint }> })
                   ?.activePayload?.[0]?.payload;
@@ -1078,18 +1174,20 @@ export function ProjecaoGraficosTab({
               />
               <YAxis
                 tickFormatter={(v) => (hideValues ? '••' : formatCompactBRL(Number(v)))}
-                tick={{ fill: isDark ? '#94A3B8' : '#475569', fontSize: 10 }}
+                tick={{ fill: isDark ? '#94A3B8' : '#475569', fontSize: 9 }}
                 axisLine={false}
                 tickLine={false}
-                width={50}
+                width={44}
               />
               <Tooltip
                 cursor={{ fill: isDark ? 'rgba(59,130,246,0.08)' : 'rgba(0,87,184,0.06)' }}
-                position={{ y: 4 }}
+                position={{ y: 0 }}
+                offset={10}
+                allowEscapeViewBox={{ x: false, y: true }}
                 wrapperStyle={{ pointerEvents: 'none', zIndex: 20 }}
                 content={<CompactTimelineTooltip hideValues={hideValues} />}
               />
-              <Legend wrapperStyle={{ fontSize: 11, paddingTop: 6 }} />
+              <Legend wrapperStyle={{ fontSize: 10, paddingTop: 4 }} />
               <ReferenceLine
                 x={formatCompetenciaShort(selectedCompetencia)}
                 stroke="#0057B8"
@@ -1102,7 +1200,7 @@ export function ProjecaoGraficosTab({
                 stackId="entradas"
                 fill="#047857"
                 radius={[4, 4, 0, 0]}
-                maxBarSize={22}
+                maxBarSize={20}
               />
               <Bar
                 dataKey="entradasEsperadas"
@@ -1110,14 +1208,14 @@ export function ProjecaoGraficosTab({
                 stackId="entradas"
                 fill="#6EE7B7"
                 radius={[4, 4, 0, 0]}
-                maxBarSize={22}
+                maxBarSize={20}
               />
               <Bar
                 dataKey="cartoesComprometido"
                 name="Cartões (k/N)"
                 stackId="saidas"
                 fill="#0284C7"
-                maxBarSize={22}
+                maxBarSize={20}
               />
               <Bar
                 dataKey="recorrentesFixos"
@@ -1125,29 +1223,32 @@ export function ProjecaoGraficosTab({
                 stackId="saidas"
                 fill="#F59E0B"
                 radius={[4, 4, 0, 0]}
-                maxBarSize={22}
+                maxBarSize={20}
               />
             </BarChart>
           </ResponsiveContainer>
         </div>
 
-        {/* Quick clickable cycle pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto scroll-strip pt-1">
+        {/* Quick clickable cycle pills — padded & snap-friendly so the last month never clips on mobile */}
+        <div className="flex items-center gap-1.5 overflow-x-auto scroll-strip pt-1 pb-2 px-1 pr-6 snap-x snap-mandatory">
           {timelinePoints.map((pt) => (
             <button
               key={pt.competencia}
               type="button"
               onClick={() => onChangeCompetencia(pt.competencia)}
-              className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+              className={`shrink-0 snap-start px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
                 pt.isCurrent
-                  ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent'
-                  : 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044] hover:border-[#0057B8]'
+                  ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-transparent shadow-xs'
+                  : pt.isFuture
+                    ? 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-dashed border-[#CBD5E1] dark:border-[#334155] hover:border-[#0057B8]'
+                    : 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-[#243044] hover:border-[#0057B8]'
               }`}
             >
-              {pt.label}
-              {pt.isFuture ? ' · proj.' : ''}
+              <span>{pt.label}</span>
+              {pt.isFuture && <span className="hidden sm:inline opacity-75"> · proj.</span>}
             </button>
           ))}
+          <span className="w-2 shrink-0" aria-hidden="true" />
         </div>
       </section>
 

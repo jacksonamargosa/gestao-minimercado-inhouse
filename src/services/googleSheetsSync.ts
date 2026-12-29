@@ -12,12 +12,14 @@ import {
   type CustomerRecoveryEntry,
   type CycleHistoricoComparison,
   type CycleOtherReceipt,
+  type CycleSimulationState,
   type EvandroReportSnapshot,
   type FinanceTransaction,
   type HistoricalClosingSummary,
   type ImportConflictModifiedRow,
   type InterTransferEntry,
   type InterTransferOrigin,
+  type InvoiceReconciliationRecord,
   type LocalFinanceDB,
   type LockedCycleImportConflict,
   type MonthlyClosingRecord,
@@ -30,10 +32,13 @@ import {
   type SheetDuplicateItem,
   type SheetExpenseType,
   type ShoppbudTracker,
+  type SimulationCloudSettings,
   type SpreadsheetLinkStatus,
   type SyncTombstone,
   type TrashItem,
 } from '../types/finance';
+import { saveGrossSalesStore } from './grossSalesAdapter';
+import { saveZeuReceiptsSimStore } from './zeuReceiptsSimulation';
 import {
   buildCanonicalKey,
   buildCardCyclesFromCards,
@@ -1438,6 +1443,16 @@ export async function pullFromGoogleSheets(
     ? {}
     : { ...(localDb.lockedCycles || {}) };
   const remoteRecurringRules: RecurringExpenseRule[] = [];
+  const remoteSimulationByCycle: Record<string, CycleSimulationState> = overwriteLocal
+    ? {}
+    : { ...(localDb.simulationByCycle || {}) };
+  let remoteSimulationSettings: SimulationCloudSettings | undefined = localDb.simulationSettings;
+  let remoteActiveCycleId: string | undefined = localDb.activeCycleId;
+  const remoteInvoiceReconByCycle: Record<string, InvoiceReconciliationRecord[]> = overwriteLocal
+    ? {}
+    : Object.fromEntries(
+        Object.entries(localDb.invoiceReconciliationByCycle || {}).map(([k, v]) => [k, [...v]])
+      );
   let remoteSyncVersion: RemoteSyncVersionMeta | undefined;
 
   for (const row of configRows) {
@@ -1673,6 +1688,88 @@ export async function pullFromGoogleSheets(
         }
       } catch {
         // Ignore malformed recurring rule JSON
+      }
+    } else if (section === 'SIMULACAO_CICLO') {
+      const cycleId = (row[1] || '').trim().replace(/^'/, '');
+      const jsonPayload = (row[4] || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(cycleId) || !jsonPayload) continue;
+      try {
+        const parsedSim = JSON.parse(jsonPayload) as Partial<CycleSimulationState>;
+        if (!parsedSim || typeof parsedSim !== 'object') continue;
+        const incomingUpdatedAt = (parsedSim.updatedAt || row[2] || new Date().toISOString()).trim();
+        const existingSim = remoteSimulationByCycle[cycleId];
+        const existingMs = existingSim?.updatedAt ? Date.parse(existingSim.updatedAt) : 0;
+        const incomingMs = Date.parse(incomingUpdatedAt) || 0;
+        if (overwriteLocal || !existingSim || incomingMs >= existingMs) {
+          remoteSimulationByCycle[cycleId] = {
+            cycleId,
+            grossSalesRecords: Array.isArray(parsedSim.grossSalesRecords)
+              ? parsedSim.grossSalesRecords
+              : [],
+            reserveTargetBRL: Number(parsedSim.reserveTargetBRL) || 0,
+            zeuReceipts: Array.isArray(parsedSim.zeuReceipts) ? parsedSim.zeuReceipts : [],
+            includeZeuInProjection: parsedSim.includeZeuInProjection !== false,
+            updatedAt: incomingUpdatedAt,
+            updatedBy: (parsedSim.updatedBy || row[3] || '').trim() || undefined,
+          };
+        }
+      } catch {
+        // Ignore malformed SIMULACAO_CICLO JSON
+      }
+    } else if (section === 'SIMULACAO_CONFIG') {
+      const jsonPayload = (row[4] || '').trim();
+      const rawActiveCycle = (row[5] || '').trim().replace(/^'/, '');
+      if (/^\d{4}-\d{2}$/.test(rawActiveCycle)) {
+        remoteActiveCycleId = rawActiveCycle;
+      }
+      if (!jsonPayload) continue;
+      try {
+        const parsedCfg = JSON.parse(jsonPayload) as Partial<SimulationCloudSettings>;
+        const incomingUpdatedAt = (parsedCfg.updatedAt || row[2] || new Date().toISOString()).trim();
+        const existingMs = remoteSimulationSettings?.updatedAt
+          ? Date.parse(remoteSimulationSettings.updatedAt)
+          : 0;
+        const incomingMs = Date.parse(incomingUpdatedAt) || 0;
+        if (overwriteLocal || !remoteSimulationSettings || incomingMs >= existingMs) {
+          remoteSimulationSettings = {
+            allowSocioEdit: parsedCfg.allowSocioEdit !== false,
+            manualPassThroughPctOverride:
+              typeof parsedCfg.manualPassThroughPctOverride === 'number' &&
+              Number.isFinite(parsedCfg.manualPassThroughPctOverride)
+                ? parsedCfg.manualPassThroughPctOverride
+                : null,
+            activeSource: parsedCfg.activeSource === 'shopbuddy_api' ? 'shopbuddy_api' : 'manual',
+            includeZeuInProjection: parsedCfg.includeZeuInProjection !== false,
+            updatedAt: incomingUpdatedAt,
+            updatedBy: (parsedCfg.updatedBy || row[3] || '').trim() || undefined,
+          };
+        }
+      } catch {
+        // Ignore malformed SIMULACAO_CONFIG JSON
+      }
+    } else if (section === 'FATURA_CONFERIDA') {
+      const comp = (row[1] || '').trim().replace(/^'/, '');
+      const jsonPayload = (row[4] || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(comp) || !jsonPayload) continue;
+      try {
+        const parsedRec = JSON.parse(jsonPayload) as InvoiceReconciliationRecord;
+        if (!parsedRec || !parsedRec.cardName) continue;
+        const list = remoteInvoiceReconByCycle[comp] || [];
+        const existingIdx = list.findIndex(
+          (item) => item.cardName.toLowerCase() === parsedRec.cardName.toLowerCase()
+        );
+        if (existingIdx === -1) {
+          list.push(parsedRec);
+        } else {
+          const existingMs = Date.parse(list[existingIdx].updatedAt || '') || 0;
+          const incomingMs = Date.parse(parsedRec.updatedAt || '') || 0;
+          if (overwriteLocal || incomingMs >= existingMs) {
+            list[existingIdx] = parsedRec;
+          }
+        }
+        remoteInvoiceReconByCycle[comp] = list;
+      } catch {
+        // Ignore malformed FATURA_CONFERIDA JSON
       }
     } else if (section === 'SYNC_META') {
       const appVersion = (row[2] || '').trim();
@@ -2449,6 +2546,10 @@ export async function pullFromGoogleSheets(
     tombstones: mergedTombstones,
     monthlyClosings: mergedClosings,
     historicoFechamento: mergedHistorico,
+    invoiceReconciliationByCycle: remoteInvoiceReconByCycle,
+    simulationByCycle: remoteSimulationByCycle,
+    simulationSettings: remoteSimulationSettings,
+    activeCycleId: remoteActiveCycleId,
     sheetsMeta: {
       ...localDb.sheetsMeta,
       spreadsheetId,
@@ -2456,6 +2557,39 @@ export async function pullFromGoogleSheets(
       remoteSyncVersion: remoteSyncVersion || localDb.sheetsMeta?.remoteSyncVersion,
     },
   };
+
+  // Mirror cloud-merged simulation state into temporary offline localStorage caches
+  try {
+    const recordsByCycle: Record<string, CycleSimulationState['grossSalesRecords']> = {};
+    const reserveTargetBRLByCycle: Record<string, number> = {};
+    const zeuItemsByCycle: Record<string, CycleSimulationState['zeuReceipts']> = {};
+    for (const [cid, sim] of Object.entries(remoteSimulationByCycle)) {
+      recordsByCycle[cid] = sim.grossSalesRecords || [];
+      if (typeof sim.reserveTargetBRL === 'number' && sim.reserveTargetBRL > 0) {
+        reserveTargetBRLByCycle[cid] = sim.reserveTargetBRL;
+      }
+      zeuItemsByCycle[cid] = sim.zeuReceipts || [];
+    }
+    saveGrossSalesStore({
+      version: 1,
+      recordsByCycle,
+      settings: {
+        allowSocioEdit: remoteSimulationSettings?.allowSocioEdit !== false,
+        manualPassThroughPctOverride:
+          remoteSimulationSettings?.manualPassThroughPctOverride ?? null,
+        reserveTargetBRLByCycle,
+        activeSource:
+          remoteSimulationSettings?.activeSource === 'shopbuddy_api' ? 'shopbuddy_api' : 'manual',
+      },
+    });
+    saveZeuReceiptsSimStore({
+      version: 1,
+      includeZeuInProjection: remoteSimulationSettings?.includeZeuInProjection !== false,
+      itemsByCycle: zeuItemsByCycle,
+    });
+  } catch {
+    // Non-fatal offline cache mirror failure
+  }
 
   return {
     mergedDb,
@@ -2662,6 +2796,46 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
       JSON.stringify(rule),
       rule.startCompetencia,
     ]),
+    ...Object.entries(db.simulationByCycle || {})
+      .filter(([cycleId]) => /^\d{4}-\d{2}$/.test(cycleId))
+      .map(([cycleId, sim]) => [
+        'SIMULACAO_CICLO',
+        `'${cycleId}`,
+        sim.updatedAt || new Date().toISOString(),
+        sim.updatedBy || '',
+        JSON.stringify({ ...sim, cycleId }),
+        sim.includeZeuInProjection ? 'com_zeu' : 'sem_zeu',
+      ]),
+    ...(db.simulationSettings || db.activeCycleId
+      ? [
+          [
+            'SIMULACAO_CONFIG',
+            'GLOBAL',
+            db.simulationSettings?.updatedAt || new Date().toISOString(),
+            db.simulationSettings?.updatedBy || '',
+            JSON.stringify(
+              db.simulationSettings || {
+                allowSocioEdit: true,
+                manualPassThroughPctOverride: null,
+                activeSource: 'manual',
+                includeZeuInProjection: true,
+                updatedAt: new Date().toISOString(),
+              }
+            ),
+            db.activeCycleId ? `'${db.activeCycleId}` : '',
+          ],
+        ]
+      : []),
+    ...Object.entries(db.invoiceReconciliationByCycle || {}).flatMap(([comp, recs]) =>
+      (recs || []).map((rec) => [
+        'FATURA_CONFERIDA',
+        `'${comp}`,
+        rec.cardName,
+        rec.updatedAt || new Date().toISOString(),
+        JSON.stringify(rec),
+        rec.adjustmentConfirmed ? 'conferida' : 'pendente',
+      ])
+    ),
     [
       'SYNC_META',
       'VERSION_GATE',
