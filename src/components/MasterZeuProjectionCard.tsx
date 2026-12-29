@@ -21,11 +21,14 @@ import {
   deleteZeuReceiptItem,
   getZeuReceiptsForCycle,
   loadZeuReceiptsSimStore,
+  setIncludeZeuFixedBase,
   setIncludeZeuInProjection,
   upsertZeuReceiptItem,
+  ZEU_FIXED_BASE_BRL,
   type ZeuReceiptSimItem,
 } from '../services/zeuReceiptsSimulation';
 import {
+  addMonthsToCompetencia,
   formatCompetenciaShort,
   formatISOToBR,
   formatMoney,
@@ -114,6 +117,21 @@ export function MasterZeuProjectionCard({
     return loadZeuReceiptsSimStore().includeZeuInProjection;
   }, [cloudCycleSim, db.simulationSettings]);
 
+  const includeZeuFixedBase: boolean = useMemo(() => {
+    if (cloudCycleSim && typeof cloudCycleSim.includeZeuFixedBase === 'boolean') {
+      return cloudCycleSim.includeZeuFixedBase;
+    }
+    if (db.simulationSettings && typeof db.simulationSettings.includeZeuFixedBase === 'boolean') {
+      return db.simulationSettings.includeZeuFixedBase;
+    }
+    return loadZeuReceiptsSimStore().includeZeuFixedBase;
+  }, [cloudCycleSim, db.simulationSettings]);
+
+  const nextCompetencia = useMemo(
+    () => addMonthsToCompetencia(competencia, 1),
+    [competencia]
+  );
+
   useEffect(() => {
     setDateInput(defaultDateForCycle(competencia));
     setEditingId(null);
@@ -134,6 +152,7 @@ export function MasterZeuProjectionCard({
         estimatedNetReceiptFromSalesBRL,
         zeuItems: items,
         includeZeuInProjection: includeZeu,
+        includeZeuFixedBase,
         fixedRecurringBRL,
         cardsInstallmentsCycleBRL,
         now: nowTick,
@@ -143,6 +162,7 @@ export function MasterZeuProjectionCard({
       estimatedNetReceiptFromSalesBRL,
       items,
       includeZeu,
+      includeZeuFixedBase,
       fixedRecurringBRL,
       cardsInstallmentsCycleBRL,
       nowTick,
@@ -172,6 +192,32 @@ export function MasterZeuProjectionCard({
       nextVal
         ? 'Simulação 70/30 atualizada e sincronizada: COM Recebidos de Zeu.'
         : 'Simulação 70/30 atualizada e sincronizada: SEM Recebidos de Zeu.'
+    );
+  };
+
+  const handleToggleZeuFixedBase = () => {
+    const nextVal = !includeZeuFixedBase;
+    setIncludeZeuFixedBase(nextVal);
+    onUpdateCycleSimulation?.(
+      competencia,
+      (prev) => ({
+        ...prev,
+        includeZeuFixedBase: nextVal,
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUserEmail,
+      }),
+      nextVal
+        ? `Base fixa Zeu R$ ${ZEU_FIXED_BASE_BRL} ativa (${formatCompetenciaShort(competencia)})`
+        : `Base fixa Zeu isenta — mês atípico (${formatCompetenciaShort(competencia)})`
+    );
+    onUpdateSimulationSettings?.(
+      { includeZeuFixedBase: nextVal },
+      nextVal ? 'Base fixa Zeu: Ativa (R$ 100)' : 'Base fixa Zeu: Desativada (mês atípico)'
+    );
+    onNotify?.(
+      nextVal
+        ? 'Base fixa mensal de Zeu (R$ 100,00) ativada na simulação.'
+        : 'Base fixa mensal de Zeu desativada (mês atípico).'
     );
   };
 
@@ -345,80 +391,172 @@ export function MasterZeuProjectionCard({
         </div>
       </div>
 
-      {/* Explicit Toggle: SIMULAR COM Zeu vs SIMULAR SEM Zeu + Freshness Strip */}
-      <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={includeZeu}
-            onChange={handleToggleIncludeZeu}
-            className="w-4 h-4 accent-[#0057B8] shrink-0"
-          />
-          <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-            Incluir Recebidos de Zeu na projeção
-          </span>
-          <span
-            className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md ${
-              includeZeu
-                ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
-                : 'bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]'
-            }`}
-          >
-            {includeZeu ? 'SIMULAR COM Zeu' : 'SIMULAR SEM Zeu'}
-          </span>
-        </label>
-
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
-          {projection.latestItem ? (
-            <>
-              <span className="inline-flex items-center gap-1">
-                <UserCheck className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA] shrink-0" />
-                <span>
-                  <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                    {projection.latestItem.updatedByName}
-                  </strong>{' '}
-                  em {projection.lastUpdatedExactBR}
-                </span>
+      {/* Toggles: COM/SEM Zeu + Base Fixa Mensal R$ 100 (mês atípico) + Freshness Strip */}
+      <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2.5 space-y-2">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeZeu}
+                onChange={handleToggleIncludeZeu}
+                className="w-4 h-4 accent-[#0057B8] shrink-0"
+              />
+              <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Incluir Recebidos de Zeu na projeção
               </span>
-              {projection.relativeAge && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] text-[10px] font-bold text-[#334155] dark:text-[#CBD5E1]">
-                  <Clock className="w-3 h-3 shrink-0" />
-                  <span>{projection.relativeAge.label}</span>
+              <span
+                className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md ${
+                  includeZeu
+                    ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
+                    : 'bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8]'
+                }`}
+              >
+                {includeZeu ? 'COM Zeu' : 'SEM Zeu'}
+              </span>
+            </label>
+
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeZeuFixedBase}
+                onChange={handleToggleZeuFixedBase}
+                className="w-4 h-4 accent-[#0057B8] shrink-0"
+              />
+              <span className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Base fixa mensal Zeu ({formatMoney(ZEU_FIXED_BASE_BRL, hideValues)})
+              </span>
+              <span
+                className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md ${
+                  includeZeuFixedBase
+                    ? 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD]'
+                    : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]'
+                }`}
+              >
+                {includeZeuFixedBase ? 'Ativa' : 'Mês atípico (R$ 0)'}
+              </span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+            {projection.latestItem ? (
+              <>
+                <span className="inline-flex items-center gap-1">
+                  <UserCheck className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA] shrink-0" />
+                  <span>
+                    <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                      {projection.latestItem.updatedByName}
+                    </strong>{' '}
+                    em {projection.lastUpdatedExactBR}
+                  </span>
                 </span>
-              )}
-            </>
-          ) : (
-            <span>Nenhum depósito de Zeu lançado em {formatCompetenciaShort(competencia)}.</span>
-          )}
+                {projection.relativeAge && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155] text-[10px] font-bold text-[#334155] dark:text-[#CBD5E1]">
+                    <Clock className="w-3 h-3 shrink-0" />
+                    <span>{projection.relativeAge.label}</span>
+                  </span>
+                )}
+              </>
+            ) : (
+              <span>Nenhum depósito de Zeu lançado em {formatCompetenciaShort(competencia)}.</span>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Summary KPI Row: Total Zeu | Resultado Projetado | Divisão 70/30 (or Déficit Projetado) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-        <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] flex items-center gap-1">
-            <Wallet className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA]" />
-            <span>Total Recebidos de Zeu ({items.length})</span>
-          </span>
-          <strong className="text-lg font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
-            {formatMoney(projection.totalZeuReceivedBRL, hideValues)}
-          </strong>
+      {/* Caixa Recebidos de Zeu (Z) + Destinação 20/50/30 + Acerto Condicional */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
+        {/* Total Z */}
+        <div className="lg:col-span-4 rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 flex flex-col justify-between space-y-1.5">
+          <div>
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] flex items-center gap-1">
+              <Wallet className="w-3.5 h-3.5 text-[#0057B8] dark:text-[#60A5FA]" />
+              <span>Total Recebidos de Zeu (Z · {items.length})</span>
+            </span>
+            <strong className="text-xl font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block mt-0.5">
+              {formatMoney(projection.totalZeuReceivedBRL, hideValues)}
+            </strong>
+          </div>
           <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8] block">
             {includeZeu
-              ? 'Somado à Base Estimada do Ciclo'
-              : 'Excluído da simulação atual (SEM Zeu)'}
+              ? 'Ativo na simulação: destinação 50% / 20% / 30% aplicada em tempo real.'
+              : 'Excluído da projeção atual (SEM Zeu).'}
           </span>
         </div>
 
+        {/* Destinação 20/50/30 + Acerto Zeu Condicional */}
+        <div className="lg:col-span-8 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#334155] dark:text-[#CBD5E1]">
+              Destinação de Z (50 / 20 / 30) &amp; Acerto Zeu Condicional
+            </span>
+            <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+              {projection.totalZeuReceivedBRL > 0 && includeZeu
+                ? 'Variável 20% ativa sobre Z'
+                : 'Z = R$ 0,00 ou desativado → 0% variável'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <div className="rounded-lg border border-[#047857]/25 dark:border-[#10B981]/30 bg-white dark:bg-[#141B29] p-2.5 space-y-0.5">
+              <span className="text-[10px] font-bold uppercase text-[#047857] dark:text-[#34D399] block">
+                50% Reposição ({formatCompetenciaShort(nextCompetencia)})
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                {formatMoney(projection.zeuRestock50BRL, hideValues)}
+              </strong>
+              <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8] block">
+                Reforço p/ folga de compra
+              </span>
+            </div>
+
+            <div className="rounded-lg border border-[#B45309]/35 dark:border-[#F59E0B]/35 bg-[#FFFBEB]/80 dark:bg-[#F59E0B]/10 p-2.5 space-y-0.5">
+              <span className="text-[10px] font-bold uppercase text-[#B45309] dark:text-[#FCD34D] block">
+                Acerto Zeu (Saída dedicada)
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#B45309] dark:text-[#FCD34D] block">
+                {formatMoney(projection.zeuConditionalSettlementBRL, hideValues)}
+              </strong>
+              <span className="text-[10px] text-[#78350F] dark:text-[#FDE68A] block">
+                Base {formatMoney(projection.zeuFixedBaseBRL, hideValues)} + 20% ({formatMoney(projection.zeuCommission20BRL, hideValues)})
+              </span>
+            </div>
+
+            <div className="rounded-lg border border-[#0057B8]/25 dark:border-[#3B82F6]/30 bg-white dark:bg-[#141B29] p-2.5 space-y-0.5">
+              <span className="text-[10px] font-bold uppercase text-[#0057B8] dark:text-[#60A5FA] block">
+                30% Saldo p/ Divisão
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                {formatMoney(projection.zeuSurplus30BRL, hideValues)}
+              </strong>
+              <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8] block">
+                Parcela somada ao resultado
+              </span>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[#78350F] dark:text-[#FDE68A] bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded-lg px-2.5 py-1.5 flex items-start gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-[#B45309] dark:text-[#F59E0B] shrink-0 mt-0.5" />
+            <span>
+              <strong>Aviso de não-duplicação:</strong> o Acerto Zeu Condicional já é descontado
+              como saída dedicada nesta simulação. Após pagar Zeu de fato, evite lançar em dobro nas
+              Saídas reais do ciclo.
+            </span>
+          </p>
+        </div>
+      </div>
+
+      {/* Resultado Projetado (Sobra / Prejuízo) & Divisão Gerencial 70/30 (or Déficit Projetado) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
         <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
           <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
             Resultado Projetado (Sobra / Prejuízo)
           </span>
-          <strong className={`text-lg font-extrabold num-value block ${statusStyles.valueText}`}>
+          <strong className={`text-xl font-extrabold num-value block ${statusStyles.valueText}`}>
             {formatMoney(projection.projectedResultBRL, hideValues)}
           </strong>
           <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8] block">
-            Base {formatMoney(projection.estimatedCycleBaseBRL, hideValues)} − Saídas{' '}
+            Base {formatMoney(projection.estimatedCycleBaseBRL, hideValues)} − Saídas + Acerto Zeu{' '}
             {formatMoney(projection.totalOutflowsInFormulaBRL, hideValues)}
           </span>
         </div>
@@ -436,7 +574,7 @@ export function MasterZeuProjectionCard({
         ) : (
           <div className="rounded-xl border border-[#047857]/30 dark:border-[#10B981]/30 bg-[#ECFDF5]/60 dark:bg-[#10B981]/10 p-3 space-y-1.5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-[#047857] dark:text-[#34D399] block">
-              Divisão Gerencial 70/30 Projetada
+              Divisão Gerencial 70/30 Projetada (somente com Sobra &gt; 0)
             </span>
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="text-[#334155] dark:text-[#CBD5E1] font-semibold">
@@ -587,6 +725,15 @@ export function MasterZeuProjectionCard({
               </span>
               <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
                 {formatMoney(projection.cardsInstallmentsCycleBRL, hideValues)}
+              </strong>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#B45309] dark:text-[#FCD34D] font-semibold">
+                (−) Acerto Zeu Condicional (Base {formatMoney(projection.zeuFixedBaseBRL, hideValues)} + 20%{' '}
+                {formatMoney(projection.zeuCommission20BRL, hideValues)})
+              </span>
+              <strong className="num-value text-[#B45309] dark:text-[#FCD34D]">
+                {formatMoney(projection.zeuConditionalSettlementBRL, hideValues)}
               </strong>
             </div>
             <div className="flex justify-between gap-2 pt-1 border-t border-[#CBD5E1] dark:border-[#334155] font-extrabold">

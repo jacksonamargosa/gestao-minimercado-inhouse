@@ -483,6 +483,7 @@ export function createInitialDB(): LocalFinanceDB {
       manualPassThroughPctOverride: null,
       activeSource: 'manual',
       includeZeuInProjection: true,
+      includeZeuFixedBase: true,
       updatedAt: now,
     },
     activeCycleId: undefined,
@@ -886,6 +887,7 @@ export function loadLocalDB(): LocalFinanceDB {
           const reserveByCycle = (gsSettings?.reserveTargetBRLByCycle || {}) as Record<string, number>;
           const zeuByCycle = (zeuParsed?.itemsByCycle || {}) as Record<string, unknown[]>;
           const defaultIncludeZeu = zeuParsed?.includeZeuInProjection !== false;
+          const defaultIncludeZeuFixedBase = zeuParsed?.includeZeuFixedBase !== false;
           const allCycles = new Set<string>([
             ...Object.keys(gsByCycle),
             ...Object.keys(reserveByCycle),
@@ -915,6 +917,7 @@ export function loadLocalDB(): LocalFinanceDB {
               reserveTargetBRL,
               zeuReceipts,
               includeZeuInProjection: defaultIncludeZeu,
+              includeZeuFixedBase: defaultIncludeZeuFixedBase,
               updatedAt: latestIso,
             };
           }
@@ -937,6 +940,7 @@ export function loadLocalDB(): LocalFinanceDB {
                 ? 'shopbuddy_api'
                 : 'manual',
             includeZeuInProjection: parsed.simulationSettings.includeZeuInProjection !== false,
+            includeZeuFixedBase: parsed.simulationSettings.includeZeuFixedBase !== false,
             updatedAt: parsed.simulationSettings.updatedAt || new Date().toISOString(),
             updatedBy: parsed.simulationSettings.updatedBy,
           };
@@ -948,7 +952,7 @@ export function loadLocalDB(): LocalFinanceDB {
             ? ((JSON.parse(rawGs) as { settings?: Record<string, unknown> }).settings || {})
             : {};
           const zeuParsed = rawZeu
-            ? (JSON.parse(rawZeu) as { includeZeuInProjection?: boolean })
+            ? (JSON.parse(rawZeu) as { includeZeuInProjection?: boolean; includeZeuFixedBase?: boolean })
             : {};
           return {
             allowSocioEdit: gsSettings.allowSocioEdit !== false,
@@ -959,6 +963,7 @@ export function loadLocalDB(): LocalFinanceDB {
             activeSource:
               gsSettings.activeSource === 'shopbuddy_api' ? 'shopbuddy_api' : 'manual',
             includeZeuInProjection: zeuParsed.includeZeuInProjection !== false,
+            includeZeuFixedBase: zeuParsed.includeZeuFixedBase !== false,
             updatedAt: new Date().toISOString(),
           };
         } catch {

@@ -79,6 +79,7 @@ export interface SnapshotOriginInfo {
   lastSyncedAt: string | null;
   lastUpdatedAt: string | null;
   lastUpdatedTimeShort: string;
+  lastUpdatedRelativeLabel: string;
   auditSealLabel: string;
   competencia: string;
   cycleTxCount: number;
@@ -244,6 +245,8 @@ export function computeCycleSnapshotHash(
     .join(',');
   const includeZeuFlag =
     sim?.includeZeuInProjection ?? db.simulationSettings?.includeZeuInProjection ?? true;
+  const includeZeuFixedBaseFlag =
+    sim?.includeZeuFixedBase ?? db.simulationSettings?.includeZeuFixedBase ?? true;
   const reserveCents = Math.round(Number(sim?.reserveTargetBRL || 0) * 100);
   const invRecs = db.invoiceReconciliationByCycle?.[competencia] || [];
   const invSig = invRecs
@@ -259,7 +262,7 @@ export function computeCycleSnapshotHash(
   let h = 0x811c9dc5;
   const raw = `${competencia}#${sortedSignatures.join(';')}#GS:${simGrossSig}#ZEU:${simZeuSig}|INC:${
     includeZeuFlag ? 1 : 0
-  }|RES:${reserveCents}#INV:${invSig}`;
+  }|ZFIX:${includeZeuFixedBaseFlag ? 1 : 0}|RES:${reserveCents}#INV:${invSig}`;
   for (let i = 0; i < raw.length; i += 1) {
     h ^= raw.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
@@ -801,20 +804,47 @@ function formatTimeHHMMBR(iso: string | null): string {
   }
 }
 
+export function formatRelativeAuditAge(iso: string | null, now: Date = new Date()): string {
+  if (!iso) return 'sem atualização';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'sem atualização';
+  const diffMs = Math.max(0, now.getTime() - ts);
+  const totalMinutes = Math.floor(diffMs / 60_000);
+  if (totalMinutes < 1) return 'agora';
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (totalHours < 1) {
+    return `há ${totalMinutes} min`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  if (days < 1) {
+    if (remMinutes === 0) {
+      return `há ${totalHours} ${totalHours === 1 ? 'hora' : 'horas'}`;
+    }
+    return `há ${totalHours}h ${remMinutes}min`;
+  }
+  const dayWord = days === 1 ? 'dia' : 'dias';
+  const hourWord = remHours === 1 ? 'hora' : 'horas';
+  return `há ${days} ${dayWord} e ${remHours} ${hourWord}`;
+}
+
 export function getSnapshotOriginInfo(params: {
   db: LocalFinanceDB;
   competencia: string;
   isOnline: boolean;
   hasGoogleToken: boolean;
   pendingSyncCount: number;
+  now?: Date;
 }): SnapshotOriginInfo {
-  const { db, competencia, isOnline, hasGoogleToken, pendingSyncCount } = params;
+  const { db, competencia, isOnline, hasGoogleToken, pendingSyncCount, now = new Date() } = params;
   const { hash, count, totalBRL, latestActivityAt } = computeCycleSnapshotHash(db, competencia);
   const lastSyncedAt = db.sheetsMeta?.lastSyncedAt || null;
   const lastUpdatedAt = latestActivityAt || lastSyncedAt;
   const lastUpdatedTimeShort = formatTimeHHMMBR(lastUpdatedAt);
+  const lastUpdatedRelativeLabel = formatRelativeAuditAge(lastUpdatedAt, now);
   const shortHash = hash.slice(0, 6);
-  const auditSealLabel = `${formatShortCompetenciaSeal(competencia)} · #${shortHash} · ${lastUpdatedTimeShort}`;
+  const auditSealLabel = `${competencia} (${formatShortCompetenciaSeal(competencia)}) · #${shortHash} · ${lastUpdatedRelativeLabel}`;
 
   let originLabel = 'Cache Local (Offline)';
   let originTone: SnapshotOriginInfo['originTone'] = 'offline_cache';
@@ -839,6 +869,7 @@ export function getSnapshotOriginInfo(params: {
     lastSyncedAt,
     lastUpdatedAt,
     lastUpdatedTimeShort,
+    lastUpdatedRelativeLabel,
     auditSealLabel,
     competencia,
     cycleTxCount: count,

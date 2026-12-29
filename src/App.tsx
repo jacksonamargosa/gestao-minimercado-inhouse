@@ -401,11 +401,17 @@ export default function App() {
       : getCurrentCompetencia()
   );
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
+  const [auditClockTick, setAuditClockTick] = useState<number>(() => Date.now());
 
   useEffect(() => {
     const handleSwUpdate = () => setSwUpdateAvailable(true);
     window.addEventListener('inhouse:sw-update-available', handleSwUpdate);
     return () => window.removeEventListener('inhouse:sw-update-available', handleSwUpdate);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setAuditClockTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
   }, []);
   const [selectedPaymentFilter, setSelectedPaymentFilter] = useState<OfficialPaymentFilter>('Todos');
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
@@ -495,6 +501,7 @@ export default function App() {
           manualPassThroughPctOverride: prevSettings?.manualPassThroughPctOverride ?? null,
           activeSource: prevSettings?.activeSource ?? 'manual',
           includeZeuInProjection: prevSettings?.includeZeuInProjection ?? true,
+          includeZeuFixedBase: prevSettings?.includeZeuFixedBase ?? true,
           updatedAt: nowIso,
           updatedBy: session?.email || prevSettings?.updatedBy || 'master',
         },
@@ -520,11 +527,14 @@ export default function App() {
       const actor = session?.email || 'master';
       const defaultIncludeZeu =
         dbRef.current.simulationSettings?.includeZeuInProjection ?? true;
+      const defaultIncludeZeuFixedBase =
+        dbRef.current.simulationSettings?.includeZeuFixedBase ?? true;
       const prevSim: CycleSimulationState = dbRef.current.simulationByCycle?.[competencia] || {
         cycleId: competencia,
         grossSalesRecords: [],
         zeuReceipts: [],
         includeZeuInProjection: defaultIncludeZeu,
+        includeZeuFixedBase: defaultIncludeZeuFixedBase,
         updatedAt: nowIso,
         updatedBy: actor,
       };
@@ -565,6 +575,7 @@ export default function App() {
         manualPassThroughPctOverride: null,
         activeSource: 'manual',
         includeZeuInProjection: true,
+        includeZeuFixedBase: true,
         updatedAt: nowIso,
         updatedBy: actor,
       };
@@ -3281,8 +3292,9 @@ export default function App() {
         isOnline,
         hasGoogleToken: Boolean(accessToken),
         pendingSyncCount: db.pendingSyncQueue?.length || 0,
+        now: new Date(auditClockTick),
       }),
-    [db, selectedCompetencia, isOnline, accessToken]
+    [db, selectedCompetencia, isOnline, accessToken, auditClockTick]
   );
 
   const handleForceRefreshSnapshot = async () => {
@@ -4998,37 +5010,39 @@ export default function App() {
             </div>
           )}
 
-        {/* Discreet Cycle Audit Parity Seal (Mobile & Desktop) — Immediate cross-device hash & timestamp */}
-        <div className="print:hidden mb-3 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white/80 dark:bg-[#141B29]/80 border border-[#E2E8F0]/80 dark:border-[#243044]/80 text-[11px] text-[#475569] dark:text-[#94A3B8] num-value">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                snapshotOriginInfo.originTone === 'sheets' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
-              }`}
-              title={`Origem: ${snapshotOriginInfo.originLabel}`}
-            />
-            <span
-              className="font-semibold text-[#0F172A] dark:text-[#E2E8F0] truncate"
-              title={`Selo de paridade do ciclo ${snapshotOriginInfo.competencia} (${snapshotOriginInfo.cycleTxCount} lanç. · ${snapshotOriginInfo.originLabel})`}
+        {/* Discreet Cycle Audit Parity Seal — Exclusive to Master (Mobile & Desktop) */}
+        {effectiveRole === 'master' && (
+          <div className="print:hidden mb-3 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white/80 dark:bg-[#141B29]/80 border border-[#E2E8F0]/80 dark:border-[#243044]/80 text-[11px] text-[#475569] dark:text-[#94A3B8] num-value">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  snapshotOriginInfo.originTone === 'sheets' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                }`}
+                title={`Origem: ${snapshotOriginInfo.originLabel}`}
+              />
+              <span
+                className="font-semibold text-[#0F172A] dark:text-[#E2E8F0] truncate"
+                title={`Selo de auditoria ${snapshotOriginInfo.competencia} · Snapshot #${snapshotOriginInfo.snapshotHash} · Atualizado às ${snapshotOriginInfo.lastUpdatedTimeShort} (${snapshotOriginInfo.lastUpdatedRelativeLabel}) · ${snapshotOriginInfo.cycleTxCount} lanç. · ${snapshotOriginInfo.originLabel}`}
+              >
+                {snapshotOriginInfo.auditSealLabel}
+              </span>
+              <span className="hidden sm:inline text-[#94A3B8] dark:text-[#64748B]">·</span>
+              <span className="hidden sm:inline truncate">
+                {snapshotOriginInfo.originTone === 'sheets' ? 'Nuvem' : 'Cache local'}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isSyncing}
+              onClick={() => void handleForceRefreshSnapshot()}
+              className="min-h-[26px] px-2 rounded-lg text-[11px] font-semibold text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#EFF6FF] dark:hover:bg-[#1E293B] inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+              title="Sincronizar ciclo e atualizar snapshot"
             >
-              {snapshotOriginInfo.auditSealLabel}
-            </span>
-            <span className="hidden sm:inline text-[#94A3B8] dark:text-[#64748B]">·</span>
-            <span className="hidden sm:inline truncate">
-              {snapshotOriginInfo.originTone === 'sheets' ? 'Nuvem' : 'Cache local'}
-            </span>
+              <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>Atualizar</span>
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={isSyncing}
-            onClick={() => void handleForceRefreshSnapshot()}
-            className="min-h-[26px] px-2 rounded-lg text-[11px] font-semibold text-[#0057B8] dark:text-[#60A5FA] hover:bg-[#EFF6FF] dark:hover:bg-[#1E293B] inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
-            title="Sincronizar ciclo e atualizar snapshot"
-          >
-            <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>Atualizar</span>
-          </button>
-        </div>
+        )}
 
         {/* Discreet Banner when Master is actively simulating Visão Sócio */}
         {accessStatus.role === 'master' && previewAsSecundario && (
@@ -5493,46 +5507,57 @@ export default function App() {
           />
         )}
 
-        {/* Discreet Snapshot Origin, Parity Fingerprint & App Version Footer (hidden in @media print) */}
+        {/* Discreet Footer (Audit Parity Seal & Origin shown exclusively to Master) */}
         <footer className="print:hidden mt-8 pt-3 border-t border-[#E2E8F0]/70 dark:border-[#243044]/70 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-[#64748B] dark:text-[#94A3B8] num-value">
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1">
             <span>
               InHouse <strong className="font-semibold">{snapshotOriginInfo.appVersion}</strong>
             </span>
-            <span aria-hidden="true">·</span>
-            <span
-              className="font-semibold text-[#0F172A] dark:text-[#E2E8F0]"
-              title={`Selo de paridade do ciclo ${snapshotOriginInfo.competencia}: ${snapshotOriginInfo.cycleTxCount} lançamento(s)`}
-            >
-              {snapshotOriginInfo.auditSealLabel}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span
-              className={`font-semibold ${
-                snapshotOriginInfo.originTone === 'sheets'
-                  ? 'text-[#047857] dark:text-[#34D399]'
-                  : 'text-[#B45309] dark:text-[#FCD34D]'
-              }`}
-            >
-              Origem: {snapshotOriginInfo.originLabel}
-            </span>
-            <span aria-hidden="true" className="hidden sm:inline">
-              ·
-            </span>
-            <span className="hidden sm:inline">
-              {snapshotOriginInfo.cycleTxCount} lanç. · Build {APP_BUILD_TIME_BR}
-            </span>
+            {effectiveRole === 'master' ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  className="font-semibold text-[#0F172A] dark:text-[#E2E8F0]"
+                  title={`Selo de auditoria ${snapshotOriginInfo.competencia} · #${snapshotOriginInfo.snapshotHash} · ${snapshotOriginInfo.lastUpdatedTimeShort} · ${snapshotOriginInfo.cycleTxCount} lançamento(s)`}
+                >
+                  {snapshotOriginInfo.auditSealLabel}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={`font-semibold ${
+                    snapshotOriginInfo.originTone === 'sheets'
+                      ? 'text-[#047857] dark:text-[#34D399]'
+                      : 'text-[#B45309] dark:text-[#FCD34D]'
+                  }`}
+                >
+                  Origem: {snapshotOriginInfo.originLabel}
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline">
+                  ·
+                </span>
+                <span className="hidden sm:inline">
+                  {snapshotOriginInfo.cycleTxCount} lanç. · Build {APP_BUILD_TIME_BR}
+                </span>
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>Minimercado InHouse (Palm Ville)</span>
+              </>
+            )}
           </div>
-          <button
-            type="button"
-            disabled={isSyncing}
-            onClick={() => void handleForceRefreshSnapshot()}
-            className="min-h-[30px] px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1] hover:border-[#0057B8] inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
-            title="Invalidar cache PWA antigo e recarregar snapshot atualizado"
-          >
-            <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>Atualizar snapshot</span>
-          </button>
+          {effectiveRole === 'master' && (
+            <button
+              type="button"
+              disabled={isSyncing}
+              onClick={() => void handleForceRefreshSnapshot()}
+              className="min-h-[30px] px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#243044] bg-white dark:bg-[#141B29] text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1] hover:border-[#0057B8] inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+              title="Invalidar cache PWA antigo e recarregar snapshot atualizado"
+            >
+              <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>Atualizar snapshot</span>
+            </button>
+          )}
         </footer>
       </main>
 

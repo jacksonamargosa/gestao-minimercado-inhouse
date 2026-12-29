@@ -23,7 +23,7 @@ function fallbackPtBrNow(): string {
 const rawVersion =
   typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()
     ? __APP_VERSION__.trim()
-    : '1.4.0';
+    : '1.5.0';
 
 export const APP_VERSION = rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`;
 
@@ -34,9 +34,9 @@ export const APP_VERSION = rawVersion.startsWith('v') ? rawVersion : `v${rawVers
 export const SCHEMA_VERSION = 5;
 
 /**
- * Service Worker cache name — strictly newer than legacy inhouse-pwa-v2 / v3 / v4.
+ * Service Worker cache name — strictly newer than legacy inhouse-pwa-v2 / v3 / v4 / v5.
  */
-export const SW_CACHE_VERSION = 'inhouse-pwa-v5';
+export const SW_CACHE_VERSION = 'inhouse-pwa-v6';
 
 export const APP_BUILD_TIME_ISO =
   typeof __APP_BUILD_TIME_ISO__ === 'string' && __APP_BUILD_TIME_ISO__.trim()

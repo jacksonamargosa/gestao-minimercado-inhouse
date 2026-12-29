@@ -105,23 +105,6 @@ interface TimelineMonthPoint {
   totalComprometido: number;
 }
 
-interface CardSlackRow {
-  id: string;
-  name: string;
-  shortName: string;
-  color: string;
-  closingDay: number;
-  dueDay: number;
-  limit: number;
-  usedCurrentCycle: number;
-  projectedFuture: number;
-  totalExposure: number;
-  slackBRL: number;
-  slackPct: number;
-  usedPct: number;
-  projectedPct: number;
-}
-
 interface UpcomingDueItem {
   id: string;
   title: string;
@@ -138,13 +121,6 @@ function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
   const r = Number(n.toFixed(2));
   return Math.abs(r) < 0.005 ? 0 : r;
-}
-
-function toShortCardName(cardName: string): string {
-  if (/atacad/i.test(cardName)) return 'Atacadão';
-  if (/inter/i.test(cardName)) return 'Inter';
-  if (/evandro/i.test(cardName)) return 'Evandro';
-  return cardName;
 }
 
 interface CompactTooltipProps {
@@ -220,8 +196,6 @@ export function ProjecaoGraficosTab({
 }: ProjecaoGraficosTabProps) {
   const [horizon, setHorizon] = useState<ProjectionHorizon>('6M');
   const [folgaDetailsOpen, setFolgaDetailsOpen] = useState(false);
-  // Collapsed by default: "Onde passar a compra (Limites dos Cartões)"
-  const [cardsAccordionOpen, setCardsAccordionOpen] = useState(false);
   const [compositionDetailsOpen, setCompositionDetailsOpen] = useState(false);
   const [dueDetailsOpen, setDueDetailsOpen] = useState(false);
   const [thermometerSnapshot, setThermometerSnapshot] =
@@ -244,16 +218,30 @@ export function ProjecaoGraficosTab({
     [selectedCompetencia]
   );
 
+  // Reactive 50% Zeu restock boost (Master-only, synced live from cloud simulation state)
+  const zeuRestock50ForNextCycleBRL = useMemo(() => {
+    if (!isEffectiveMaster) return 0;
+    const sim = db.simulationByCycle?.[selectedCompetencia];
+    const includeZeu =
+      sim && typeof sim.includeZeuInProjection === 'boolean'
+        ? sim.includeZeuInProjection
+        : db.simulationSettings?.includeZeuInProjection !== false;
+    if (!includeZeu) return 0;
+    const totalZ = (sim?.zeuReceipts || []).reduce(
+      (sum, item) => sum + Math.max(0, Number(item.amount) || 0),
+      0
+    );
+    return totalZ > 0 ? round2(totalZ * 0.5) : 0;
+  }, [isEffectiveMaster, db.simulationByCycle, db.simulationSettings, selectedCompetencia]);
+
   const {
     timelinePoints,
     avgMonthlyInflows,
-    cardSlackRows,
-    totalCardSlackBRL,
-    tightestCard,
     currentCycleFixedBRL,
     currentCycleCardsBRL,
     nextMonthFixedBRL,
     nextMonthCardsCommittedBRL,
+    nextMonthInstallmentsCount,
     baseEntradas6m,
     base6mLabel,
     composition,
@@ -363,77 +351,9 @@ export function ProjecaoGraficosTab({
       };
     });
 
-    // b) Card Limits Reference ("Onde passar a compra")
     const activeCards = getActiveCards(db);
-    const futureCardComps = Array.from({ length: monthsSpan }, (_, i) =>
-      addMonthsToCompetencia(selectedCompetencia, i + 1)
-    );
-    const futureCompSet = new Set(futureCardComps);
-
-    const currentCardTotals = new Map<string, number>();
-    const futureCardTotals = new Map<string, number>();
-
     const currentEffectiveTxs = getEffectiveTransactionsForCompetencia(db, selectedCompetencia);
-    for (const tx of currentEffectiveTxs) {
-      if (isInternalTransferMirrorTransaction(tx)) continue;
-      if (!(tx.kind === 'cartao' || Boolean(tx.cardName))) continue;
-      if (tx.linkedInvoiceId || isPartnerAdvanceTransaction(tx)) continue;
-      const flow = classifyTransactionFlow(tx, selectedCompetencia);
-      if (flow.isNaoSaida) continue;
-      const cn = tx.cardName || 'Cartão Atacadão';
-      currentCardTotals.set(cn, round2((currentCardTotals.get(cn) || 0) + (Number(tx.amount) || 0)));
-    }
-
-    for (const tx of db.transactions) {
-      if (!futureCompSet.has(tx.competencia)) continue;
-      if (isInternalTransferMirrorTransaction(tx)) continue;
-      if (!(tx.kind === 'cartao' || Boolean(tx.cardName))) continue;
-      if (tx.linkedInvoiceId || isPartnerAdvanceTransaction(tx)) continue;
-      const flow = classifyTransactionFlow(tx, tx.competencia);
-      if (flow.isNaoSaida) continue;
-      const cn = tx.cardName || 'Cartão Atacadão';
-      futureCardTotals.set(cn, round2((futureCardTotals.get(cn) || 0) + (Number(tx.amount) || 0)));
-    }
-
-    const cardRows: CardSlackRow[] = activeCards.map((card) => {
-      const used = Math.max(0, round2(currentCardTotals.get(card.name) || 0));
-      const projected = Math.max(0, round2(futureCardTotals.get(card.name) || 0));
-      const totalExposure = round2(used + projected);
-      const limit = Number(card.limit) || 0;
-      const slackBRL = limit > 0 ? round2(limit - totalExposure) : 0;
-      const slackPct =
-        limit > 0 ? Math.max(-100, Math.min(100, Math.round((slackBRL / limit) * 100))) : 0;
-      const usedPct =
-        limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : used > 0 ? 50 : 0;
-      const projectedPct =
-        limit > 0
-          ? Math.min(Math.max(0, 100 - usedPct), Math.round((projected / limit) * 100))
-          : 0;
-
-      return {
-        id: card.id,
-        name: card.name,
-        shortName: toShortCardName(card.name),
-        color: card.color || '#0057B8',
-        closingDay: card.closingDay,
-        dueDay: card.dueDay,
-        limit,
-        usedCurrentCycle: used,
-        projectedFuture: projected,
-        totalExposure,
-        slackBRL,
-        slackPct,
-        usedPct,
-        projectedPct,
-      };
-    });
-
-    const cardsWithLimit = cardRows.filter((c) => c.limit > 0);
-    const totalSlack = round2(cardsWithLimit.reduce((sum, c) => sum + c.slackBRL, 0));
-    const tightest =
-      cardsWithLimit.length > 0
-        ? [...cardsWithLimit].sort((a, b) => a.slackPct - b.slackPct)[0]
-        : cardRows[0] || null;
+    const nextCardsCount = nextBreakdown.cartoes.count;
 
     // Historical 6m baseline for inflows
     const base6m =
@@ -533,13 +453,11 @@ export function ProjecaoGraficosTab({
     return {
       timelinePoints: points,
       avgMonthlyInflows: avgInflows,
-      cardSlackRows: cardRows,
-      totalCardSlackBRL: totalSlack,
-      tightestCard: tightest,
       currentCycleFixedBRL: round2(currentBreakdown.recorrentes.total),
       currentCycleCardsBRL: round2(currentBreakdown.cartoes.total),
       nextMonthFixedBRL: nextFixed,
       nextMonthCardsCommittedBRL: nextCardsCommitted,
+      nextMonthInstallmentsCount: nextCardsCount,
       baseEntradas6m: base6m,
       base6mLabel: label6m,
       composition: {
@@ -558,7 +476,6 @@ export function ProjecaoGraficosTab({
     };
   }, [db, selectedCompetencia, nextCompetencia, horizon]);
 
-  const tightestShortName = tightestCard?.shortName || 'Atacadão';
   const reserveTargetBRL = thermometerSnapshot?.reserveTargetBRL || 0;
   const hasSimulatedSales = Boolean(
     thermometerSnapshot && thermometerSnapshot.effectiveGrossSales > 0
@@ -566,20 +483,21 @@ export function ProjecaoGraficosTab({
   const estimatedNetFromSalesBRL = thermometerSnapshot?.estimatedNetReceiptBRL || 0;
 
   // Card Principal: Folga Global de Compra (Ciclo Atual → Próximo Fechamento)
-  // Folga Global = Recebimento Líquido Estimado − Despesas Recorrentes/Fixas − Compras Parceladas e Faturas Comprometidas Próximo Mês − Reserva/Meta
-  const totalNextCommitmentsWithReserveBRL = round2(
-    nextMonthFixedBRL + nextMonthCardsCommittedBRL + reserveTargetBRL
-  );
+  // Folga Global = Recebimento Líquido Estimado (+ 50% Zeu reposição no Master quando ativo) − Despesas Recorrentes/Fixas − Compras Parceladas e Faturas Comprometidas Próximo Mês − Reserva/Meta
+  const totalNextCommitmentsBRL = round2(nextMonthFixedBRL + nextMonthCardsCommittedBRL);
+  const totalNextCommitmentsWithReserveBRL = round2(totalNextCommitmentsBRL + reserveTargetBRL);
   const folgaGlobalSimuladaBRL = round2(
-    estimatedNetFromSalesBRL - totalNextCommitmentsWithReserveBRL
+    estimatedNetFromSalesBRL + zeuRestock50ForNextCycleBRL - totalNextCommitmentsWithReserveBRL
   );
   const folgaGlobalHistorica6mBRL = round2(
     baseEntradas6m - totalNextCommitmentsWithReserveBRL
   );
 
   // Active primary metric uses Simulated when Venda Bruta is informed; when Venda Bruta === R$ 0,00
-  // NEVER show green "Margem livre" / "pode programar a reposição" as if the simulated scenario were unlocked!
-  const primaryInflowBaseBRL = hasSimulatedSales ? estimatedNetFromSalesBRL : baseEntradas6m;
+  // NEVER show green "Margem livre" / "Folga liberada" as if the simulated scenario were unlocked!
+  const primaryInflowBaseBRL = hasSimulatedSales
+    ? round2(estimatedNetFromSalesBRL + zeuRestock50ForNextCycleBRL)
+    : baseEntradas6m;
   const primaryFolgaGlobalBRL = hasSimulatedSales
     ? folgaGlobalSimuladaBRL
     : folgaGlobalHistorica6mBRL;
@@ -607,7 +525,7 @@ export function ProjecaoGraficosTab({
   const trafficConfig =
     folgaTrafficLight === 'aguardando'
       ? {
-          badge: 'Simulado: aguardando venda',
+          badge: 'Aguardando venda · Ref. 6m',
           dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
           border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
           bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
@@ -630,7 +548,7 @@ export function ProjecaoGraficosTab({
               border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
               bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
               text: 'text-[#B45309] dark:text-[#FCD34D]',
-              hint: `Atenção no giro: priorize itens rápidos e segure parcelamentos no ${tightestShortName}.`,
+              hint: 'Atenção no giro: priorize itens rápidos e segure novos parcelamentos.',
             }
           : {
               badge: 'Limite estourado',
@@ -638,7 +556,7 @@ export function ProjecaoGraficosTab({
               border: 'border-[#DC2626]/40 dark:border-[#EF4444]/40',
               bg: 'bg-[#FEF2F2]/80 dark:bg-[#EF4444]/10',
               text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
-              hint: `Margem baixa: evite novas compras no ${tightestShortName}.`,
+              hint: 'Margem baixa: segure novas compras parceladas até reforçar a venda.',
             };
 
   return (
@@ -689,11 +607,11 @@ export function ProjecaoGraficosTab({
               {cycleLocked ? 'Ciclo Travado' : 'Ciclo Aberto'}
             </span>
 
-            {snapshotOriginInfo && (
+            {isEffectiveMaster && snapshotOriginInfo && (
               <button
                 type="button"
                 onClick={() => onForceRefreshSnapshot?.()}
-                title={`Selo de paridade entre PC e celular · Origem: ${snapshotOriginInfo.originLabel} · Toque para atualizar`}
+                title={`Selo de auditoria (Master) · Origem: ${snapshotOriginInfo.originLabel} · Atualizado às ${snapshotOriginInfo.lastUpdatedTimeShort} · Toque para atualizar`}
                 className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border border-[#E2E8F0] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] hover:border-[#0057B8] transition-colors"
               >
                 <RefreshCw className="w-2.5 h-2.5 shrink-0" />
@@ -703,8 +621,8 @@ export function ProjecaoGraficosTab({
           </div>
           <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
             {isSocio
-              ? 'Visão operacional enxuta: venda bruta, folga global de compra e vencimentos do mês.'
-              : 'Venda bruta, folga global para o próximo fechamento, simulação 70/30 (Zeu) e linha do tempo.'}
+              ? 'Projeção do próximo mês, folga global de compra, compromissos (fixos + parcelas k/N) e linha do tempo.'
+              : 'Projeção dinâmica do próximo mês, venda bruta, folga global, caixa Zeu 20/50/30 + 70/30 e linha do tempo.'}
           </p>
         </div>
 
@@ -744,6 +662,105 @@ export function ProjecaoGraficosTab({
         </div>
       </section>
 
+      {/* Bloco Topo Dinâmico: Projeção Próximo Mês (cycleId + 1) — Explicitamente "Projeção / Estimativa" */}
+      <section
+        aria-label="Projeção Próximo Mês"
+        className="rounded-2xl border border-[#0057B8]/30 dark:border-[#3B82F6]/35 bg-white dark:bg-[#141B29] p-4 sm:p-5 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm sm:text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                <CalendarClock className="w-4 h-4 text-[#0057B8] dark:text-[#60A5FA] shrink-0" />
+                <span>Projeção Próximo Mês</span>
+              </h2>
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#0057B8] dark:bg-[#3B82F6] text-white text-xs font-extrabold tracking-wide">
+                {formatCompetenciaShort(nextCompetencia)}
+              </span>
+              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[#B45309] dark:text-[#FCD34D] text-[10px] font-extrabold uppercase tracking-wider">
+                Projeção / Estimativa
+              </span>
+            </div>
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Estimativa dinâmica para{' '}
+              <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatCompetenciaLong(nextCompetencia)}
+              </strong>{' '}
+              a partir do ciclo ativo ({formatCompetenciaShort(selectedCompetencia)}) — não é
+              fechamento concreto; sujeito à conferência de faturas e travamento do ciclo.
+            </p>
+          </div>
+          <span
+            className={`self-start sm:self-center text-[11px] font-extrabold px-2.5 py-1 rounded-lg border whitespace-nowrap ${
+              !hasSimulatedSales
+                ? 'bg-[#FFFBEB] dark:bg-[#F59E0B]/10 border-[#B45309]/35 text-[#B45309] dark:text-[#FCD34D]'
+                : folgaGlobalSimuladaBRL <= 0
+                  ? 'bg-[#FEF2F2] dark:bg-[#EF4444]/10 border-[#DC2626]/35 text-[#B91C1C] dark:text-[#FCA5A5]'
+                  : 'bg-[#ECFDF5] dark:bg-[#10B981]/10 border-[#047857]/30 text-[#047857] dark:text-[#34D399]'
+            }`}
+          >
+            {!hasSimulatedSales
+              ? 'Aguardando venda · Ref. 6m'
+              : folgaGlobalSimuladaBRL <= 0
+                ? 'Atenção: folga negativa'
+                : 'Cenário simulado ativo'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+              Fixos / Recorrentes ({formatCompetenciaShort(nextCompetencia)})
+            </span>
+            <strong className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+              {formatMoney(nextMonthFixedBRL, hideValues)}
+            </strong>
+          </div>
+
+          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+              Parcelas k/N &amp; Cartões ({nextMonthInstallmentsCount})
+            </span>
+            <strong className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+              {formatMoney(nextMonthCardsCommittedBRL, hideValues)}
+            </strong>
+          </div>
+
+          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+              Compromissos {formatCompetenciaShort(nextCompetencia)}
+            </span>
+            <strong className="text-base font-extrabold num-value text-[#0057B8] dark:text-[#60A5FA] block">
+              {formatMoney(totalNextCommitmentsBRL, hideValues)}
+            </strong>
+          </div>
+
+          <div className="rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+              {hasSimulatedSales ? 'Folga Projetada' : 'Ref. Histórica 6m'}
+            </span>
+            <strong
+              className={`text-base font-extrabold num-value block ${
+                !hasSimulatedSales
+                  ? 'text-[#B45309] dark:text-[#FCD34D]'
+                  : folgaGlobalSimuladaBRL <= 0
+                    ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                    : 'text-[#047857] dark:text-[#34D399]'
+              }`}
+            >
+              {hasSimulatedSales
+                ? formatMoney(folgaGlobalSimuladaBRL, hideValues)
+                : formatMoney(folgaGlobalHistorica6mBRL, hideValues)}
+            </strong>
+            {isEffectiveMaster && zeuRestock50ForNextCycleBRL > 0 && hasSimulatedSales && (
+              <span className="text-[10px] font-semibold text-[#047857] dark:text-[#34D399] block">
+                Inclui +{formatMoney(zeuRestock50ForNextCycleBRL, hideValues)} (50% Zeu)
+              </span>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Termômetro de Vendas → Venda Bruta (Ciclo), Taxa de Repasse e Recebimento Líquido Estimado */}
       <GrossSalesThermometerCard
         db={db}
@@ -754,7 +771,7 @@ export function ProjecaoGraficosTab({
         currentUserName={currentUserName}
         fixedRecurringBRL={nextMonthFixedBRL}
         cardInstallmentsMonthBRL={nextMonthCardsCommittedBRL}
-        tightestCardShortName={tightestShortName}
+        tightestCardShortName="cartão"
         hideValues={hideValues}
         onUpdateCycleSimulation={onUpdateCycleSimulation}
         onUpdateSimulationSettings={onUpdateSimulationSettings}
@@ -860,7 +877,11 @@ export function ProjecaoGraficosTab({
               </span>
               <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
                 {hasSimulatedSales
-                  ? `Repasse est. ${formatMoney(estimatedNetFromSalesBRL, hideValues)}`
+                  ? `Repasse est. ${formatMoney(estimatedNetFromSalesBRL, hideValues)}${
+                      isEffectiveMaster && zeuRestock50ForNextCycleBRL > 0
+                        ? ` + ${formatMoney(zeuRestock50ForNextCycleBRL, hideValues)} (50% Zeu)`
+                        : ''
+                    }`
                   : 'Informe a Venda Bruta no termômetro acima'}
               </span>
             </div>
@@ -952,7 +973,12 @@ export function ProjecaoGraficosTab({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs pt-1">
             <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
               <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-                (+) {hasSimulatedSales ? 'Recebimento Estimado' : `Ref. 6m (${base6mLabel})`}
+                (+){' '}
+                {hasSimulatedSales
+                  ? isEffectiveMaster && zeuRestock50ForNextCycleBRL > 0
+                    ? 'Recebimento Est. + 50% Zeu'
+                    : 'Recebimento Estimado'
+                  : `Ref. 6m (${base6mLabel})`}
               </span>
               <strong className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
                 {formatMoney(primaryInflowBaseBRL, hideValues)}
@@ -986,7 +1012,7 @@ export function ProjecaoGraficosTab({
         )}
       </section>
 
-      {/* EXCLUSIVO MODO MASTER: Caixa Recebidos de Zeu + Previsão Gerencial 70/30 (COM/SEM Zeu) */}
+      {/* EXCLUSIVO MODO MASTER: Caixa Recebidos de Zeu (20/50/30 + Base Fixa Condicional) & Previsão Gerencial 70/30 */}
       {/* Nunca exibido para usuários "socio" nem durante o Modo Simulação: Visão Sócio */}
       {isEffectiveMaster && (
         <MasterZeuProjectionCard
@@ -1003,131 +1029,6 @@ export function ProjecaoGraficosTab({
           onNotify={onNotify}
         />
       )}
-
-      {/* Acordeão Recolhido por Padrão: "Onde passar a compra (Limites dos Cartões)" */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setCardsAccordionOpen((v) => !v)}
-          aria-expanded={cardsAccordionOpen}
-          className="w-full px-4 sm:px-5 py-3.5 text-left flex items-center justify-between gap-3 hover:bg-[#F8FAFC] dark:hover:bg-[#0B0F17]/60 transition-colors"
-        >
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <CreditCard className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
-              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Onde passar a compra (Limites dos Cartões)
-              </h2>
-            </div>
-            <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
-              Referência de limite disponível por cartão — não define o teto de compra do mês.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-xs font-extrabold num-value text-[#334155] dark:text-[#CBD5E1] hidden sm:inline">
-              Limite livre: {formatMoney(totalCardSlackBRL, hideValues)}
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0]">
-              <span>{cardsAccordionOpen ? 'Recolher' : 'Expandir'}</span>
-              {cardsAccordionOpen ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </span>
-          </div>
-        </button>
-
-        {cardsAccordionOpen && (
-          <div className="px-4 sm:px-5 pb-4 pt-1 border-t border-[#E2E8F0] dark:border-[#243044] space-y-3">
-            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] pt-2">
-              Use estes limites apenas para escolher em qual cartão passar uma compra já aprovada na{' '}
-              <strong>Folga Global de Compra</strong> acima.
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              {cardSlackRows.map((card) => {
-                const hasLimit = card.limit > 0;
-                const isTight = hasLimit && card.slackPct < 15;
-                const isWarn = hasLimit && card.slackPct >= 15 && card.slackPct < 35;
-                const statusDot = isTight
-                  ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
-                  : isWarn
-                    ? 'bg-[#D97706] dark:bg-[#F59E0B]'
-                    : 'bg-[#047857] dark:bg-[#10B981]';
-                const statusText = isTight
-                  ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
-                  : isWarn
-                    ? 'text-[#B45309] dark:text-[#FCD34D]'
-                    : 'text-[#047857] dark:text-[#34D399]';
-
-                return (
-                  <div
-                    key={card.id}
-                    className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`} />
-                        <span className="truncate">{card.name}</span>
-                      </span>
-                      {hasLimit ? (
-                        <span className={`text-xs font-extrabold num-value ${statusText}`}>
-                          {hideValues ? '••%' : `${card.slackPct}%`}
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-[#64748B]">s/ limite</span>
-                      )}
-                    </div>
-
-                    <div className="h-2 w-full rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden flex">
-                      <div
-                        className="h-full bg-[#0057B8] dark:bg-[#3B82F6]"
-                        style={{ width: `${Math.min(100, card.usedPct)}%` }}
-                      />
-                      <div
-                        className="h-full bg-[#F59E0B]"
-                        style={{
-                          width: `${Math.min(100 - Math.min(100, card.usedPct), card.projectedPct)}%`,
-                        }}
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between gap-1 text-[11px]">
-                      <span className="text-[#64748B] dark:text-[#94A3B8]">Limite livre</span>
-                      <strong className={`num-value font-extrabold ${statusText}`}>
-                        {hasLimit ? formatMoney(card.slackBRL, hideValues) : '—'}
-                      </strong>
-                    </div>
-
-                    <div className="pt-1.5 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1 text-[10px] text-[#475569] dark:text-[#94A3B8]">
-                      <div className="flex justify-between">
-                        <span>Ciclo atual</span>
-                        <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                          {formatMoney(card.usedCurrentCycle, hideValues)}
-                        </strong>
-                      </div>
-                      <div className="flex justify-between">
-                        <span>Projetado ({horizon})</span>
-                        <strong className="num-value text-[#B45309] dark:text-[#FCD34D]">
-                          {formatMoney(card.projectedFuture, hideValues)}
-                        </strong>
-                      </div>
-                      {hasLimit && (
-                        <div className="flex justify-between">
-                          <span>Fecha {card.closingDay} · Vence {card.dueDay}</span>
-                          <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                            {formatMoney(card.limit, hideValues)}
-                          </strong>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </section>
 
       {/* Linha do Tempo Passado vs. Futuro (with Compact Mobile Tooltip) */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">

@@ -809,6 +809,7 @@ export interface CycleSimulationState {
   reserveTargetBRL?: number;
   zeuReceipts: CycleSimulationZeuItem[];
   includeZeuInProjection: boolean;
+  includeZeuFixedBase?: boolean;
   updatedAt: string; // ISO-8601
   updatedBy?: string;
 }
@@ -818,6 +819,7 @@ export interface SimulationCloudSettings {
   manualPassThroughPctOverride: number | null;
   activeSource: 'manual' | 'shopbuddy_api';
   includeZeuInProjection: boolean;
+  includeZeuFixedBase?: boolean;
   updatedAt: string; // ISO-8601
   updatedBy?: string;
 }

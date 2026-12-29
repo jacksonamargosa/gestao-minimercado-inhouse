@@ -1709,6 +1709,7 @@ export async function pullFromGoogleSheets(
             reserveTargetBRL: Number(parsedSim.reserveTargetBRL) || 0,
             zeuReceipts: Array.isArray(parsedSim.zeuReceipts) ? parsedSim.zeuReceipts : [],
             includeZeuInProjection: parsedSim.includeZeuInProjection !== false,
+            includeZeuFixedBase: parsedSim.includeZeuFixedBase !== false,
             updatedAt: incomingUpdatedAt,
             updatedBy: (parsedSim.updatedBy || row[3] || '').trim() || undefined,
           };
@@ -1740,6 +1741,7 @@ export async function pullFromGoogleSheets(
                 : null,
             activeSource: parsedCfg.activeSource === 'shopbuddy_api' ? 'shopbuddy_api' : 'manual',
             includeZeuInProjection: parsedCfg.includeZeuInProjection !== false,
+            includeZeuFixedBase: parsedCfg.includeZeuFixedBase !== false,
             updatedAt: incomingUpdatedAt,
             updatedBy: (parsedCfg.updatedBy || row[3] || '').trim() || undefined,
           };
@@ -2585,6 +2587,7 @@ export async function pullFromGoogleSheets(
     saveZeuReceiptsSimStore({
       version: 1,
       includeZeuInProjection: remoteSimulationSettings?.includeZeuInProjection !== false,
+      includeZeuFixedBase: remoteSimulationSettings?.includeZeuFixedBase !== false,
       itemsByCycle: zeuItemsByCycle,
     });
   } catch {
@@ -2819,6 +2822,7 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
                 manualPassThroughPctOverride: null,
                 activeSource: 'manual',
                 includeZeuInProjection: true,
+                includeZeuFixedBase: true,
                 updatedAt: new Date().toISOString(),
               }
             ),
