@@ -697,6 +697,15 @@ export interface AuditLogEntry {
   detail: string;
 }
 
+export interface CloudWriteQueueStatus {
+  status: 'idle' | 'pending' | 'syncing' | 'synced' | 'error';
+  label: string;
+  context?: string;
+  errorMessage?: string;
+  updatedAt: string;
+  pendingCount?: number;
+}
+
 export interface PendingSyncChange {
   id: string;
   timestamp: string;

@@ -248,8 +248,12 @@ export function computeMasterProjection7030(params: {
   const zeuSurplus30BRL = zeuActiveForSplit
     ? round2(totalZeu - zeuRestock50BRL - zeuCommission20BRL)
     : 0;
-  const zeuFixedBaseBRL = includeZeuFixedBase ? ZEU_FIXED_BASE_BRL : 0;
-  const zeuConditionalSettlementBRL = round2(zeuFixedBaseBRL + zeuCommission20BRL);
+  // Quando SEM ZEU estiver selecionado (includeZeuInProjection === false), zerar o impacto
+  // tanto da destinação 20/50/30 quanto da base fixa condicional de R$ 100,00 na simulação.
+  const zeuFixedBaseBRL = includeZeuInProjection && includeZeuFixedBase ? ZEU_FIXED_BASE_BRL : 0;
+  const zeuConditionalSettlementBRL = includeZeuInProjection
+    ? round2(zeuFixedBaseBRL + zeuCommission20BRL)
+    : 0;
 
   const estimatedCycleBaseBRL = round2(salesNet + zeuApplied);
 

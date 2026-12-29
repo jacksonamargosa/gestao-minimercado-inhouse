@@ -23,12 +23,12 @@ import {
   Clock,
   CreditCard,
   Layers,
-  RefreshCw,
   ShieldCheck,
   TrendingUp,
   Zap,
 } from 'lucide-react';
 import type {
+  CloudWriteQueueStatus,
   CycleSimulationState,
   LocalFinanceDB,
   MainTab,
@@ -76,6 +76,7 @@ interface ProjecaoGraficosTabProps {
   selectedCompetencia: string;
   onChangeCompetencia: (comp: string) => void;
   snapshotOriginInfo?: SnapshotOriginInfo;
+  cloudWriteStatus?: CloudWriteQueueStatus;
   onForceRefreshSnapshot?: () => void;
   onUpdateCycleSimulation?: (
     competencia: string,
@@ -185,8 +186,7 @@ export function ProjecaoGraficosTab({
   currentUserName,
   selectedCompetencia,
   onChangeCompetencia,
-  snapshotOriginInfo,
-  onForceRefreshSnapshot,
+  cloudWriteStatus,
   onUpdateCycleSimulation,
   onUpdateSimulationSettings,
   theme,
@@ -195,6 +195,7 @@ export function ProjecaoGraficosTab({
   onNotify,
 }: ProjecaoGraficosTabProps) {
   const [horizon, setHorizon] = useState<ProjectionHorizon>('6M');
+  const [nextMonthScenario, setNextMonthScenario] = useState<'real' | '80' | '100' | '120'>('real');
   const [folgaDetailsOpen, setFolgaDetailsOpen] = useState(false);
   const [compositionDetailsOpen, setCompositionDetailsOpen] = useState(false);
   const [dueDetailsOpen, setDueDetailsOpen] = useState(false);
@@ -606,18 +607,6 @@ export function ProjecaoGraficosTab({
             >
               {cycleLocked ? 'Ciclo Travado' : 'Ciclo Aberto'}
             </span>
-
-            {isEffectiveMaster && snapshotOriginInfo && (
-              <button
-                type="button"
-                onClick={() => onForceRefreshSnapshot?.()}
-                title={`Selo de auditoria (Master) · Origem: ${snapshotOriginInfo.originLabel} · Atualizado às ${snapshotOriginInfo.lastUpdatedTimeShort} · Toque para atualizar`}
-                className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border border-[#E2E8F0] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#475569] dark:text-[#94A3B8] hover:border-[#0057B8] transition-colors"
-              >
-                <RefreshCw className="w-2.5 h-2.5 shrink-0" />
-                <span>{snapshotOriginInfo.auditSealLabel}</span>
-              </button>
-            )}
           </div>
           <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
             {isSocio
@@ -707,58 +696,133 @@ export function ProjecaoGraficosTab({
           </span>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
-          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-              Fixos / Recorrentes ({formatCompetenciaShort(nextCompetencia)})
-            </span>
-            <strong className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
-              {formatMoney(nextMonthFixedBRL, hideValues)}
-            </strong>
-          </div>
+        {(() => {
+          const scenarioPct =
+            nextMonthScenario === 'real' ? null : Number(nextMonthScenario) / 100;
+          const scenarioReferenceBaseBRL =
+            baseEntradas6m > 0 ? baseEntradas6m : estimatedNetFromSalesBRL;
+          const scenarioInflowBRL =
+            scenarioPct !== null ? round2(scenarioReferenceBaseBRL * scenarioPct) : null;
+          const scenarioFolgaBRL =
+            scenarioInflowBRL !== null
+              ? round2(
+                  scenarioInflowBRL +
+                    (isEffectiveMaster ? zeuRestock50ForNextCycleBRL : 0) -
+                    totalNextCommitmentsWithReserveBRL
+                )
+              : null;
+          const activeCardFolgaBRL =
+            scenarioFolgaBRL !== null
+              ? scenarioFolgaBRL
+              : hasSimulatedSales
+                ? folgaGlobalSimuladaBRL
+                : folgaGlobalHistorica6mBRL;
 
-          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-              Parcelas k/N &amp; Cartões ({nextMonthInstallmentsCount})
-            </span>
-            <strong className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
-              {formatMoney(nextMonthCardsCommittedBRL, hideValues)}
-            </strong>
-          </div>
+          return (
+            <>
+              {/* Quick Simulator Strip: 80% / 100% / 120% (ephemeral, NEVER overwrites real Venda Bruta) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="font-bold text-[#334155] dark:text-[#CBD5E1]">
+                    Simulador rápido ({formatCompetenciaShort(nextCompetencia)}):
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Cenários rápidos do próximo mês"
+                    className="inline-flex items-center p-0.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#334155]"
+                  >
+                    {(
+                      [
+                        { id: 'real', label: hasSimulatedSales ? 'Real' : 'Base 6m' },
+                        { id: '80', label: '80%' },
+                        { id: '100', label: '100%' },
+                        { id: '120', label: '120%' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = nextMonthScenario === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setNextMonthScenario(opt.id)}
+                          className={`min-h-[26px] px-2.5 rounded-md text-[11px] font-extrabold transition-colors ${
+                            active
+                              ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white'
+                              : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+                  {scenarioPct !== null
+                    ? `Cenário ${nextMonthScenario}% da média 6m (${formatMoney(scenarioInflowBRL || 0, hideValues)}) · não sobrescreve a Venda Bruta real`
+                    : 'Teste 80% / 100% / 120% sem alterar a Venda Bruta salva do ciclo'}
+                </span>
+              </div>
 
-          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-              Compromissos {formatCompetenciaShort(nextCompetencia)}
-            </span>
-            <strong className="text-base font-extrabold num-value text-[#0057B8] dark:text-[#60A5FA] block">
-              {formatMoney(totalNextCommitmentsBRL, hideValues)}
-            </strong>
-          </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                    Fixos / Recorrentes ({formatCompetenciaShort(nextCompetencia)})
+                  </span>
+                  <strong className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                    {formatMoney(nextMonthFixedBRL, hideValues)}
+                  </strong>
+                </div>
 
-          <div className="rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-              {hasSimulatedSales ? 'Folga Projetada' : 'Ref. Histórica 6m'}
-            </span>
-            <strong
-              className={`text-base font-extrabold num-value block ${
-                !hasSimulatedSales
-                  ? 'text-[#B45309] dark:text-[#FCD34D]'
-                  : folgaGlobalSimuladaBRL <= 0
-                    ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
-                    : 'text-[#047857] dark:text-[#34D399]'
-              }`}
-            >
-              {hasSimulatedSales
-                ? formatMoney(folgaGlobalSimuladaBRL, hideValues)
-                : formatMoney(folgaGlobalHistorica6mBRL, hideValues)}
-            </strong>
-            {isEffectiveMaster && zeuRestock50ForNextCycleBRL > 0 && hasSimulatedSales && (
-              <span className="text-[10px] font-semibold text-[#047857] dark:text-[#34D399] block">
-                Inclui +{formatMoney(zeuRestock50ForNextCycleBRL, hideValues)} (50% Zeu)
-              </span>
-            )}
-          </div>
-        </div>
+                <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                    Parcelas k/N &amp; Cartões ({nextMonthInstallmentsCount})
+                  </span>
+                  <strong className="text-base font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                    {formatMoney(nextMonthCardsCommittedBRL, hideValues)}
+                  </strong>
+                </div>
+
+                <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                    Compromissos {formatCompetenciaShort(nextCompetencia)}
+                  </span>
+                  <strong className="text-base font-extrabold num-value text-[#0057B8] dark:text-[#60A5FA] block">
+                    {formatMoney(totalNextCommitmentsBRL, hideValues)}
+                  </strong>
+                </div>
+
+                <div className="rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-0.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                    {scenarioPct !== null
+                      ? `Folga Simulada (${nextMonthScenario}%)`
+                      : hasSimulatedSales
+                        ? 'Folga Projetada'
+                        : 'Ref. Histórica 6m'}
+                  </span>
+                  <strong
+                    className={`text-base font-extrabold num-value block ${
+                      scenarioPct === null && !hasSimulatedSales
+                        ? 'text-[#B45309] dark:text-[#FCD34D]'
+                        : activeCardFolgaBRL <= 0
+                          ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                          : 'text-[#047857] dark:text-[#34D399]'
+                    }`}
+                  >
+                    {formatMoney(activeCardFolgaBRL, hideValues)}
+                  </strong>
+                  {isEffectiveMaster &&
+                    zeuRestock50ForNextCycleBRL > 0 &&
+                    (hasSimulatedSales || scenarioPct !== null) && (
+                      <span className="text-[10px] font-semibold text-[#047857] dark:text-[#34D399] block">
+                        Inclui +{formatMoney(zeuRestock50ForNextCycleBRL, hideValues)} (50% Zeu)
+                      </span>
+                    )}
+                </div>
+              </div>
+            </>
+          );
+        })()}
       </section>
 
       {/* Termômetro de Vendas → Venda Bruta (Ciclo), Taxa de Repasse e Recebimento Líquido Estimado */}
@@ -773,6 +837,7 @@ export function ProjecaoGraficosTab({
         cardInstallmentsMonthBRL={nextMonthCardsCommittedBRL}
         tightestCardShortName="cartão"
         hideValues={hideValues}
+        cloudWriteStatus={cloudWriteStatus}
         onUpdateCycleSimulation={onUpdateCycleSimulation}
         onUpdateSimulationSettings={onUpdateSimulationSettings}
         onSnapshotChange={handleThermometerSnapshot}
@@ -1024,6 +1089,7 @@ export function ProjecaoGraficosTab({
           fixedRecurringBRL={currentCycleFixedBRL}
           cardsInstallmentsCycleBRL={currentCycleCardsBRL}
           hideValues={hideValues}
+          cloudWriteStatus={cloudWriteStatus}
           onUpdateCycleSimulation={onUpdateCycleSimulation}
           onUpdateSimulationSettings={onUpdateSimulationSettings}
           onNotify={onNotify}

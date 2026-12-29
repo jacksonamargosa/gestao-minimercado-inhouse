@@ -305,6 +305,53 @@ function PartnerClosingPrintSheet({ report }: { report: PartnerClosingReportData
           </div>
         </section>
 
+        {/* Transição para o Próximo Ciclo (Delta Exato) */}
+        <section className="avoid-break space-y-2">
+          <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-[#475569]">
+            5. Transição ({report.competenciaMMYYYY} → {report.transitionDelta.nextCompetenciaMMYYYY})
+          </h2>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="rounded-xl border border-[#CBD5E1] p-3 space-y-0.5">
+              <p className="text-[10px] font-bold text-[#475569]">
+                Pendências Conferência ({report.competenciaMMYYYY})
+              </p>
+              <p className="text-sm font-extrabold num-value text-[#B45309]">
+                {formatBRL(report.transitionDelta.pendingCurrentBRL)}
+              </p>
+              <p className="text-[10px] text-[#475569]">
+                {report.transitionDelta.pendingCurrentCount} item(ns) em aberto no ciclo
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#CBD5E1] p-3 space-y-0.5">
+              <p className="text-[10px] font-bold text-[#475569]">
+                Compromissos Lançados ({report.transitionDelta.nextCompetenciaMMYYYY})
+              </p>
+              <p className="text-sm font-extrabold num-value text-[#0057B8]">
+                {formatBRL(report.transitionDelta.nextCycleLoadedTotalBRL)}
+              </p>
+              <p className="text-[10px] text-[#475569]">
+                {report.transitionDelta.nextCycleLoadedCount} item(ns) · Cartões{' '}
+                {formatBRL(report.transitionDelta.nextCycleCardsBRL)} + Fixos/Outros{' '}
+                {formatBRL(report.transitionDelta.nextCycleOtherBRL)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#94A3B8] bg-[#F8FAFC] p-3 space-y-0.5">
+              <p className="text-[10px] font-bold text-[#0F172A]">Delta de Transição</p>
+              <p className="text-sm font-extrabold num-value text-[#0F172A]">
+                {report.transitionDelta.deltaNextMinusPendingBRL > 0.005
+                  ? '+'
+                  : report.transitionDelta.deltaNextMinusPendingBRL < -0.005
+                    ? '−'
+                    : ''}
+                {formatBRL(Math.abs(report.transitionDelta.deltaNextMinusPendingBRL))}
+              </p>
+              <p className="text-[10px] text-[#475569]">
+                {report.transitionDelta.nextCompetenciaMMYYYY} − pendentes {report.competenciaMMYYYY}
+              </p>
+            </div>
+          </div>
+        </section>
+
         {/* Rodapé institucional */}
         <footer className="pt-3 border-t border-[#CBD5E1] flex items-center justify-between gap-2 text-[10px] text-[#64748B]">
           <span>
@@ -722,6 +769,45 @@ export function PartnerClosingReportModal({
                 </ul>
               </div>
             )}
+
+            {/* Delta de Transição: Pendências do ciclo vs. Compromissos já lançados no próximo mês */}
+            <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8]">
+                  Transição ({report.competenciaMMYYYY} →{' '}
+                  {report.transitionDelta.nextCompetenciaMMYYYY})
+                </span>
+                <strong className="text-xs font-extrabold num-value text-[#0057B8] dark:text-[#60A5FA]">
+                  Delta:{' '}
+                  {report.transitionDelta.deltaNextMinusPendingBRL > 0.005
+                    ? '+'
+                    : report.transitionDelta.deltaNextMinusPendingBRL < -0.005
+                      ? '−'
+                      : ''}
+                  {formatMoney(Math.abs(report.transitionDelta.deltaNextMinusPendingBRL), hideValues)}
+                </strong>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
+                  <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
+                    Pendências conferência ({report.competenciaMMYYYY})
+                  </span>
+                  <strong className="text-xs font-extrabold num-value text-[#B45309] dark:text-[#FCD34D]">
+                    {formatMoney(report.transitionDelta.pendingCurrentBRL, hideValues)} (
+                    {report.transitionDelta.pendingCurrentCount} itens)
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2">
+                  <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
+                    Compromissos já lançados ({report.transitionDelta.nextCompetenciaMMYYYY})
+                  </span>
+                  <strong className="text-xs font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(report.transitionDelta.nextCycleLoadedTotalBRL, hideValues)} (
+                    {report.transitionDelta.nextCycleLoadedCount} itens)
+                  </strong>
+                </div>
+              </div>
+            </div>
 
             {/* Prévia do texto WhatsApp + Sugestão de nome PDF */}
             <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] overflow-hidden">

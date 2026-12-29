@@ -9,11 +9,14 @@ import {
   getEffectiveTransactionsForCompetencia,
   getTransactionCanonicalKey,
   isCycleLocked,
+  isInternalTransferMirrorTransaction,
+  isPartnerAdvanceTransaction,
   isPicoleSeasonalTransaction,
 } from '../storage/localDb';
 import { normalizeMerchantNameForDuplicity } from './invoiceParser';
 import { recognizeWholesaleMerchant } from './quickEntryEngine';
 import { APP_BUILD_TIME_BR, APP_VERSION, SW_CACHE_VERSION } from './appVersion';
+import { addMonthsToCompetencia } from './format';
 
 export const CURRENT_SW_CACHE_NAME = SW_CACHE_VERSION;
 
@@ -927,3 +930,173 @@ export async function invalidateStalePwaCache(
 
   return { clearedCaches, swUpdated };
 }
+
+export type OutflowNatureKind = 'reposicao' | 'parcelas_herdadas' | 'encargos';
+
+const ENCARGO_PATTERN =
+  /\b(multa|rotativo|juros|iof|anuidade|encargo|encargos|tarifa\s+banc|mora|atraso|financ(?:iamento)?\s+fatura)\b/i;
+
+/**
+ * Classifies an operational outflow into:
+ * - `encargos`: interest, late fees, IOF, annual fees, invoice adjustments (isolated so they never inflate restock cost)
+ * - `parcelas_herdadas`: multi-installment k/N commitments (`totalInstallments > 1`)
+ * - `reposicao`: regular restock & operational 1/1 purchases
+ */
+export function classifyOutflowNature(tx: FinanceTransaction): OutflowNatureKind {
+  if (
+    tx.statementType === 'Encargo' ||
+    tx.isInvoiceAdjustment ||
+    ENCARGO_PATTERN.test(`${tx.description || ''} ${tx.category || ''} ${tx.subcategory || ''}`)
+  ) {
+    return 'encargos';
+  }
+  if ((tx.totalInstallments || 1) > 1) {
+    return 'parcelas_herdadas';
+  }
+  return 'reposicao';
+}
+
+export interface OutflowNatureSummary {
+  reposicao: { count: number; totalBRL: number };
+  parcelasHerdadas: { count: number; totalBRL: number };
+  encargos: { count: number; totalBRL: number };
+}
+
+export function summarizeOutflowNature(
+  txs: FinanceTransaction[],
+  competencia: string
+): OutflowNatureSummary {
+  const summary: OutflowNatureSummary = {
+    reposicao: { count: 0, totalBRL: 0 },
+    parcelasHerdadas: { count: 0, totalBRL: 0 },
+    encargos: { count: 0, totalBRL: 0 },
+  };
+  for (const tx of txs) {
+    if (
+      tx.linkedInvoiceId ||
+      tx.excludedFromMonthCost ||
+      isInternalTransferMirrorTransaction(tx) ||
+      isPartnerAdvanceTransaction(tx) ||
+      classifyTransactionFlow(tx, competencia).isNaoSaida
+    ) {
+      continue;
+    }
+    const amt = Number(tx.amount) || 0;
+    const nature = classifyOutflowNature(tx);
+    if (nature === 'encargos') {
+      summary.encargos.count += 1;
+      summary.encargos.totalBRL = Number((summary.encargos.totalBRL + amt).toFixed(2));
+    } else if (nature === 'parcelas_herdadas') {
+      summary.parcelasHerdadas.count += 1;
+      summary.parcelasHerdadas.totalBRL = Number(
+        (summary.parcelasHerdadas.totalBRL + amt).toFixed(2)
+      );
+    } else {
+      summary.reposicao.count += 1;
+      summary.reposicao.totalBRL = Number((summary.reposicao.totalBRL + amt).toFixed(2));
+    }
+  }
+  return summary;
+}
+
+export interface CrossCycleInvoicePixAlert {
+  id: string;
+  sourceCycle: string;
+  targetCycle: string;
+  cardName: string;
+  invoiceNetBRL: number;
+  matchedTxId: string;
+  matchedTxDescription: string;
+  matchedTxDate: string;
+  matchedTxAmountBRL: number;
+  diffBRL: number;
+  message: string;
+}
+
+/**
+ * Detects when the same amount (within ±R$ 0.05) appears as a card invoice net total in cycle M
+ * AND as a non-card payment/PIX/Boleto outflow in cycle M+1 (preventing cross-cycle double counting).
+ */
+export function detectCrossCycleInvoicePixDuplicates(
+  db: LocalFinanceDB,
+  competencia: string,
+  toleranceBRL: number = 0.05
+): CrossCycleInvoicePixAlert[] {
+  const prevCycle = addMonthsToCompetencia(competencia, -1);
+  const nextCycle = addMonthsToCompetencia(competencia, 1);
+  const pairs: Array<{ sourceCycle: string; targetCycle: string }> = [
+    { sourceCycle: prevCycle, targetCycle: competencia },
+    { sourceCycle: competencia, targetCycle: nextCycle },
+  ];
+
+  const alerts: CrossCycleInvoicePixAlert[] = [];
+  const seen = new Set<string>();
+
+  for (const { sourceCycle, targetCycle } of pairs) {
+    const sourceTxs = getEffectiveTransactionsForCompetencia(db, sourceCycle);
+    const targetTxs = getEffectiveTransactionsForCompetencia(db, targetCycle);
+
+    // Aggregate net invoice total per card in sourceCycle
+    const cardTotals = new Map<string, number>();
+    for (const tx of sourceTxs) {
+      const isCard = tx.kind === 'cartao' || Boolean(tx.cardName);
+      if (!isCard) continue;
+      if (
+        tx.linkedInvoiceId ||
+        tx.excludedFromMonthCost ||
+        isInternalTransferMirrorTransaction(tx) ||
+        isPartnerAdvanceTransaction(tx) ||
+        classifyTransactionFlow(tx, sourceCycle).isNaoSaida
+      ) {
+        continue;
+      }
+      const cardName = tx.cardName || 'Cartão';
+      cardTotals.set(
+        cardName,
+        Number(((cardTotals.get(cardName) || 0) + (Number(tx.amount) || 0)).toFixed(2))
+      );
+    }
+
+    // Check against non-card operational outflows (Pix / Boleto / Avulso) in targetCycle
+    for (const tx of targetTxs) {
+      const isCard = tx.kind === 'cartao' || Boolean(tx.cardName);
+      if (isCard) continue;
+      if (
+        tx.excludedFromMonthCost ||
+        isInternalTransferMirrorTransaction(tx) ||
+        isPartnerAdvanceTransaction(tx) ||
+        classifyTransactionFlow(tx, targetCycle).isNaoSaida
+      ) {
+        continue;
+      }
+      const txAmt = Number(tx.amount) || 0;
+      if (txAmt <= 1) continue;
+
+      for (const [cardName, invoiceNetBRL] of cardTotals.entries()) {
+        if (invoiceNetBRL <= 1) continue;
+        const diff = Number(Math.abs(invoiceNetBRL - txAmt).toFixed(2));
+        if (diff <= toleranceBRL) {
+          const alertId = `${sourceCycle}|${targetCycle}|${cardName}|${tx.id}`;
+          if (seen.has(alertId)) continue;
+          seen.add(alertId);
+          alerts.push({
+            id: alertId,
+            sourceCycle,
+            targetCycle,
+            cardName,
+            invoiceNetBRL,
+            matchedTxId: tx.id,
+            matchedTxDescription: tx.description,
+            matchedTxDate: tx.dueDate || tx.purchaseDate,
+            matchedTxAmountBRL: txAmt,
+            diffBRL: diff,
+            message: `Possível dupla contagem entre ciclos: fatura ${cardName} em ${sourceCycle} (R$ ${invoiceNetBRL.toFixed(2).replace('.', ',')}) possui o mesmo valor de "${tx.description}" em ${targetCycle} (R$ ${txAmt.toFixed(2).replace('.', ',')}).`,
+          });
+        }
+      }
+    }
+  }
+
+  return alerts;
+}
+

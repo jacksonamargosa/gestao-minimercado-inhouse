@@ -16,6 +16,7 @@ import {
 } from '../storage/localDb';
 import type { LocalFinanceDB, SheetComparisonReport } from '../types/finance';
 import {
+  addMonthsToCompetencia,
   formatBRL,
   formatCompetenciaLong,
   formatCompetenciaMMYYYY,
@@ -91,6 +92,19 @@ export interface PartnerClosingReportData {
   evandroFlaggedCount: number;
   pendingInterTransfersCount: number;
   suspectedDuplicatesCount: number;
+  transitionDelta: {
+    nextCompetencia: string;
+    nextCompetenciaMMYYYY: string;
+    pendingCurrentCount: number;
+    pendingCurrentBRL: number;
+    nextCycleCardsCount: number;
+    nextCycleCardsBRL: number;
+    nextCycleOtherCount: number;
+    nextCycleOtherBRL: number;
+    nextCycleLoadedCount: number;
+    nextCycleLoadedTotalBRL: number;
+    deltaNextMinusPendingBRL: number;
+  };
   pendencias: string[];
   observacoes: string;
   whatsappText: string;
@@ -182,6 +196,25 @@ export function buildPartnerClosingWhatsAppText(
       `*Divergência vs. planilha:* ${sign}${formatBRL(Math.abs(data.diffVsSheetBRL))} (App ${formatBRL(data.saidas)} × Planilha ${formatBRL(data.sheetReferencePaidBRL)})`
     );
   }
+
+  const td = data.transitionDelta;
+  const deltaSign =
+    td.deltaNextMinusPendingBRL > 0.005
+      ? '+'
+      : td.deltaNextMinusPendingBRL < -0.005
+        ? '−'
+        : '';
+  lines.push('');
+  lines.push(`*Transição (${data.competenciaMMYYYY} → ${td.nextCompetenciaMMYYYY}):*`);
+  lines.push(
+    `• Pendências conferência ${data.competenciaMMYYYY}: ${formatBRL(td.pendingCurrentBRL)} (${td.pendingCurrentCount} itens)`
+  );
+  lines.push(
+    `• Compromissos já lançados em ${td.nextCompetenciaMMYYYY}: ${formatBRL(td.nextCycleLoadedTotalBRL)} (${td.nextCycleLoadedCount} itens · Cartões ${formatBRL(td.nextCycleCardsBRL)} + Fixos/Outros ${formatBRL(td.nextCycleOtherBRL)})`
+  );
+  lines.push(
+    `• Delta de transição (${td.nextCompetenciaMMYYYY} − pendentes ${data.competenciaMMYYYY}): ${deltaSign}${formatBRL(Math.abs(td.deltaNextMinusPendingBRL))}`
+  );
 
   lines.push('');
   lines.push(`Base: ${data.spreadsheetName}`);
@@ -404,15 +437,17 @@ export function buildPartnerClosingReport(
     const idSet = new Set(items.map((i) => i.id));
     let paidTotal = 0;
     let pendingCount = 0;
+    let pendingTotal = 0;
     for (const tx of cycleTxs) {
       if (!idSet.has(tx.id)) continue;
       if (tx.checked) {
         paidTotal = round2(paidTotal + (tx.paidAmount || tx.amount));
       } else {
         pendingCount += 1;
+        pendingTotal = round2(pendingTotal + (Number(tx.amount) || 0));
       }
     }
-    return { paidTotal, pendingCount };
+    return { paidTotal, pendingCount, pendingTotal };
   };
 
   const recStatus = countOtherStatus(payableBreakdown.recorrentes.items);
@@ -506,6 +541,38 @@ export function buildPartnerClosingReport(
     ''
   ).trim();
 
+  const nextCompetencia = addMonthsToCompetencia(competencia, 1);
+  const nextCycleBreakdown = computeCyclePayableBreakdown(db, nextCompetencia);
+  const pendingCurrentCount =
+    cardsTotalUnpaidItems + recorrentes.pendingCount + avulsosPix.pendingCount;
+  const pendingCurrentBRL = round2(
+    cardsTotalUnpaidAmount + recStatus.pendingTotal + avulsosStatus.pendingTotal
+  );
+  const nextCycleCardsCount = nextCycleBreakdown.cartoes.count;
+  const nextCycleCardsBRL = round2(nextCycleBreakdown.cartoes.total);
+  const nextCycleOtherCount =
+    nextCycleBreakdown.recorrentes.count + nextCycleBreakdown.avulsosPix.count;
+  const nextCycleOtherBRL = round2(
+    nextCycleBreakdown.recorrentes.total + nextCycleBreakdown.avulsosPix.total
+  );
+  const nextCycleLoadedCount = nextCycleCardsCount + nextCycleOtherCount;
+  const nextCycleLoadedTotalBRL = round2(nextCycleCardsBRL + nextCycleOtherBRL);
+  const deltaNextMinusPendingBRL = round2(nextCycleLoadedTotalBRL - pendingCurrentBRL);
+
+  const transitionDelta = {
+    nextCompetencia,
+    nextCompetenciaMMYYYY: formatCompetenciaMMYYYY(nextCompetencia),
+    pendingCurrentCount,
+    pendingCurrentBRL,
+    nextCycleCardsCount,
+    nextCycleCardsBRL,
+    nextCycleOtherCount,
+    nextCycleOtherBRL,
+    nextCycleLoadedCount,
+    nextCycleLoadedTotalBRL,
+    deltaNextMinusPendingBRL,
+  };
+
   const baseData: Omit<PartnerClosingReportData, 'whatsappText' | 'whatsappUrl'> = {
     appName: `Gestão Minimercado InHouse · ${APP_BRAND_NAME}`,
     unitName: 'Minimercado InHouse — Palm Ville',
@@ -544,6 +611,7 @@ export function buildPartnerClosingReport(
     evandroFlaggedCount,
     pendingInterTransfersCount: interSummary.pendingCount,
     suspectedDuplicatesCount: suspectedDuplicates.length,
+    transitionDelta,
     pendencias,
     observacoes,
   };

@@ -37,8 +37,8 @@ import {
   type SyncTombstone,
   type TrashItem,
 } from '../types/finance';
-import { saveGrossSalesStore } from './grossSalesAdapter';
-import { saveZeuReceiptsSimStore } from './zeuReceiptsSimulation';
+import { loadGrossSalesStore, saveGrossSalesStore } from './grossSalesAdapter';
+import { loadZeuReceiptsSimStore, saveZeuReceiptsSimStore } from './zeuReceiptsSimulation';
 import {
   buildCanonicalKey,
   buildCardCyclesFromCards,
@@ -99,6 +99,114 @@ import {
 
 export const DRIVE_FOLDER_NAME = 'Gestão Minimercado InHouse';
 export const SPREADSHEET_NAME = DEFAULT_SPREADSHEET_NAME;
+
+/**
+ * Per-cycleId + updatedAt non-destructive merge for cloud simulation state (grossSalesRecords, zeuReceipts, toggles).
+ * Guarantees that saved Venda Bruta (`grossSalesRecords`) or Zeu deposits survive F5/reloads and are NEVER
+ * overwritten by `0` / empty arrays during initial Sheets hydration.
+ */
+export function mergeCycleSimulationStates(
+  localSim: CycleSimulationState | undefined,
+  incomingSim: CycleSimulationState,
+  options?: { overwriteLocal?: boolean }
+): CycleSimulationState {
+  const overwriteLocal = Boolean(options?.overwriteLocal);
+  if (!localSim) {
+    return {
+      ...incomingSim,
+      grossSalesRecords: [...(incomingSim.grossSalesRecords || [])],
+      zeuReceipts: [...(incomingSim.zeuReceipts || [])],
+    };
+  }
+
+  const localMs = localSim.updatedAt ? Date.parse(localSim.updatedAt) || 0 : 0;
+  const incomingMs = incomingSim.updatedAt ? Date.parse(incomingSim.updatedAt) || 0 : 0;
+  const incomingIsNewer = incomingMs >= localMs;
+
+  // Merge grossSalesRecords by ID keeping the newest updatedAt per record.
+  // Never wipe non-empty local grossSalesRecords with an empty incoming array during hydration.
+  const localSales = Array.isArray(localSim.grossSalesRecords) ? localSim.grossSalesRecords : [];
+  const remoteSales = Array.isArray(incomingSim.grossSalesRecords)
+    ? incomingSim.grossSalesRecords
+    : [];
+
+  let mergedGrossSales: CycleSimulationState['grossSalesRecords'];
+  if (remoteSales.length === 0 && localSales.length > 0) {
+    mergedGrossSales = [...localSales];
+  } else if (overwriteLocal && incomingIsNewer && remoteSales.length > 0) {
+    const byId = new Map<string, CycleSimulationState['grossSalesRecords'][number]>();
+    for (const r of localSales) {
+      if ((Date.parse(r.updatedAt) || 0) > incomingMs) byId.set(r.id, r);
+    }
+    for (const r of remoteSales) {
+      const prev = byId.get(r.id);
+      if (!prev || (Date.parse(r.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        byId.set(r.id, r);
+      }
+    }
+    mergedGrossSales = Array.from(byId.values());
+  } else {
+    const byId = new Map<string, CycleSimulationState['grossSalesRecords'][number]>();
+    for (const r of localSales) byId.set(r.id, r);
+    for (const r of remoteSales) {
+      const prev = byId.get(r.id);
+      if (!prev || (Date.parse(r.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        byId.set(r.id, r);
+      }
+    }
+    mergedGrossSales = Array.from(byId.values());
+  }
+  mergedGrossSales.sort(
+    (a, b) =>
+      b.referenceDate.localeCompare(a.referenceDate) || b.updatedAt.localeCompare(a.updatedAt)
+  );
+
+  // Merge zeuReceipts by ID non-destructively as well
+  const localZeu = Array.isArray(localSim.zeuReceipts) ? localSim.zeuReceipts : [];
+  const remoteZeu = Array.isArray(incomingSim.zeuReceipts) ? incomingSim.zeuReceipts : [];
+  let mergedZeu: CycleSimulationState['zeuReceipts'];
+  if (remoteZeu.length === 0 && localZeu.length > 0) {
+    mergedZeu = [...localZeu];
+  } else {
+    const byId = new Map<string, CycleSimulationState['zeuReceipts'][number]>();
+    for (const z of localZeu) byId.set(z.id, z);
+    for (const z of remoteZeu) {
+      const prev = byId.get(z.id);
+      if (!prev || (Date.parse(z.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        byId.set(z.id, z);
+      }
+    }
+    mergedZeu = Array.from(byId.values());
+  }
+  mergedZeu.sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt));
+
+  const useIncomingScalar = incomingIsNewer || (overwriteLocal && localMs === 0);
+  const incomingReserve = Number(incomingSim.reserveTargetBRL) || 0;
+  const localReserve = Number(localSim.reserveTargetBRL) || 0;
+  const resolvedReserve =
+    useIncomingScalar && incomingReserve > 0
+      ? incomingReserve
+      : localReserve > 0 && !incomingIsNewer
+        ? localReserve
+        : incomingReserve || localReserve || 0;
+
+  return {
+    cycleId: incomingSim.cycleId || localSim.cycleId,
+    grossSalesRecords: mergedGrossSales,
+    reserveTargetBRL: resolvedReserve,
+    zeuReceipts: mergedZeu,
+    includeZeuInProjection: useIncomingScalar
+      ? incomingSim.includeZeuInProjection
+      : localSim.includeZeuInProjection,
+    includeZeuFixedBase: useIncomingScalar
+      ? incomingSim.includeZeuFixedBase
+      : localSim.includeZeuFixedBase,
+    updatedAt: incomingIsNewer ? incomingSim.updatedAt : localSim.updatedAt,
+    updatedBy: incomingIsNewer
+      ? incomingSim.updatedBy || localSim.updatedBy
+      : localSim.updatedBy || incomingSim.updatedBy,
+  };
+}
 
 export const SHEET_TABS = {
   FECHAMENTO: 'Fechamento_Mensal',
@@ -1443,9 +1551,74 @@ export async function pullFromGoogleSheets(
     ? {}
     : { ...(localDb.lockedCycles || {}) };
   const remoteRecurringRules: RecurringExpenseRule[] = [];
-  const remoteSimulationByCycle: Record<string, CycleSimulationState> = overwriteLocal
-    ? {}
-    : { ...(localDb.simulationByCycle || {}) };
+  const remoteSimulationByCycle: Record<string, CycleSimulationState> = {};
+  for (const [cid, sim] of Object.entries(localDb.simulationByCycle || {})) {
+    remoteSimulationByCycle[cid] = {
+      ...sim,
+      grossSalesRecords: [...(sim.grossSalesRecords || [])],
+      zeuReceipts: [...(sim.zeuReceipts || [])],
+    };
+  }
+  // Also preserve any locally cached offline grossSales/Zeu entries that haven't hit cloud yet
+  try {
+    const offlineSales = loadGrossSalesStore();
+    for (const [cid, recs] of Object.entries(offlineSales.recordsByCycle || {})) {
+      if (!/^\d{4}-\d{2}$/.test(cid) || !Array.isArray(recs) || recs.length === 0) continue;
+      const existing = remoteSimulationByCycle[cid];
+      const byId = new Map<string, CycleSimulationState['grossSalesRecords'][number]>();
+      for (const r of existing?.grossSalesRecords || []) byId.set(r.id, r);
+      for (const r of recs) {
+        const prev = byId.get(r.id);
+        if (!prev || (Date.parse(r.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+          byId.set(r.id, r);
+        }
+      }
+      const mergedRecs = Array.from(byId.values()).sort(
+        (a, b) =>
+          b.referenceDate.localeCompare(a.referenceDate) ||
+          b.updatedAt.localeCompare(a.updatedAt)
+      );
+      remoteSimulationByCycle[cid] = {
+        cycleId: cid,
+        grossSalesRecords: mergedRecs,
+        reserveTargetBRL:
+          existing?.reserveTargetBRL ?? offlineSales.settings.reserveTargetBRLByCycle?.[cid] ?? 0,
+        zeuReceipts: existing?.zeuReceipts || [],
+        includeZeuInProjection: existing?.includeZeuInProjection ?? true,
+        includeZeuFixedBase: existing?.includeZeuFixedBase ?? true,
+        updatedAt: existing?.updatedAt || mergedRecs[0]?.updatedAt || new Date().toISOString(),
+        updatedBy: existing?.updatedBy || mergedRecs[0]?.updatedByEmail,
+      };
+    }
+    const offlineZeu = loadZeuReceiptsSimStore();
+    for (const [cid, zItems] of Object.entries(offlineZeu.itemsByCycle || {})) {
+      if (!/^\d{4}-\d{2}$/.test(cid) || !Array.isArray(zItems) || zItems.length === 0) continue;
+      const existing = remoteSimulationByCycle[cid];
+      const byId = new Map<string, CycleSimulationState['zeuReceipts'][number]>();
+      for (const z of existing?.zeuReceipts || []) byId.set(z.id, z);
+      for (const z of zItems) {
+        const prev = byId.get(z.id);
+        if (!prev || (Date.parse(z.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+          byId.set(z.id, z);
+        }
+      }
+      const mergedZeu = Array.from(byId.values()).sort(
+        (a, b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt)
+      );
+      remoteSimulationByCycle[cid] = {
+        cycleId: cid,
+        grossSalesRecords: existing?.grossSalesRecords || [],
+        reserveTargetBRL: existing?.reserveTargetBRL ?? 0,
+        zeuReceipts: mergedZeu,
+        includeZeuInProjection: existing?.includeZeuInProjection ?? offlineZeu.includeZeuInProjection,
+        includeZeuFixedBase: existing?.includeZeuFixedBase ?? offlineZeu.includeZeuFixedBase,
+        updatedAt: existing?.updatedAt || mergedZeu[0]?.updatedAt || new Date().toISOString(),
+        updatedBy: existing?.updatedBy || mergedZeu[0]?.updatedByEmail,
+      };
+    }
+  } catch {
+    // Non-fatal in non-browser contexts
+  }
   let remoteSimulationSettings: SimulationCloudSettings | undefined = localDb.simulationSettings;
   let remoteActiveCycleId: string | undefined = localDb.activeCycleId;
   const remoteInvoiceReconByCycle: Record<string, InvoiceReconciliationRecord[]> = overwriteLocal
@@ -1697,23 +1870,23 @@ export async function pullFromGoogleSheets(
         const parsedSim = JSON.parse(jsonPayload) as Partial<CycleSimulationState>;
         if (!parsedSim || typeof parsedSim !== 'object') continue;
         const incomingUpdatedAt = (parsedSim.updatedAt || row[2] || new Date().toISOString()).trim();
-        const existingSim = remoteSimulationByCycle[cycleId];
-        const existingMs = existingSim?.updatedAt ? Date.parse(existingSim.updatedAt) : 0;
-        const incomingMs = Date.parse(incomingUpdatedAt) || 0;
-        if (overwriteLocal || !existingSim || incomingMs >= existingMs) {
-          remoteSimulationByCycle[cycleId] = {
-            cycleId,
-            grossSalesRecords: Array.isArray(parsedSim.grossSalesRecords)
-              ? parsedSim.grossSalesRecords
-              : [],
-            reserveTargetBRL: Number(parsedSim.reserveTargetBRL) || 0,
-            zeuReceipts: Array.isArray(parsedSim.zeuReceipts) ? parsedSim.zeuReceipts : [],
-            includeZeuInProjection: parsedSim.includeZeuInProjection !== false,
-            includeZeuFixedBase: parsedSim.includeZeuFixedBase !== false,
-            updatedAt: incomingUpdatedAt,
-            updatedBy: (parsedSim.updatedBy || row[3] || '').trim() || undefined,
-          };
-        }
+        const incomingSim: CycleSimulationState = {
+          cycleId,
+          grossSalesRecords: Array.isArray(parsedSim.grossSalesRecords)
+            ? parsedSim.grossSalesRecords
+            : [],
+          reserveTargetBRL: Number(parsedSim.reserveTargetBRL) || 0,
+          zeuReceipts: Array.isArray(parsedSim.zeuReceipts) ? parsedSim.zeuReceipts : [],
+          includeZeuInProjection: parsedSim.includeZeuInProjection !== false,
+          includeZeuFixedBase: parsedSim.includeZeuFixedBase !== false,
+          updatedAt: incomingUpdatedAt,
+          updatedBy: (parsedSim.updatedBy || row[3] || '').trim() || undefined,
+        };
+        remoteSimulationByCycle[cycleId] = mergeCycleSimulationStates(
+          remoteSimulationByCycle[cycleId],
+          incomingSim,
+          { overwriteLocal }
+        );
       } catch {
         // Ignore malformed SIMULACAO_CICLO JSON
       }

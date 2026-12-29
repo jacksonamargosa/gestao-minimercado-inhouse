@@ -12,6 +12,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import type {
+  CloudWriteQueueStatus,
   CycleSimulationState,
   LocalFinanceDB,
   SimulationCloudSettings,
@@ -44,6 +45,7 @@ interface MasterZeuProjectionCardProps {
   fixedRecurringBRL: number;
   cardsInstallmentsCycleBRL: number;
   hideValues: boolean;
+  cloudWriteStatus?: CloudWriteQueueStatus;
   onUpdateCycleSimulation?: (
     competencia: string,
     updater: (prev: CycleSimulationState) => CycleSimulationState,
@@ -81,6 +83,7 @@ export function MasterZeuProjectionCard({
   fixedRecurringBRL,
   cardsInstallmentsCycleBRL,
   hideValues,
+  cloudWriteStatus,
   onUpdateCycleSimulation,
   onUpdateSimulationSettings,
   onNotify,
@@ -96,13 +99,20 @@ export function MasterZeuProjectionCard({
   const [noteInput, setNoteInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Cloud-first state from LocalFinanceDB, with localStorage strictly as temporary offline fallback
+  // Cloud-first state from LocalFinanceDB merged non-destructively with temporary offline cache
   const cloudCycleSim = db.simulationByCycle?.[competencia];
   const items: ZeuReceiptSimItem[] = useMemo(() => {
-    const raw = cloudCycleSim
-      ? cloudCycleSim.zeuReceipts || []
-      : getZeuReceiptsForCycle(competencia);
-    return [...raw].sort(
+    const cloudList = cloudCycleSim?.zeuReceipts || [];
+    const offlineList = getZeuReceiptsForCycle(competencia);
+    const byId = new Map<string, ZeuReceiptSimItem>();
+    for (const z of offlineList) byId.set(z.id, z);
+    for (const z of cloudList) {
+      const prev = byId.get(z.id);
+      if (!prev || (Date.parse(z.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        byId.set(z.id, z);
+      }
+    }
+    return Array.from(byId.values()).sort(
       (a, b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt)
     );
   }, [cloudCycleSim, competencia]);
@@ -416,10 +426,20 @@ export function MasterZeuProjectionCard({
               </span>
             </label>
 
-            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+            <label
+              className={`inline-flex items-center gap-2 select-none ${
+                includeZeu ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'
+              }`}
+              title={
+                includeZeu
+                  ? 'Ative ou desative a base fixa mensal de R$ 100,00 (mês atípico)'
+                  : 'No modo SEM Zeu, tanto a destinação 20/50/30 quanto a base fixa de R$ 100,00 ficam zeradas na simulação.'
+              }
+            >
               <input
                 type="checkbox"
-                checked={includeZeuFixedBase}
+                checked={includeZeu && includeZeuFixedBase}
+                disabled={!includeZeu}
                 onChange={handleToggleZeuFixedBase}
                 className="w-4 h-4 accent-[#0057B8] shrink-0"
               />
@@ -428,12 +448,18 @@ export function MasterZeuProjectionCard({
               </span>
               <span
                 className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md ${
-                  includeZeuFixedBase
-                    ? 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD]'
-                    : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]'
+                  !includeZeu
+                    ? 'bg-[#F1F5F9] dark:bg-[#1E293B] text-[#64748B] dark:text-[#94A3B8]'
+                    : includeZeuFixedBase
+                      ? 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD]'
+                      : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]'
                 }`}
               >
-                {includeZeuFixedBase ? 'Ativa' : 'Mês atípico (R$ 0)'}
+                {!includeZeu
+                  ? 'Zerada (SEM Zeu)'
+                  : includeZeuFixedBase
+                    ? 'Ativa'
+                    : 'Mês atípico (R$ 0)'}
               </span>
             </label>
           </div>
@@ -459,6 +485,22 @@ export function MasterZeuProjectionCard({
               </>
             ) : (
               <span>Nenhum depósito de Zeu lançado em {formatCompetenciaShort(competencia)}.</span>
+            )}
+            {cloudWriteStatus && cloudWriteStatus.status !== 'idle' && (
+              <span
+                title={cloudWriteStatus.errorMessage || cloudWriteStatus.context || cloudWriteStatus.label}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                  cloudWriteStatus.status === 'synced'
+                    ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] border-[#A7F3D0] dark:border-[#10B981]/35'
+                    : cloudWriteStatus.status === 'error'
+                      ? 'bg-[#FEE2E2] dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] border-[#FCA5A5] dark:border-[#EF4444]/40'
+                      : cloudWriteStatus.status === 'syncing'
+                        ? 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD] border-[#BFDBFE] dark:border-[#3B82F6]/35'
+                        : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D] border-[#FCD34D] dark:border-[#F59E0B]/40'
+                }`}
+              >
+                <span>{cloudWriteStatus.label}</span>
+              </span>
             )}
           </div>
         </div>
@@ -491,9 +533,11 @@ export function MasterZeuProjectionCard({
               Destinação de Z (50 / 20 / 30) &amp; Acerto Zeu Condicional
             </span>
             <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
-              {projection.totalZeuReceivedBRL > 0 && includeZeu
-                ? 'Variável 20% ativa sobre Z'
-                : 'Z = R$ 0,00 ou desativado → 0% variável'}
+              {!includeZeu
+                ? 'Modo SEM Zeu → 20/50/30 e Base Fixa R$ 100,00 zeradas na simulação'
+                : projection.totalZeuReceivedBRL > 0
+                  ? 'Variável 20% ativa sobre Z'
+                  : 'Z = R$ 0,00 → 0% variável'}
             </span>
           </div>
 

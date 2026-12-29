@@ -59,6 +59,32 @@ const MONTH_NAME_MAP: Record<string, string> = {
   dezembro: '12',
 };
 
+/**
+ * Explicit idempotency key for CSV and batch invoice imports:
+ * data + estabelecimento_normalizado + parcela (k/N) + valor_em_centavos + ciclo_ref
+ */
+export function buildCsvIdempotencyKey(params: {
+  purchaseDate: string;
+  description: string;
+  installmentNumber: number;
+  totalInstallments: number;
+  amount: number;
+  cycleRef: string;
+}): string {
+  const dateNorm = (params.purchaseDate || '').trim().slice(0, 10);
+  const merchantNorm =
+    normalizeMerchantNameForDuplicity(params.description || '')
+      .replace(/\s+/g, '_')
+      .trim() || normalizeDescriptionForKey(params.description || '');
+  const parcelaNorm = `${Math.max(1, params.installmentNumber || 1)}/${Math.max(
+    1,
+    params.totalInstallments || 1
+  )}`;
+  const cents = Math.round(Number(params.amount || 0) * 100);
+  const cycleNorm = (params.cycleRef || '').trim();
+  return `${dateNorm}|${merchantNorm}|${parcelaNorm}|${cents}|${cycleNorm}`;
+}
+
 function stripAccents(str: string): string {
   return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
@@ -1510,11 +1536,24 @@ export function parseInvoiceStatement(
 
   // Exact anti-duplicity index: Cartao|Data|Valor|Parcela (somente Realizados/pagos; Previsto aberto será reconciliado/substituído)
   const existingExactMap = new Map<string, FinanceTransaction>();
+  // Explicit CSV/batch idempotency index: data + estabelecimento + parcela + valor + ciclo_ref
+  const existingIdempotencyMap = new Map<string, FinanceTransaction>();
   for (const tx of existingTransactions) {
     if (tx.projectedStatus === 'Previsto' && !tx.checked) continue;
     const key = getTransactionAntiDuplicateKey(tx);
     if (!existingExactMap.has(key)) {
       existingExactMap.set(key, tx);
+    }
+    const idempKey = buildCsvIdempotencyKey({
+      purchaseDate: tx.purchaseDate,
+      description: tx.description,
+      installmentNumber: tx.installmentNumber || 1,
+      totalInstallments: tx.totalInstallments || 1,
+      amount: tx.amount,
+      cycleRef: tx.competencia,
+    });
+    if (!existingIdempotencyMap.has(idempKey)) {
+      existingIdempotencyMap.set(idempKey, tx);
     }
   }
 
@@ -1568,6 +1607,7 @@ export function parseInvoiceStatement(
   );
 
   const batchSeenExactKeys = new Set<string>();
+  const batchSeenIdempotencyKeys = new Set<string>();
   const batchSeenDiscountKeys = new Set<string>();
   const items: ParsedInvoiceItem[] = [];
 
@@ -1590,6 +1630,15 @@ export function parseInvoiceStatement(
       amount: entry.amount,
       installmentNumber: entry.currentInstallment,
       totalInstallments: entry.totalInstallments,
+    });
+
+    const csvIdempotencyKey = buildCsvIdempotencyKey({
+      purchaseDate: entry.purchaseDate,
+      description: entry.description,
+      installmentNumber: entry.currentInstallment,
+      totalInstallments: entry.totalInstallments,
+      amount: entry.isNegative ? -Math.abs(entry.amount) : Math.abs(entry.amount),
+      cycleRef: invoiceCompetencia,
     });
 
     const canonicalKey = buildCanonicalKey({
@@ -1671,19 +1720,26 @@ export function parseInvoiceStatement(
       }
       batchSeenDiscountKeys.add(discountBatchKey);
     } else if (!manualMatch) {
-      const exactDbMatch = existingExactMap.get(antiDuplicateKey);
+      const exactDbMatch =
+        existingExactMap.get(antiDuplicateKey) || existingIdempotencyMap.get(csvIdempotencyKey);
       if (exactDbMatch) {
         isDuplicate = true;
         duplicateReason = 'exact';
-        duplicateMatchSummary = `Chave exata já lançada (${resolvedCard} · ${exactDbMatch.purchaseDate} · ${exactDbMatch.installmentNumber}/${exactDbMatch.totalInstallments} · R$ ${exactDbMatch.amount.toFixed(2).replace('.', ',')})`;
-      } else if (batchSeenExactKeys.has(antiDuplicateKey)) {
+        duplicateMatchSummary = `Bloqueado por idempotência (Data + Estabelecimento + Parcela + Valor + Ciclo): ${exactDbMatch.description} · ${exactDbMatch.purchaseDate} · ${exactDbMatch.installmentNumber}/${exactDbMatch.totalInstallments} · R$ ${exactDbMatch.amount.toFixed(2).replace('.', ',')}`;
+      } else if (
+        batchSeenExactKeys.has(antiDuplicateKey) ||
+        batchSeenIdempotencyKeys.has(csvIdempotencyKey)
+      ) {
         isDuplicate = true;
         duplicateReason = 'batch';
-        duplicateMatchSummary = 'Linha repetida com mesma chave (Cartão + Data + Valor + Parcela) nesta fatura';
+        duplicateMatchSummary =
+          'Linha repetida bloqueada pela chave de idempotência (Data + Estabelecimento + Parcela + Valor + Ciclo)';
       }
       batchSeenExactKeys.add(antiDuplicateKey);
+      batchSeenIdempotencyKeys.add(csvIdempotencyKey);
     } else {
       batchSeenExactKeys.add(antiDuplicateKey);
+      batchSeenIdempotencyKeys.add(csvIdempotencyKey);
     }
 
     const importClassification: ParsedInvoiceItem['importClassification'] = isDuplicate

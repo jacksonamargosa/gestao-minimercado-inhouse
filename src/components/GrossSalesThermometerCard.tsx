@@ -14,6 +14,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import type {
+  CloudWriteQueueStatus,
   CycleSimulationState,
   LocalFinanceDB,
   SimulationCloudSettings,
@@ -50,6 +51,7 @@ interface GrossSalesThermometerCardProps {
   cardInstallmentsMonthBRL: number;
   tightestCardShortName?: string;
   hideValues: boolean;
+  cloudWriteStatus?: CloudWriteQueueStatus;
   onUpdateCycleSimulation?: (
     competencia: string,
     updater: (prev: CycleSimulationState) => CycleSimulationState,
@@ -90,6 +92,7 @@ export function GrossSalesThermometerCard({
   cardInstallmentsMonthBRL,
   tightestCardShortName = 'Atacadão',
   hideValues,
+  cloudWriteStatus,
   onUpdateCycleSimulation,
   onUpdateSimulationSettings,
   onSnapshotChange,
@@ -139,10 +142,17 @@ export function GrossSalesThermometerCard({
   }, [cloudSettings, cloudCycleSim?.reserveTargetBRL, competencia]);
 
   const records: GrossSalesRecord[] = useMemo(() => {
-    const rawList = cloudCycleSim
-      ? cloudCycleSim.grossSalesRecords || []
-      : getGrossSalesAdapter(settings.activeSource).getCycleRecords(competencia);
-    return [...rawList].sort(
+    const cloudList = cloudCycleSim?.grossSalesRecords || [];
+    const offlineList = getGrossSalesAdapter(settings.activeSource).getCycleRecords(competencia);
+    const byId = new Map<string, GrossSalesRecord>();
+    for (const r of offlineList) byId.set(r.id, r);
+    for (const r of cloudList) {
+      const prev = byId.get(r.id);
+      if (!prev || (Date.parse(r.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0)) {
+        byId.set(r.id, r);
+      }
+    }
+    return Array.from(byId.values()).sort(
       (a, b) =>
         b.referenceDate.localeCompare(a.referenceDate) ||
         b.updatedAt.localeCompare(a.updatedAt)
@@ -496,6 +506,37 @@ export function GrossSalesThermometerCard({
             <span className="text-[#64748B] dark:text-[#94A3B8] inline-flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
               <span>Sem venda bruta informada em {formatCompetenciaShort(competencia)}.</span>
+            </span>
+          )}
+          {cloudWriteStatus && cloudWriteStatus.status !== 'idle' && (
+            <span
+              title={
+                cloudWriteStatus.errorMessage ||
+                cloudWriteStatus.context ||
+                'Status da fila de gravação na nuvem'
+              }
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                cloudWriteStatus.status === 'synced'
+                  ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399] border-[#A7F3D0] dark:border-[#10B981]/35'
+                  : cloudWriteStatus.status === 'error'
+                    ? 'bg-[#FEE2E2] dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5] border-[#FCA5A5] dark:border-[#EF4444]/40'
+                    : cloudWriteStatus.status === 'syncing'
+                      ? 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD] border-[#BFDBFE] dark:border-[#3B82F6]/35'
+                      : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D] border-[#FCD34D] dark:border-[#F59E0B]/40'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  cloudWriteStatus.status === 'synced'
+                    ? 'bg-[#047857] dark:bg-[#10B981]'
+                    : cloudWriteStatus.status === 'error'
+                      ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+                      : cloudWriteStatus.status === 'syncing'
+                        ? 'bg-[#0057B8] dark:bg-[#3B82F6] animate-pulse'
+                        : 'bg-[#D97706] dark:bg-[#F59E0B]'
+                }`}
+              />
+              <span>{cloudWriteStatus.label}</span>
             </span>
           )}
         </div>

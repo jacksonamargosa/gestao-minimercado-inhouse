@@ -1,4 +1,4 @@
-const CACHE_NAME = 'inhouse-pwa-v6';
+const CACHE_NAME = 'inhouse-pwa-v7';
 
 const APP_SHELL_ASSETS = [
   '/',

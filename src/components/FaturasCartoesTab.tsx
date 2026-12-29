@@ -86,6 +86,12 @@ import {
 } from '../utils/invoiceParser';
 import { exportCleanCardInvoiceCSV } from '../utils/backupWorkbook';
 import {
+  classifyOutflowNature,
+  detectCrossCycleInvoicePixDuplicates,
+  summarizeOutflowNature,
+  type OutflowNatureKind,
+} from '../utils/duplicityAudit';
+import {
   addMonthsToCompetencia,
   clampDateInCompetencia,
   formatCompetenciaLong,
@@ -332,6 +338,7 @@ export function FaturasCartoesTab({
   const [searchMatchMode, setSearchMatchMode] = useState<AmountMatchMode>('contains');
   const [activeTypeChips, setActiveTypeChips] = useState<DynamicLaunchTypeKey[]>([]);
   const [selectedCardMethodChip, setSelectedCardMethodChip] = useState<string>('Todos');
+  const [natureFilter, setNatureFilter] = useState<'todos' | OutflowNatureKind>('todos');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterState>(
     INITIAL_CATEGORY_FILTER_STATE
   );
@@ -698,20 +705,37 @@ export function FaturasCartoesTab({
     selectedCardMethodChip,
   ]);
 
+  const poolAfterPaymentChannel = useMemo(() => {
+    return selectedCardMethodChip === 'Todos'
+      ? poolBeforePaymentChannel
+      : poolBeforePaymentChannel.filter(
+          (tx) => getTransactionPaymentChannelKey(tx) === selectedCardMethodChip
+        );
+  }, [poolBeforePaymentChannel, selectedCardMethodChip]);
+
+  const natureSummary = useMemo(
+    () => summarizeOutflowNature(poolAfterPaymentChannel, selectedCompetencia),
+    [poolAfterPaymentChannel, selectedCompetencia]
+  );
+
+  const crossCycleInvoicePixAlerts = useMemo(
+    () => detectCrossCycleInvoicePixDuplicates(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
+
   const monthCardTxs = useMemo(() => {
     const filtered =
-      selectedCardMethodChip === 'Todos'
-        ? poolBeforePaymentChannel
-        : poolBeforePaymentChannel.filter(
-            (tx) => getTransactionPaymentChannelKey(tx) === selectedCardMethodChip
-          );
+      natureFilter === 'todos'
+        ? poolAfterPaymentChannel
+        : poolAfterPaymentChannel.filter((tx) => classifyOutflowNature(tx) === natureFilter);
     return [...filtered].sort((a, b) =>
       (b.dueDate || b.purchaseDate).localeCompare(a.dueDate || a.purchaseDate)
     );
-  }, [poolBeforePaymentChannel, selectedCardMethodChip]);
+  }, [poolAfterPaymentChannel, natureFilter]);
 
   const hasAnyListFilter =
     selectedCardMethodChip !== 'Todos' ||
+    natureFilter !== 'todos' ||
     activeTypeChips.length > 0 ||
     hasActiveCategoryFilter(categoryFilter) ||
     Boolean(searchQuery.trim());
@@ -719,6 +743,7 @@ export function FaturasCartoesTab({
   const handleResetAllListFilters = () => {
     setActiveTypeChips([]);
     setSelectedCardMethodChip('Todos');
+    setNatureFilter('todos');
     setCategoryFilter(INITIAL_CATEGORY_FILTER_STATE);
     setSearchQuery('');
     setSearchMatchMode('contains');
@@ -4309,6 +4334,120 @@ export function FaturasCartoesTab({
                   Limpar filtros
                 </button>
               )}
+            </div>
+          )}
+
+          {/* Quick Filter Row: Reposição vs. Parcelas herdadas (k/N) vs. Encargos (sem inflar custo de reposição) */}
+          {poolAfterPaymentChannel.length > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Filtro por natureza da saída (Reposição, Parcelas herdadas e Encargos)"
+            >
+              <span className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8] mr-0.5">
+                Natureza:
+              </span>
+              {(
+                [
+                  {
+                    id: 'todos' as const,
+                    label: 'Todos',
+                    count: poolAfterPaymentChannel.length,
+                    totalBRL: null as number | null,
+                    activeClass:
+                      'bg-[#0057B8] dark:bg-[#3B82F6] text-white border-[#0057B8] dark:border-[#3B82F6]',
+                  },
+                  {
+                    id: 'reposicao' as const,
+                    label: 'Reposição',
+                    count: natureSummary.reposicao.count,
+                    totalBRL: natureSummary.reposicao.totalBRL,
+                    activeClass:
+                      'bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] border-[#047857] dark:border-[#10B981]',
+                  },
+                  {
+                    id: 'parcelas_herdadas' as const,
+                    label: 'Parcelas herdadas (k/N)',
+                    count: natureSummary.parcelasHerdadas.count,
+                    totalBRL: natureSummary.parcelasHerdadas.totalBRL,
+                    activeClass:
+                      'bg-[#0284C7] dark:bg-[#38BDF8] text-white dark:text-[#0B0F17] border-[#0284C7] dark:border-[#38BDF8]',
+                  },
+                  {
+                    id: 'encargos' as const,
+                    label: 'Encargos (multa/anuidade)',
+                    count: natureSummary.encargos.count,
+                    totalBRL: natureSummary.encargos.totalBRL,
+                    activeClass:
+                      'bg-[#B45309] dark:bg-[#F59E0B] text-white dark:text-[#0B0F17] border-[#B45309] dark:border-[#F59E0B]',
+                  },
+                ]
+              ).map((chip) => {
+                const active = natureFilter === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setNatureFilter((prev) => (prev === chip.id ? 'todos' : chip.id));
+                      setSelectedIds(new Set());
+                    }}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1 ${
+                      active
+                        ? chip.activeClass
+                        : chip.count === 0
+                          ? 'bg-[#F8FAFC] dark:bg-[#0F172A] text-[#64748B] border-[#E2E8F0] dark:border-[#2A384C] opacity-65 hover:opacity-100'
+                          : 'bg-[#F8FAFC] dark:bg-[#0F172A] text-[#475569] dark:text-[#CBD5E1] border-[#E2E8F0] dark:border-[#2A384C] hover:border-[#94A3B8]'
+                    }`}
+                  >
+                    <span>{chip.label}</span>
+                    <span className="text-[10px] num-value opacity-80">
+                      ({chip.count}
+                      {chip.totalBRL !== null && chip.count > 0
+                        ? ` · ${formatMoney(chip.totalBRL, hideValues)}`
+                        : ''}
+                      )
+                    </span>
+                  </button>
+                );
+              })}
+              {natureSummary.encargos.count > 0 && (
+                <span className="text-[10px] font-semibold text-[#B45309] dark:text-[#FCD34D] bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/12 border border-[#F59E0B]/30 px-2 py-0.5 rounded-md">
+                  Encargos isolados ({formatMoney(natureSummary.encargos.totalBRL, hideValues)}) não
+                  inflam o custo real de Reposição
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Cross-Cycle Anti-Double-Counting Alert: Same amount in Cycle M Card Invoice & Cycle M+1 PIX/Outflow */}
+          {crossCycleInvoicePixAlerts.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-xl border border-[#B45309]/40 dark:border-[#F59E0B]/40 bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/12 px-3.5 py-2.5 space-y-1 text-xs text-[#92400E] dark:text-[#FCD34D]"
+            >
+              <div className="flex items-center gap-1.5 font-extrabold">
+                <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B] shrink-0" />
+                <span>
+                  Alerta anti-dupla contagem entre ciclos ({crossCycleInvoicePixAlerts.length}):
+                </span>
+              </div>
+              <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                {crossCycleInvoicePixAlerts.map((alert) => (
+                  <li key={alert.id}>
+                    <strong>{alert.cardName}</strong> ({alert.sourceCycle}:{' '}
+                    <span className="num-value">{formatMoney(alert.invoiceNetBRL, hideValues)}</span>
+                    ) bate com a saída avulsa/Pix &ldquo;{alert.matchedTxDescription}&rdquo; em{' '}
+                    <strong>{alert.targetCycle}</strong> (
+                    <span className="num-value">
+                      {formatMoney(alert.matchedTxAmountBRL, hideValues)}
+                    </span>
+                    ). Se for pagamento da mesma fatura, classifique como Não-Saída para evitar
+                    contar em dobro.
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 

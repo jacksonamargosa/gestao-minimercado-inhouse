@@ -37,6 +37,7 @@ import type {
   CreditCardConfig,
   CycleSimulationState,
   DisplayMode,
+  CloudWriteQueueStatus,
   DuplicateConflictPair,
   DuplicateResolutionDecision,
   EvandroConferenciaStatus,
@@ -334,6 +335,13 @@ export default function App() {
   // Exclusive Master view-mode toggle ("Ver como Master" / "Ver como Secundário")
   const [previewAsSecundario, setPreviewAsSecundario] = useState(false);
 
+  // Explicit write-queue status for grossSales, Zeu deposits, and imports ("Pendente" -> "Sincronizado na nuvem" -> "Erro")
+  const [cloudWriteStatus, setCloudWriteStatus] = useState<CloudWriteQueueStatus>({
+    status: 'idle',
+    label: '',
+    updatedAt: '',
+  });
+
   // Google Sheets sync state & network status
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -462,28 +470,63 @@ export default function App() {
   );
 
   const pushConfigToSheetsBackground = useCallback(
-    async (nextDb: LocalFinanceDB) => {
+    async (nextDb: LocalFinanceDB, contextLabel?: string) => {
+      const nowIso = new Date().toISOString();
       const sheetId = nextDb.sheetsMeta.spreadsheetId?.trim();
-      if (!sheetId) return;
       const token = accessToken || getCachedAccessToken();
-      if (!token) return;
+      if (!sheetId || !token || !isOnline) {
+        setCloudWriteStatus({
+          status: 'pending',
+          label: 'Pendente',
+          context: contextLabel || 'Salvo localmente aguardando envio à nuvem',
+          updatedAt: nowIso,
+          pendingCount: nextDb.pendingSyncQueue?.length || 1,
+        });
+        return;
+      }
+      setCloudWriteStatus({
+        status: 'syncing',
+        label: 'Pendente · Sincronizando...',
+        context: contextLabel,
+        updatedAt: nowIso,
+      });
       try {
         await syncConfigUsuariosBackground(token, sheetId, nextDb);
+        const syncedAt = new Date().toISOString();
         setDb((prev) => ({
           ...prev,
           sheetsMeta: {
             ...prev.sheetsMeta,
-            lastSyncedAt: new Date().toISOString(),
+            lastSyncedAt: syncedAt,
           },
         }));
+        setCloudWriteStatus({
+          status: 'synced',
+          label: 'Sincronizado na nuvem',
+          context: contextLabel,
+          updatedAt: syncedAt,
+          pendingCount: 0,
+        });
       } catch (err) {
+        const errMsg =
+          err instanceof Error ? err.message : 'Falha ao gravar configuração na nuvem.';
         if (err instanceof WorkspaceAuthError) {
           clearCachedAccessToken();
           setAccessToken(null);
         }
+        setDb((prev) =>
+          enqueuePendingSync(prev, 'other', contextLabel || 'Simulação pendente de reenvio')
+        );
+        setCloudWriteStatus({
+          status: 'error',
+          label: 'Erro',
+          context: contextLabel,
+          errorMessage: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
       }
     },
-    [accessToken]
+    [accessToken, isOnline]
   );
 
   const handleChangeCompetencia = useCallback(
@@ -558,8 +601,15 @@ export default function App() {
       dbRef.current = nextDb;
       saveLocalDB(nextDb);
       setDb(nextDb);
+      setCloudWriteStatus({
+        status: 'pending',
+        label: 'Pendente',
+        context: summary,
+        updatedAt: nowIso,
+        pendingCount: nextDb.pendingSyncQueue?.length || 1,
+      });
       if (hasCloudToken) {
-        void pushConfigToSheetsBackground(nextDb);
+        void pushConfigToSheetsBackground(nextDb, summary);
       }
     },
     [guardVersionWrite, session?.email, isOnline, accessToken, pushConfigToSheetsBackground]
@@ -595,8 +645,15 @@ export default function App() {
       dbRef.current = nextDb;
       saveLocalDB(nextDb);
       setDb(nextDb);
+      setCloudWriteStatus({
+        status: 'pending',
+        label: 'Pendente',
+        context: summary,
+        updatedAt: nowIso,
+        pendingCount: nextDb.pendingSyncQueue?.length || 1,
+      });
       if (hasCloudToken) {
-        void pushConfigToSheetsBackground(nextDb);
+        void pushConfigToSheetsBackground(nextDb, summary);
       }
     },
     [guardVersionWrite, session?.email, isOnline, accessToken, pushConfigToSheetsBackground]
@@ -830,6 +887,13 @@ export default function App() {
     }
 
     autoFlushInFlightRef.current = true;
+    setCloudWriteStatus({
+      status: 'syncing',
+      label: 'Pendente · Sincronizando...',
+      context: `Enviando ${pendingCount} alteração(ões)`,
+      updatedAt: new Date().toISOString(),
+      pendingCount,
+    });
     void (async () => {
       try {
         await forceServiceWorkerUpdate('auto_flush');
@@ -848,8 +912,23 @@ export default function App() {
             lastCheckedAt: nowIso,
           },
         }));
+        setCloudWriteStatus({
+          status: 'synced',
+          label: 'Sincronizado na nuvem',
+          context: `${pendingCount} pendência(s) enviada(s)`,
+          updatedAt: nowIso,
+          pendingCount: 0,
+        });
         notify(`${pendingCount} pendência(s) offline sincronizada(s) com a planilha.`);
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Erro ao sincronizar pendências.';
+        setCloudWriteStatus({
+          status: 'error',
+          label: 'Erro',
+          errorMessage: errMsg,
+          updatedAt: new Date().toISOString(),
+          pendingCount,
+        });
         if (err instanceof OutdatedAppVersionError) {
           setOutdatedRemoteVersion(err.remoteMeta);
           notify(err.message, 'warning');
@@ -1391,6 +1470,13 @@ export default function App() {
           `${dbRef.current.transactions.length} lançamentos enviados`
         )
       );
+      setCloudWriteStatus({
+        status: 'synced',
+        label: 'Sincronizado na nuvem',
+        context: `${dbRef.current.transactions.length} lançamentos enviados`,
+        updatedAt: nowIso,
+        pendingCount: 0,
+      });
       notify('Dados enviados para o Google Sheets com sucesso.');
     } catch (err) {
       if (err instanceof OutdatedAppVersionError) {
@@ -2253,6 +2339,15 @@ export default function App() {
         'tx',
         detail
       );
+    });
+    setCloudWriteStatus({
+      status: 'pending',
+      label: 'Pendente',
+      context:
+        normalizedTxs.length > 1
+          ? `Importação/lote (${normalizedTxs.length} itens)`
+          : normalizedTxs[0]?.description || 'Novo lançamento',
+      updatedAt: nowIso,
     });
   };
 
@@ -5030,6 +5125,25 @@ export default function App() {
               <span className="hidden sm:inline truncate">
                 {snapshotOriginInfo.originTone === 'sheets' ? 'Nuvem' : 'Cache local'}
               </span>
+              {cloudWriteStatus.status !== 'idle' && (
+                <>
+                  <span className="text-[#94A3B8] dark:text-[#64748B]">·</span>
+                  <span
+                    title={cloudWriteStatus.errorMessage || cloudWriteStatus.context || cloudWriteStatus.label}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                      cloudWriteStatus.status === 'synced'
+                        ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
+                        : cloudWriteStatus.status === 'error'
+                          ? 'bg-[#FEE2E2] dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5]'
+                          : cloudWriteStatus.status === 'syncing'
+                            ? 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 text-[#0057B8] dark:text-[#93C5FD]'
+                            : 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#92400E] dark:text-[#FCD34D]'
+                    }`}
+                  >
+                    {cloudWriteStatus.label}
+                  </span>
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -5201,6 +5315,7 @@ export default function App() {
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={handleChangeCompetencia}
             snapshotOriginInfo={snapshotOriginInfo}
+            cloudWriteStatus={cloudWriteStatus}
             onForceRefreshSnapshot={() => void handleForceRefreshSnapshot()}
             onUpdateCycleSimulation={handleUpdateCycleSimulation}
             onUpdateSimulationSettings={handleUpdateSimulationSettings}
