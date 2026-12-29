@@ -5341,6 +5341,7 @@ export default function App() {
           onOpenSyncModal={handleOpenSyncModal}
           onOpenSettings={() => setSettingsOpen(true)}
           onOneClickBackup={handleOneClickBackup}
+          onCompareWithSheets={handleCompareWithSheets}
           onNotify={notify}
         />
       )}

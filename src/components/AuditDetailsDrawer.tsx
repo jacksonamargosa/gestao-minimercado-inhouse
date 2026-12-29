@@ -5,6 +5,7 @@ import {
   Clock,
   Cloud,
   FileSpreadsheet,
+  FileText,
   History,
   KeyRound,
   Lock,
@@ -19,7 +20,9 @@ import type {
   AuthUserSession,
   CashflowCheckpoint,
   LocalFinanceDB,
+  SheetComparisonReport,
 } from '../types/finance';
+import { PartnerClosingReportModal } from './PartnerClosingReportModal';
 import {
   buildSelectableCycles,
   createCashflowCheckpoint,
@@ -57,6 +60,9 @@ interface AuditDetailsDrawerProps {
   onOpenSyncModal: () => void;
   onOpenSettings: () => void;
   onOneClickBackup: () => void;
+  onCompareWithSheets?: (
+    competencia?: string
+  ) => Promise<{ report?: SheetComparisonReport; error?: string }>;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -89,9 +95,11 @@ export function AuditDetailsDrawer({
   onOpenSyncModal,
   onOpenSettings,
   onOneClickBackup,
+  onCompareWithSheets,
   onNotify,
 }: AuditDetailsDrawerProps) {
   const [section, setSection] = useState<AuditDrawerSection>(initialSection);
+  const [partnerReportOpen, setPartnerReportOpen] = useState(false);
 
   // Checkpoint Form State (explicit Ciclo de Competência + date mismatch confirmation)
   const [showCpForm, setShowCpForm] = useState(false);
@@ -107,6 +115,8 @@ export function AuditDetailsDrawer({
       setSection(initialSection);
       setCpCompetencia(selectedCompetencia);
       setCpMismatchConfirmed(false);
+    } else {
+      setPartnerReportOpen(false);
     }
   }, [open, initialSection, selectedCompetencia]);
 
@@ -228,8 +238,30 @@ export function AuditDetailsDrawer({
           </button>
         </div>
 
+        {/* Quick Access: Relatório de Fechamento (Sócio) */}
+        <div className="px-5 pt-3 pb-1">
+          <button
+            type="button"
+            onClick={() => setPartnerReportOpen(true)}
+            className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/40 bg-[#EFF6FF] hover:bg-[#DBEAFE] dark:bg-[#1E3A5F]/45 dark:hover:bg-[#1E3A5F]/75 text-[#0057B8] dark:text-[#93C5FD] flex items-center justify-between gap-2 text-left transition-colors"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <FileText className="w-4 h-4 shrink-0" />
+              <span className="min-w-0">
+                <span className="block text-xs font-bold leading-tight truncate">
+                  Relatório de Fechamento (Sócio)
+                </span>
+                <span className="block text-[10px] opacity-85 truncate">
+                  Pré-checagem, WhatsApp (Evandro) e PDF · {formatCompetenciaShort(selectedCompetencia)}
+                </span>
+              </span>
+            </span>
+            <span className="text-[11px] font-bold shrink-0">Abrir</span>
+          </button>
+        </div>
+
         {/* Segmented Tabs inside Drawer */}
-        <div className="px-5 pt-3 pb-2 border-b border-[#E2E8F0] dark:border-[#243044]">
+        <div className="px-5 pt-2.5 pb-2 border-b border-[#E2E8F0] dark:border-[#243044]">
           <div
             role="tablist"
             className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]"
@@ -691,6 +723,16 @@ export function AuditDetailsDrawer({
           )}
         </div>
       </aside>
+
+      <PartnerClosingReportModal
+        open={partnerReportOpen}
+        db={db}
+        competencia={selectedCompetencia}
+        hideValues={hideValues}
+        onCompareWithSheets={onCompareWithSheets}
+        onClose={() => setPartnerReportOpen(false)}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

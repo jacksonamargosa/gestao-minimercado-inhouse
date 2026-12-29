@@ -11,6 +11,7 @@ import {
   CreditCard,
   Database,
   Eye,
+  FileText,
   HelpCircle,
   History,
   Info,
@@ -87,6 +88,7 @@ import { EvandroConferencePanel } from './EvandroConferencePanel';
 import { DuplicityDryRunPanel } from './DuplicityDryRunPanel';
 import { CycleSheetDiffCard } from './CycleSheetDiffCard';
 import { ScopedCycleCleanupModal } from './ScopedCycleCleanupModal';
+import { PartnerClosingReportModal } from './PartnerClosingReportModal';
 import type { CleanupScopeId } from '../utils/scopedCleanup';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
@@ -219,6 +221,7 @@ export function FechamentoConfigTab({
 }: FechamentoConfigTabProps) {
   const projectionSectionRef = useRef<HTMLDivElement | null>(null);
   const [scopedCleanupOpen, setScopedCleanupOpen] = useState(false);
+  const [partnerReportOpen, setPartnerReportOpen] = useState(false);
 
   useEffect(() => {
     if (focusProjectionSignal > 0) {
@@ -1064,6 +1067,16 @@ export function FechamentoConfigTab({
               onDeleteHistoricalCycle={onDeleteHistoricalCycle}
               onOpenGlobalSearch={onOpenGlobalSearch}
             />
+
+            <button
+              type="button"
+              onClick={() => setPartnerReportOpen(true)}
+              className="min-h-[42px] px-3.5 rounded-xl border border-[#0057B8]/40 dark:border-[#3B82F6]/45 bg-[#EFF6FF] hover:bg-[#DBEAFE] dark:bg-[#1E3A5F]/45 dark:hover:bg-[#1E3A5F]/75 text-[#0057B8] dark:text-[#93C5FD] text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              title="Abrir Relatório de Fechamento (Sócio) com pré-checagem, WhatsApp e PDF"
+            >
+              <FileText className="w-4 h-4 shrink-0" />
+              <span>Relatório (Sócio)</span>
+            </button>
 
             {cycleLocked ? (
               <button
@@ -3453,6 +3466,24 @@ export function FechamentoConfigTab({
           </div>
         </div>
       )}
+
+      {/* Módulo Nativo: Relatório de Fechamento (Sócio) — Pré-checagem, WhatsApp e PDF */}
+      <PartnerClosingReportModal
+        open={partnerReportOpen}
+        db={db}
+        competencia={selectedCompetencia}
+        hideValues={hideValues}
+        overrides={{
+          totalEntradas: totalEntradasLiquidas,
+          totalSaidas: totalDespesasCiclo,
+          saldo: netProfit,
+          notes: notesInput,
+          compareReport,
+        }}
+        onCompareWithSheets={onCompareWithSheets}
+        onClose={() => setPartnerReportOpen(false)}
+        onNotify={onNotify}
+      />
     </div>
   );
 }
