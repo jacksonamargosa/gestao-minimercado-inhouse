@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -15,6 +15,8 @@ import {
   BarChart3,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CreditCard,
   Layers,
   ShieldCheck,
@@ -46,7 +48,7 @@ import {
   formatMoney,
   getTodayISO,
 } from '../utils/format';
-
+import type { SalesThermometerSnapshot } from '../services/grossSalesAdapter';
 import { GrossSalesThermometerCard } from './GrossSalesThermometerCard';
 
 type ProjectionHorizon = '3M' | '6M' | '12M';
@@ -81,6 +83,7 @@ interface TimelineMonthPoint {
 interface CardSlackRow {
   id: string;
   name: string;
+  shortName: string;
   color: string;
   closingDay: number;
   dueDay: number;
@@ -112,6 +115,67 @@ function round2(n: number): number {
   return Math.abs(r) < 0.005 ? 0 : r;
 }
 
+function toShortCardName(cardName: string): string {
+  if (/atacad/i.test(cardName)) return 'Atacadão';
+  if (/inter/i.test(cardName)) return 'Inter';
+  if (/evandro/i.test(cardName)) return 'Evandro';
+  return cardName;
+}
+
+interface CompactTooltipProps {
+  active?: boolean;
+  label?: string;
+  payload?: Array<{
+    dataKey?: string;
+    name?: string;
+    value?: number;
+    color?: string;
+  }>;
+  hideValues: boolean;
+}
+
+const COMPACT_SERIES_LABELS: Record<string, string> = {
+  entradasRealizadas: 'Entradas',
+  entradasEsperadas: 'Média 6m',
+  cartoesComprometido: 'Cartões',
+  recorrentesFixos: 'Fixos',
+};
+
+function CompactTimelineTooltip({ active, label, payload, hideValues }: CompactTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  const visibleItems = payload.filter((item) => Math.abs(Number(item.value) || 0) > 0.01);
+  if (visibleItems.length === 0) return null;
+
+  return (
+    <div className="pointer-events-none max-w-[162px] sm:max-w-[210px] rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white/95 dark:bg-[#0F172A]/95 shadow-md px-2.5 py-1.5 text-[10px] sm:text-[11px] space-y-1">
+      <p className="font-extrabold text-[#0F172A] dark:text-[#F8FAFC] border-b border-[#E2E8F0] dark:border-[#1E293B] pb-0.5">
+        {label}
+      </p>
+      <div className="space-y-0.5">
+        {visibleItems.map((entry) => {
+          const key = String(entry.dataKey || entry.name || '');
+          const shortName = COMPACT_SERIES_LABELS[key] || String(entry.name || '');
+          const val = Number(entry.value) || 0;
+          return (
+            <div key={key} className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 text-[#475569] dark:text-[#CBD5E1] truncate">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: entry.color || '#0057B8' }}
+                />
+                <span className="truncate">{shortName}</span>
+              </span>
+              <strong className="num-value font-bold text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+                {hideValues ? '••' : formatCompactBRL(val)}
+              </strong>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function ProjecaoGraficosTab({
   db,
   effectiveRole,
@@ -126,6 +190,17 @@ export function ProjecaoGraficosTab({
   onNotify,
 }: ProjecaoGraficosTabProps) {
   const [horizon, setHorizon] = useState<ProjectionHorizon>('6M');
+  const [marginDetailsOpen, setMarginDetailsOpen] = useState(false);
+  const [cardsDetailsOpen, setCardsDetailsOpen] = useState(false);
+  const [compositionDetailsOpen, setCompositionDetailsOpen] = useState(false);
+  const [dueDetailsOpen, setDueDetailsOpen] = useState(false);
+  const [thermometerSnapshot, setThermometerSnapshot] =
+    useState<SalesThermometerSnapshot | null>(null);
+
+  const handleThermometerSnapshot = useCallback((snap: SalesThermometerSnapshot) => {
+    setThermometerSnapshot(snap);
+  }, []);
+
   const isDark = theme === 'dark';
   const isSocio = effectiveRole !== 'master';
   const cycleLocked = useMemo(
@@ -137,9 +212,12 @@ export function ProjecaoGraficosTab({
     timelinePoints,
     avgMonthlyInflows,
     cardSlackRows,
+    totalCardSlackBRL,
+    tightestCard,
     safeMargin,
     composition,
     upcomingDueItems,
+    upcomingDueTotalBRL,
   } = useMemo(() => {
     const monthsSpan = horizon === '3M' ? 3 : horizon === '6M' ? 6 : 12;
     const pastCount = horizon === '3M' ? 2 : horizon === '6M' ? 3 : 6;
@@ -288,6 +366,7 @@ export function ProjecaoGraficosTab({
       return {
         id: card.id,
         name: card.name,
+        shortName: toShortCardName(card.name),
         color: card.color || '#0057B8',
         closingDay: card.closingDay,
         dueDay: card.dueDay,
@@ -302,8 +381,14 @@ export function ProjecaoGraficosTab({
       };
     });
 
-    // c) Margem Segura para Compra no Mês
-    // Formula: Teto/Média de Entradas - (Fixos/Recorrentes + Parcelas já caídas no mês)
+    const cardsWithLimit = cardRows.filter((c) => c.limit > 0);
+    const totalSlack = round2(cardsWithLimit.reduce((sum, c) => sum + c.slackBRL, 0));
+    const tightest =
+      cardsWithLimit.length > 0
+        ? [...cardsWithLimit].sort((a, b) => a.slackPct - b.slackPct)[0]
+        : cardRows[0] || null;
+
+    // c) Margem Segura para Compra no Mês (Base histórica 6m)
     const baseEntradas =
       avgInflows > 0
         ? avgInflows
@@ -314,7 +399,7 @@ export function ProjecaoGraficosTab({
             : 0;
     const baseLabel =
       avgInflows > 0
-        ? `Média de entradas (${recentInflows.length}m)`
+        ? `Base histórica (${recentInflows.length}m)`
         : currentCycleInflows > 0
           ? 'Entradas do ciclo atual'
           : restock.hasActiveCeiling
@@ -354,7 +439,7 @@ export function ProjecaoGraficosTab({
         currentBreakdown.avulsosPix.total
     );
 
-    // Próximos Vencimentos do Ciclo (faturas em aberto + contas fixas/avulsas em aberto)
+    // Próximos Vencimentos do Ciclo
     const todayISO = getTodayISO();
     const soonLimitDate = new Date();
     soonLimitDate.setDate(soonLimitDate.getDate() + 5);
@@ -364,7 +449,6 @@ export function ProjecaoGraficosTab({
 
     const dueItems: UpcomingDueItem[] = [];
 
-    // Open card invoices aggregated by card
     for (const card of activeCards) {
       const openCardTxs = currentEffectiveTxs.filter(
         (tx) =>
@@ -393,7 +477,6 @@ export function ProjecaoGraficosTab({
       });
     }
 
-    // Open fixed / avulso bills
     for (const tx of currentEffectiveTxs) {
       if (tx.checked || tx.kind === 'cartao' || Boolean(tx.cardName)) continue;
       if (isInternalTransferMirrorTransaction(tx) || isPartnerAdvanceTransaction(tx)) continue;
@@ -414,11 +497,14 @@ export function ProjecaoGraficosTab({
     }
 
     dueItems.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || b.amount - a.amount);
+    const totalDueBRL = round2(dueItems.reduce((sum, i) => sum + i.amount, 0));
 
     return {
       timelinePoints: points,
       avgMonthlyInflows: avgInflows,
       cardSlackRows: cardRows,
+      totalCardSlackBRL: totalSlack,
+      tightestCard: tightest,
       safeMargin: {
         baseEntradas,
         baseLabel,
@@ -441,36 +527,72 @@ export function ProjecaoGraficosTab({
         acertosSociosCount,
       },
       upcomingDueItems: dueItems.slice(0, 7),
+      upcomingDueTotalBRL: totalDueBRL,
     };
   }, [db, selectedCompetencia, horizon]);
 
+  const tightestShortName = tightestCard?.shortName || 'Atacadão';
+  const hasSimulatedSales = Boolean(
+    thermometerSnapshot && thermometerSnapshot.effectiveGrossSales > 0
+  );
+
+  // Standardized traffic lights + direct guidance message
   const trafficConfig =
     safeMargin.trafficLight === 'verde'
       ? {
-          badge: 'Margem Saudável',
+          badge: 'Margem livre',
           dot: 'bg-[#047857] dark:bg-[#10B981]',
           border: 'border-[#047857]/35 dark:border-[#10B981]/35',
           bg: 'bg-[#ECFDF5]/70 dark:bg-[#10B981]/10',
           text: 'text-[#047857] dark:text-[#34D399]',
-          hint: 'Espaço confortável para novas compras de reposição neste mês.',
+          hint: 'Folga liberada: pode programar a reposição.',
         }
       : safeMargin.trafficLight === 'amarelo'
         ? {
-            badge: 'Atenção no Giro',
+            badge: 'Atenção',
             dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
             border: 'border-[#B45309]/35 dark:border-[#F59E0B]/35',
             bg: 'bg-[#FFFBEB]/75 dark:bg-[#F59E0B]/10',
             text: 'text-[#B45309] dark:text-[#FCD34D]',
-            hint: 'Priorize itens de giro rápido e evite parcelamentos longos.',
+            hint: `Atenção no giro: priorize itens rápidos e evite parcelar no ${tightestShortName}.`,
           }
         : {
-            badge: 'Limite Pressionado',
+            badge: 'Limite estourado',
             dot: 'bg-[#B91C1C] dark:bg-[#EF4444]',
             border: 'border-[#DC2626]/40 dark:border-[#EF4444]/40',
             bg: 'bg-[#FEF2F2]/80 dark:bg-[#EF4444]/10',
             text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
-            hint: 'Comprometimento alto no ciclo. Alinhe novas compras com o Master antes de fechar.',
+            hint: `Margem baixa: evite novas compras no ${tightestShortName}.`,
           };
+
+  const overallCardsTraffic =
+    tightestCard && tightestCard.limit > 0
+      ? tightestCard.slackPct < 15
+        ? {
+            badge: 'Limite estourado',
+            dot: 'bg-[#B91C1C] dark:bg-[#EF4444]',
+            text: 'text-[#B91C1C] dark:text-[#FCA5A5]',
+            hint: `Margem baixa: evite novas compras no ${tightestCard.shortName}.`,
+          }
+        : tightestCard.slackPct < 35
+          ? {
+              badge: 'Atenção',
+              dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
+              text: 'text-[#B45309] dark:text-[#FCD34D]',
+              hint: `Atenção: folga apertada no ${tightestCard.shortName}; prefira outro cartão ou Pix.`,
+            }
+          : {
+              badge: 'Margem livre',
+              dot: 'bg-[#047857] dark:bg-[#10B981]',
+              text: 'text-[#047857] dark:text-[#34D399]',
+              hint: 'Folga liberada: pode programar a reposição.',
+            }
+      : {
+          badge: 'Atenção',
+          dot: 'bg-[#D97706] dark:bg-[#F59E0B]',
+          text: 'text-[#B45309] dark:text-[#FCD34D]',
+          hint: 'Configure os limites dos cartões para acompanhar a folga automática.',
+        };
 
   return (
     <div className="space-y-4">
@@ -494,13 +616,12 @@ export function ProjecaoGraficosTab({
           </div>
           <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
             {isSocio
-              ? 'Visão operacional do mês: folga dos cartões, margem segura para compras e próximos vencimentos.'
-              : 'Linha do tempo passado × futuro, folga de cartões, margem segura e composição das saídas.'}
+              ? 'Resumo operacional enxuto: saldo simulado, margem de compra e folga dos cartões.'
+              : 'Termômetro de vendas, linha do tempo, folga dos cartões e margem segura do ciclo.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Period Filter Chips: 3M / 6M / 12M */}
           <div
             role="group"
             aria-label="Horizonte da projeção"
@@ -546,37 +667,96 @@ export function ProjecaoGraficosTab({
         currentUserName={currentUserName}
         fixedRecurringBRL={safeMargin.fixosRecorrentesMes}
         cardInstallmentsMonthBRL={safeMargin.parcelasCartoesMes}
+        tightestCardShortName={tightestShortName}
         hideValues={hideValues}
+        onSnapshotChange={handleThermometerSnapshot}
         onNotify={onNotify}
       />
 
-      {/* Bloco (c) — Margem Segura para Compra no Mês (Base histórica de Entradas vs. Comprometido) */}
+      {/* Bloco (c) — Margem Segura para Compra no Mês (Expandable + Comparativo Simulado vs. Base histórica 6m) */}
       <section className={`rounded-2xl border p-4 sm:p-5 space-y-3 ${trafficConfig.border} ${trafficConfig.bg}`}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="space-y-0.5">
+          <div className="space-y-0.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${trafficConfig.dot}`} />
               <h2 className="text-sm font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
                 Margem Segura para Compra no Mês
               </h2>
-              <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-white/80 dark:bg-[#141B29]/80 ${trafficConfig.text}`}>
+              <span className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-white/85 dark:bg-[#141B29]/85 ${trafficConfig.text}`}>
                 {trafficConfig.badge}
                 {safeMargin.baseEntradas > 0 ? ` · ${hideValues ? '••%' : `${safeMargin.margemPct}%`}` : ''}
               </span>
             </div>
-            <p className="text-xs text-[#475569] dark:text-[#CBD5E1]">{trafficConfig.hint}</p>
+            <p className={`text-xs font-semibold ${trafficConfig.text}`}>{trafficConfig.hint}</p>
           </div>
-          <div className="text-left sm:text-right shrink-0">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
-              Disponível estimado
-            </span>
-            <strong className={`text-2xl font-extrabold num-value ${trafficConfig.text}`}>
+          <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+            <div className="text-left sm:text-right">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                Base histórica 6m
+              </span>
+              <strong className={`text-2xl font-extrabold num-value ${trafficConfig.text}`}>
+                {formatMoney(safeMargin.margemSeguraBRL, hideValues)}
+              </strong>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMarginDetailsOpen((v) => !v)}
+              className="min-h-[34px] px-2.5 rounded-lg bg-white/90 dark:bg-[#141B29]/90 border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0] inline-flex items-center gap-1"
+            >
+              <span>{marginDetailsOpen ? 'Ocultar' : 'Detalhes'}</span>
+              {marginDetailsOpen ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Explicit Comparison Strip: "Simulado pela venda informada" vs. "Base histórica 6m" */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+          <div className="rounded-xl bg-white/95 dark:bg-[#141B29]/95 border border-[#CBD5E1] dark:border-[#334155] px-3 py-2 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#0057B8] dark:text-[#60A5FA] block">
+                Simulado pela venda informada
+              </span>
+              <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
+                {hasSimulatedSales && thermometerSnapshot
+                  ? `Repasse est. ${formatMoney(thermometerSnapshot.estimatedNetReceiptBRL, hideValues)}`
+                  : 'Informe a Venda Bruta no termômetro acima'}
+              </span>
+            </div>
+            <strong
+              className={`text-sm font-extrabold num-value shrink-0 ${
+                !hasSimulatedSales
+                  ? 'text-[#64748B] dark:text-[#94A3B8]'
+                  : thermometerSnapshot && thermometerSnapshot.dynamicBuyingMarginBRL <= 0
+                    ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                    : 'text-[#047857] dark:text-[#34D399]'
+              }`}
+            >
+              {hasSimulatedSales && thermometerSnapshot
+                ? formatMoney(thermometerSnapshot.dynamicBuyingMarginBRL, hideValues)
+                : '—'}
+            </strong>
+          </div>
+
+          <div className="rounded-xl bg-white/95 dark:bg-[#141B29]/95 border border-[#CBD5E1] dark:border-[#334155] px-3 py-2 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] block">
+                Base histórica 6m
+              </span>
+              <span className="text-[11px] text-[#475569] dark:text-[#94A3B8] truncate block">
+                Entradas ref. {formatMoney(safeMargin.baseEntradas, hideValues)}
+              </span>
+            </div>
+            <strong className={`text-sm font-extrabold num-value shrink-0 ${trafficConfig.text}`}>
               {formatMoney(safeMargin.margemSeguraBRL, hideValues)}
             </strong>
           </div>
         </div>
 
-        {/* Barra comparativa: Comprometido vs. Base de Entradas */}
+        {/* Comparative Bar */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[11px] font-semibold text-[#475569] dark:text-[#CBD5E1]">
             <span>
@@ -592,7 +772,7 @@ export function ProjecaoGraficosTab({
                   : `${Math.min(
                       999,
                       Math.round((safeMargin.totalJaComprometidoMes / safeMargin.baseEntradas) * 100)
-                    )}% da base`
+                    )}% da base histórica 6m`
                 : 'Sem base'}
             </span>
           </div>
@@ -628,35 +808,38 @@ export function ProjecaoGraficosTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-          <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
-            <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-              (+) {safeMargin.baseLabel}
-            </span>
-            <strong className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
-              {formatMoney(safeMargin.baseEntradas, hideValues)}
-            </strong>
+        {/* Expandable 3-Bucket Breakdown */}
+        {marginDetailsOpen && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+            <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
+                (+) {safeMargin.baseLabel}
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#047857] dark:text-[#10B981]">
+                {formatMoney(safeMargin.baseEntradas, hideValues)}
+              </strong>
+            </div>
+            <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
+                (−) Fixos / Recorrentes do mês
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(safeMargin.fixosRecorrentesMes, hideValues)}
+              </strong>
+            </div>
+            <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
+              <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
+                (−) Parcelas / Cartões já caídos no mês
+              </span>
+              <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                {formatMoney(safeMargin.parcelasCartoesMes, hideValues)}
+              </strong>
+            </div>
           </div>
-          <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
-            <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-              (−) Fixos / Recorrentes do mês
-            </span>
-            <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-              {formatMoney(safeMargin.fixosRecorrentesMes, hideValues)}
-            </strong>
-          </div>
-          <div className="rounded-xl bg-white/90 dark:bg-[#141B29]/90 border border-[#E2E8F0] dark:border-[#243044] p-3">
-            <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8] block">
-              (−) Parcelas / Cartões já caídos no mês
-            </span>
-            <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-              {formatMoney(safeMargin.parcelasCartoesMes, hideValues)}
-            </strong>
-          </div>
-        </div>
+        )}
       </section>
 
-      {/* Bloco (a) — Linha do tempo Passado vs. Futuro */}
+      {/* Bloco (a) — Linha do tempo Passado vs. Futuro (with Compact Mobile Tooltip) */}
       <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
@@ -665,9 +848,9 @@ export function ProjecaoGraficosTab({
               <span>Linha do Tempo: Passado vs. Futuro ({horizon})</span>
             </h2>
             <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Entradas realizadas (passado) e média esperada (futuro:{' '}
+              Entradas realizadas (passado) e média 6m (futuro:{' '}
               <strong className="num-value">{formatMoney(avgMonthlyInflows, hideValues)}/mês</strong>
-              ) comparadas ao comprometido em Cartões (k/N) + Recorrentes/Fixos.
+              ) vs. Cartões (k/N) + Fixos.
             </p>
           </div>
           <span className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8] shrink-0">
@@ -675,11 +858,11 @@ export function ProjecaoGraficosTab({
           </span>
         </div>
 
-        <div className="w-full h-[270px] sm:h-[300px]">
+        <div className="w-full h-[250px] sm:h-[290px]">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               data={timelinePoints}
-              margin={{ top: 10, right: 12, left: 0, bottom: 4 }}
+              margin={{ top: 10, right: 8, left: 0, bottom: 4 }}
               onClick={(state) => {
                 const payload = (state as { activePayload?: Array<{ payload?: TimelineMonthPoint }> })
                   ?.activePayload?.[0]?.payload;
@@ -695,29 +878,22 @@ export function ProjecaoGraficosTab({
               />
               <XAxis
                 dataKey="label"
-                tick={{ fill: isDark ? '#94A3B8' : '#475569', fontSize: 11, fontWeight: 600 }}
+                tick={{ fill: isDark ? '#94A3B8' : '#475569', fontSize: 10, fontWeight: 600 }}
                 axisLine={false}
                 tickLine={false}
               />
               <YAxis
                 tickFormatter={(v) => (hideValues ? '••' : formatCompactBRL(Number(v)))}
-                tick={{ fill: isDark ? '#94A3B8' : '#475569', fontSize: 11 }}
+                tick={{ fill: isDark ? '#94A3B8' : '#475569', fontSize: 10 }}
                 axisLine={false}
                 tickLine={false}
-                width={58}
+                width={50}
               />
               <Tooltip
                 cursor={{ fill: isDark ? 'rgba(59,130,246,0.08)' : 'rgba(0,87,184,0.06)' }}
-                contentStyle={{
-                  backgroundColor: isDark ? '#0F172A' : '#FFFFFF',
-                  borderColor: isDark ? '#334155' : '#CBD5E1',
-                  borderRadius: 12,
-                  fontSize: 12,
-                }}
-                formatter={(value: unknown, name: unknown) => [
-                  formatMoney(Number(value) || 0, hideValues),
-                  String(name),
-                ]}
+                position={{ y: 4 }}
+                wrapperStyle={{ pointerEvents: 'none', zIndex: 20 }}
+                content={<CompactTimelineTooltip hideValues={hideValues} />}
               />
               <Legend wrapperStyle={{ fontSize: 11, paddingTop: 6 }} />
               <ReferenceLine
@@ -732,30 +908,30 @@ export function ProjecaoGraficosTab({
                 stackId="entradas"
                 fill="#047857"
                 radius={[4, 4, 0, 0]}
-                maxBarSize={24}
+                maxBarSize={22}
               />
               <Bar
                 dataKey="entradasEsperadas"
-                name="Entradas (Média Esperada)"
+                name="Entradas (Média 6m)"
                 stackId="entradas"
                 fill="#6EE7B7"
                 radius={[4, 4, 0, 0]}
-                maxBarSize={24}
+                maxBarSize={22}
               />
               <Bar
                 dataKey="cartoesComprometido"
                 name="Cartões (k/N)"
                 stackId="saidas"
                 fill="#0284C7"
-                maxBarSize={24}
+                maxBarSize={22}
               />
               <Bar
                 dataKey="recorrentesFixos"
-                name="Recorrentes / Fixos"
+                name="Fixos"
                 stackId="saidas"
                 fill="#F59E0B"
                 radius={[4, 4, 0, 0]}
-                maxBarSize={24}
+                maxBarSize={22}
               />
             </BarChart>
           </ResponsiveContainer>
@@ -781,240 +957,308 @@ export function ProjecaoGraficosTab({
         </div>
       </section>
 
-      {/* Bloco (b) — Termômetro de Folga dos Cartões */}
-      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+      {/* Bloco (b) — Termômetro de Folga dos Cartões (Expandable Summary Card) */}
+      <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <CreditCard className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
-              <span>Termômetro de Folga dos Cartões</span>
-            </h2>
-            <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-              Usado no ciclo atual + parcelado projetado ({horizon}) em relação ao teto/limite configurado.
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Termômetro de Folga dos Cartões
+              </h2>
+              <span className={`inline-flex items-center gap-1 text-[11px] font-extrabold ${overallCardsTraffic.text}`}>
+                <span className={`w-2 h-2 rounded-full ${overallCardsTraffic.dot}`} />
+                <span>{overallCardsTraffic.badge}</span>
+              </span>
+            </div>
+            <p className={`text-xs font-semibold ${overallCardsTraffic.text}`}>
+              {overallCardsTraffic.hint}
             </p>
           </div>
-          <div className="flex items-center gap-3 text-[11px] text-[#475569] dark:text-[#94A3B8]">
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-sm bg-[#0057B8] dark:bg-[#3B82F6]" />
-              Ciclo atual
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-sm bg-[#F59E0B]" />
-              Projetado ({horizon})
-            </span>
+
+          <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+            <div className="text-left sm:text-right">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                Folga total ({horizon})
+              </span>
+              <strong className={`text-lg font-extrabold num-value ${overallCardsTraffic.text}`}>
+                {formatMoney(totalCardSlackBRL, hideValues)}
+              </strong>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCardsDetailsOpen((v) => !v)}
+              className="min-h-[34px] px-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0] inline-flex items-center gap-1"
+            >
+              <span>{cardsDetailsOpen ? 'Ocultar' : 'Ver detalhes'}</span>
+              {cardsDetailsOpen ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
         </div>
 
-        <div className="space-y-3">
+        {/* Always-visible Compact Slack Summary per Card */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           {cardSlackRows.map((card) => {
             const hasLimit = card.limit > 0;
             const isTight = hasLimit && card.slackPct < 15;
             const isWarn = hasLimit && card.slackPct >= 15 && card.slackPct < 35;
+            const statusDot = isTight
+              ? 'bg-[#B91C1C] dark:bg-[#EF4444]'
+              : isWarn
+                ? 'bg-[#D97706] dark:bg-[#F59E0B]'
+                : 'bg-[#047857] dark:bg-[#10B981]';
+            const statusText = isTight
+              ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+              : isWarn
+                ? 'text-[#B45309] dark:text-[#FCD34D]'
+                : 'text-[#047857] dark:text-[#34D399]';
 
             return (
               <div
                 key={card.id}
-                className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2"
+                className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-1.5"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: card.color }}
-                    />
-                    <strong className="text-xs sm:text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
-                      {card.name}
-                    </strong>
-                    <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8]">
-                      Fecha dia {card.closingDay} · Vence dia {card.dueDay}
-                    </span>
-                  </div>
-
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`} />
+                    <span className="truncate">{card.shortName}</span>
+                  </span>
                   {hasLimit ? (
-                    <span
-                      className={`text-xs font-extrabold num-value px-2 py-0.5 rounded-md ${
-                        isTight
-                          ? 'bg-[#FEE2E2] dark:bg-[#EF4444]/15 text-[#B91C1C] dark:text-[#FCA5A5]'
-                          : isWarn
-                            ? 'bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FCD34D]'
-                            : 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
-                      }`}
-                    >
-                      Folga: {formatMoney(card.slackBRL, hideValues)} (
-                      {hideValues ? '••%' : `${card.slackPct}%`})
+                    <span className={`text-xs font-extrabold num-value ${statusText}`}>
+                      {hideValues ? '••%' : `${card.slackPct}%`}
                     </span>
                   ) : (
-                    <span className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
-                      Sem limite configurado
-                    </span>
+                    <span className="text-[10px] text-[#64748B]">s/ limite</span>
                   )}
                 </div>
 
-                {/* Stacked horizontal bar */}
-                <div className="h-3 w-full rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden flex">
+                <div className="h-2 w-full rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden flex">
                   <div
-                    className="h-full bg-[#0057B8] dark:bg-[#3B82F6] transition-all"
+                    className="h-full bg-[#0057B8] dark:bg-[#3B82F6]"
                     style={{ width: `${Math.min(100, card.usedPct)}%` }}
-                    title={`Ciclo aberto: ${formatMoney(card.usedCurrentCycle, hideValues)}`}
                   />
                   <div
-                    className="h-full bg-[#F59E0B] transition-all"
-                    style={{ width: `${Math.min(100 - Math.min(100, card.usedPct), card.projectedPct)}%` }}
-                    title={`Projetado ${horizon}: ${formatMoney(card.projectedFuture, hideValues)}`}
+                    className="h-full bg-[#F59E0B]"
+                    style={{
+                      width: `${Math.min(100 - Math.min(100, card.usedPct), card.projectedPct)}%`,
+                    }}
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span>
-                      Ciclo aberto:{' '}
+                <div className="flex items-center justify-between gap-1 text-[11px]">
+                  <span className="text-[#64748B] dark:text-[#94A3B8]">Folga</span>
+                  <strong className={`num-value font-extrabold ${statusText}`}>
+                    {hasLimit ? formatMoney(card.slackBRL, hideValues) : '—'}
+                  </strong>
+                </div>
+
+                {cardsDetailsOpen && (
+                  <div className="pt-1.5 mt-1 border-t border-[#E2E8F0] dark:border-[#243044] space-y-1 text-[10px] text-[#475569] dark:text-[#94A3B8]">
+                    <div className="flex justify-between">
+                      <span>Ciclo atual</span>
                       <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
                         {formatMoney(card.usedCurrentCycle, hideValues)}
                       </strong>
-                    </span>
-                    <span>
-                      Projetado ({horizon}):{' '}
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Projetado ({horizon})</span>
                       <strong className="num-value text-[#B45309] dark:text-[#FCD34D]">
                         {formatMoney(card.projectedFuture, hideValues)}
                       </strong>
-                    </span>
+                    </div>
+                    {hasLimit && (
+                      <div className="flex justify-between">
+                        <span>Limite · fecha {card.closingDay} / vence {card.dueDay}</span>
+                        <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatMoney(card.limit, hideValues)}
+                        </strong>
+                      </div>
+                    )}
                   </div>
-                  {hasLimit && (
-                    <span>
-                      Limite:{' '}
-                      <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatMoney(card.limit, hideValues)}
-                      </strong>
-                    </span>
-                  )}
-                </div>
+                )}
               </div>
             );
           })}
         </div>
       </section>
 
-      {/* Bloco (d) — Composição das Saídas & Próximos Vencimentos */}
+      {/* Bloco (d) — Composição das Saídas & Próximos Vencimentos (Expandable Summary Cards) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Composição das Saídas */}
-        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3.5">
+        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-              <Layers className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
-              <span>Composição das Saídas ({formatCompetenciaShort(selectedCompetencia)})</span>
-            </h2>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#0057B8] dark:text-[#3B82F6] shrink-0" />
+                <span>Composição das Saídas ({formatCompetenciaShort(selectedCompetencia)})</span>
+              </h2>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                Reposição/Giro:{' '}
+                <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                  {formatMoney(composition.custoGiroTotal, hideValues)}
+                </strong>{' '}
+                · Sócios:{' '}
+                <strong className="num-value text-[#7C3AED] dark:text-[#C4B5FD]">
+                  {formatMoney(composition.acertosSociosTotal, hideValues)}
+                </strong>
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => onNavigateTab('compras_custos')}
-              className="text-xs font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline inline-flex items-center gap-1"
+              onClick={() => setCompositionDetailsOpen((v) => !v)}
+              className="min-h-[32px] px-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0] inline-flex items-center gap-1 shrink-0"
             >
-              <span>Ver Saídas</span>
-              <ArrowRight className="w-3.5 h-3.5" />
+              <span>{compositionDetailsOpen ? 'Ocultar' : 'Detalhes'}</span>
+              {compositionDetailsOpen ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
             </button>
           </div>
 
-          {/* Grupo 1: Custo de Reposição / Giro */}
-          <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-extrabold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC]">
-                Custo de Reposição / Giro
-              </span>
-              <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
-                {formatMoney(composition.custoGiroTotal, hideValues)}
-              </strong>
-            </div>
+          {compositionDetailsOpen && (
+            <div className="space-y-3 pt-1">
+              {/* Grupo 1: Custo de Reposição / Giro */}
+              <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#0F172A] dark:text-[#F8FAFC]">
+                    Custo de Reposição / Giro
+                  </span>
+                  <strong className="text-sm font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                    {formatMoney(composition.custoGiroTotal, hideValues)}
+                  </strong>
+                </div>
 
-            <div className="space-y-2 text-xs">
-              {[
-                {
-                  label: 'Cartões (Líquido)',
-                  total: composition.cartoesTotal,
-                  count: composition.cartoesCount,
-                  color: 'bg-[#0284C7]',
-                },
-                {
-                  label: 'Recorrentes / Fixos',
-                  total: composition.recorrentesTotal,
-                  count: composition.recorrentesCount,
-                  color: 'bg-[#F59E0B]',
-                },
-                {
-                  label: 'Avulsos / Pix',
-                  total: composition.avulsosPixTotal,
-                  count: composition.avulsosPixCount,
-                  color: 'bg-[#10B981]',
-                },
-              ].map((row) => {
-                const pct =
-                  composition.custoGiroTotal > 0
-                    ? Math.round((Math.max(0, row.total) / composition.custoGiroTotal) * 100)
-                    : 0;
-                return (
-                  <div key={row.label} className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#475569] dark:text-[#CBD5E1] font-medium">
-                        {row.label} ({row.count})
-                      </span>
-                      <span className="num-value font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatMoney(row.total, hideValues)}{' '}
-                        <span className="text-[10px] font-semibold text-[#64748B]">
-                          ({hideValues ? '••%' : `${pct}%`})
-                        </span>
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${row.color}`}
-                        style={{ width: `${Math.min(100, pct)}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+                <div className="space-y-2 text-xs">
+                  {[
+                    {
+                      label: 'Cartões (Líquido)',
+                      total: composition.cartoesTotal,
+                      count: composition.cartoesCount,
+                      color: 'bg-[#0284C7]',
+                    },
+                    {
+                      label: 'Recorrentes / Fixos',
+                      total: composition.recorrentesTotal,
+                      count: composition.recorrentesCount,
+                      color: 'bg-[#F59E0B]',
+                    },
+                    {
+                      label: 'Avulsos / Pix',
+                      total: composition.avulsosPixTotal,
+                      count: composition.avulsosPixCount,
+                      color: 'bg-[#10B981]',
+                    },
+                  ].map((row) => {
+                    const pct =
+                      composition.custoGiroTotal > 0
+                        ? Math.round((Math.max(0, row.total) / composition.custoGiroTotal) * 100)
+                        : 0;
+                    return (
+                      <div key={row.label} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#475569] dark:text-[#CBD5E1] font-medium">
+                            {row.label} ({row.count})
+                          </span>
+                          <span className="num-value font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                            {formatMoney(row.total, hideValues)}{' '}
+                            <span className="text-[10px] font-semibold text-[#64748B]">
+                              ({hideValues ? '••%' : `${pct}%`})
+                            </span>
+                          </span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-[#E2E8F0] dark:bg-[#1E293B] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${row.color}`}
+                            style={{ width: `${Math.min(100, pct)}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
 
-          {/* Grupo 2: Acertos / Transferências de Sócios (separado do custo operacional) */}
-          <div className="rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] p-3.5 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-[#7C3AED] dark:text-[#A78BFA] shrink-0" />
-                <span>Acertos / Transferências de Sócios</span>
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Mantido separado do custo de reposição/giro ({composition.acertosSociosCount}{' '}
-                registro(s))
-              </p>
+              {/* Grupo 2: Acertos / Transferências de Sócios */}
+              <div className="rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#141B29] p-3.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-[#7C3AED] dark:text-[#A78BFA] shrink-0" />
+                    <span>Acertos / Transferências de Sócios</span>
+                  </p>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Separado do custo de reposição/giro ({composition.acertosSociosCount} registro(s))
+                  </p>
+                </div>
+                <strong className="text-sm font-extrabold num-value text-[#7C3AED] dark:text-[#C4B5FD] shrink-0">
+                  {formatMoney(composition.acertosSociosTotal, hideValues)}
+                </strong>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onNavigateTab('compras_custos')}
+                className="text-xs font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline inline-flex items-center gap-1"
+              >
+                <span>Abrir lista completa em Saídas</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
             </div>
-            <strong className="text-sm font-extrabold num-value text-[#7C3AED] dark:text-[#C4B5FD] shrink-0">
-              {formatMoney(composition.acertosSociosTotal, hideValues)}
-            </strong>
-          </div>
+          )}
         </section>
 
         {/* Próximos Vencimentos do Ciclo */}
-        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3.5">
+        <section className="bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
-              <CalendarClock className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B] shrink-0" />
-              <span>Próximos Vencimentos do Ciclo</span>
-            </h2>
-            <span className="text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
-              {upcomingDueItems.length} em aberto
-            </span>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2">
+                <CalendarClock className="w-4 h-4 text-[#B45309] dark:text-[#F59E0B] shrink-0" />
+                <span>Próximos Vencimentos do Ciclo</span>
+              </h2>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                {upcomingDueItems.length === 0 ? (
+                  <span className="text-[#047857] dark:text-[#34D399] font-semibold">
+                    Tudo quitado neste ciclo
+                  </span>
+                ) : (
+                  <>
+                    <strong>{upcomingDueItems.length} em aberto</strong> · total{' '}
+                    <strong className="num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(upcomingDueTotalBRL, hideValues)}
+                    </strong>
+                  </>
+                )}
+              </p>
+            </div>
+            {upcomingDueItems.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setDueDetailsOpen((v) => !v)}
+                className="min-h-[32px] px-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold text-[#334155] dark:text-[#E2E8F0] inline-flex items-center gap-1 shrink-0"
+              >
+                <span>{dueDetailsOpen ? 'Ocultar' : 'Ver itens'}</span>
+                {dueDetailsOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
           </div>
 
           {upcomingDueItems.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[#CBD5E1] dark:border-[#334155] p-6 text-center space-y-1.5">
-              <CheckCircle2 className="w-6 h-6 text-[#047857] dark:text-[#10B981] mx-auto" />
+            <div className="rounded-xl border border-dashed border-[#CBD5E1] dark:border-[#334155] p-4 text-center flex items-center justify-center gap-2">
+              <CheckCircle2 className="w-5 h-5 text-[#047857] dark:text-[#10B981] shrink-0" />
               <p className="text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC]">
-                Nenhum vencimento em aberto neste ciclo
-              </p>
-              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                Todas as faturas e contas de {formatCompetenciaLong(selectedCompetencia)} estão quitadas.
+                Nenhum vencimento em aberto em {formatCompetenciaLong(selectedCompetencia)}
               </p>
             </div>
-          ) : (
+          ) : dueDetailsOpen ? (
             <ul className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl overflow-hidden">
               {upcomingDueItems.map((item) => (
                 <li
@@ -1046,6 +1290,15 @@ export function ProjecaoGraficosTab({
                 </li>
               ))}
             </ul>
+          ) : (
+            <div className="rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#475569] dark:text-[#CBD5E1] truncate">
+                Próximo: <strong className="text-[#0F172A] dark:text-[#F8FAFC]">{upcomingDueItems[0].title}</strong> ({formatISOToBR(upcomingDueItems[0].dueDate)})
+              </span>
+              <strong className="num-value font-extrabold text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+                {formatMoney(upcomingDueItems[0].amount, hideValues)}
+              </strong>
+            </div>
           )}
         </section>
       </div>

@@ -4526,17 +4526,17 @@ export default function App() {
 
       {/* FIXED Top Header — Never has overflow-hidden ancestors */}
       <header className="print:hidden fixed top-0 inset-x-0 z-40 bg-white/95 dark:bg-[#141B29]/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-[#243044]">
-        {/* Mobile Compact Header (< md, or forced when displayMode === 'compact'): ONLY "InHouse" + Sync dot (+ discreet pending count) + ? + Gear */}
+        {/* Mobile Compact Header (< md, or forced when displayMode === 'compact') — Zero overlap between InHouse and Instalar */}
         <div
           className={`${
             isCompactMode ? 'flex' : 'flex md:hidden'
-          } h-14 ${isCompactMode ? 'max-w-md mx-auto' : 'w-full'} px-3 items-center justify-between gap-2`}
+          } h-14 ${isCompactMode ? 'max-w-md mx-auto' : 'w-full'} px-2.5 sm:px-3 items-center justify-between gap-2`}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white flex items-center justify-center shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0 shrink">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-[#0057B8] dark:bg-[#3B82F6] text-white flex items-center justify-center shrink-0">
               <Store className="w-4 h-4" />
             </div>
-            <span className="text-base font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC] whitespace-nowrap">
+            <span className="text-sm sm:text-base font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC] truncate">
               InHouse
             </span>
             {effectiveRole === 'master' ? (
@@ -4545,11 +4545,11 @@ export default function App() {
                 onClick={handleOpenSyncModal}
                 title={syncStatusTitle}
                 aria-label={syncStatusTitle}
-                className="min-h-[44px] px-1.5 flex items-center gap-1"
+                className="min-h-[36px] px-1 flex items-center gap-1 shrink-0"
               >
                 <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${syncDotClass}`} />
                 {pendingSyncCount > 0 && (
-                  <span className="text-[10px] font-bold num-value px-1.5 py-0.5 rounded-md bg-[#B45309]/15 dark:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#F59E0B]">
+                  <span className="text-[10px] font-bold num-value px-1 py-0.5 rounded-md bg-[#B45309]/15 dark:bg-[#F59E0B]/20 text-[#B45309] dark:text-[#F59E0B]">
                     {pendingSyncCount}
                   </span>
                 )}
@@ -4558,24 +4558,24 @@ export default function App() {
               (!isOnline || !accessToken || pendingSyncCount > 0) && (
                 <span
                   title="Sincronização pendente com o Master"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[10px] font-semibold text-[#475569] dark:text-[#CBD5E1]"
+                  className="hidden min-[380px]:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[10px] font-semibold text-[#475569] dark:text-[#CBD5E1] shrink-0"
                 >
                   <Clock className="w-3 h-3 shrink-0" />
-                  <span className="truncate max-w-[110px]">Pendente Master</span>
+                  <span className="truncate max-w-[78px]">Pendente</span>
                 </span>
               )
             )}
           </div>
 
-          <div className="flex items-center gap-0.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {accessStatus.role === 'master' && (
               <button
                 type="button"
                 onClick={() => setPreviewAsSecundario((prev) => !prev)}
-                className={`min-h-[34px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 mr-0.5 ${
+                className={`min-h-[34px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
                   previewAsSecundario
-                    ? 'bg-[#0284C7]/12 dark:bg-[#38BDF8]/15 border-[#0284C7]/40 text-[#0284C7] dark:text-[#38BDF8]'
-                    : 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/35 text-[#0057B8] dark:text-[#60A5FA]'
+                    ? 'bg-[#E0F2FE] dark:bg-[#38BDF8]/15 border-[#0284C7]/40 text-[#0369A1] dark:text-[#38BDF8]'
+                    : 'bg-[#EFF6FF] dark:bg-[#3B82F6]/15 border-[#0057B8]/35 text-[#0057B8] dark:text-[#60A5FA]'
                 }`}
                 title="Alternar simulador Master ↔ Visão Sócio"
               >
@@ -4584,7 +4584,7 @@ export default function App() {
                 ) : (
                   <Shield className="w-3 h-3 shrink-0" />
                 )}
-                <span>{previewAsSecundario ? 'Visão Sócio' : 'Master'}</span>
+                <span>{previewAsSecundario ? 'Sócio' : 'Master'}</span>
               </button>
             )}
             <PWAInstallButton
@@ -4595,11 +4595,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setGlobalSearchOpen(true)}
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors shrink-0"
                 title="Busca Global Instantânea (Ctrl+K)"
                 aria-label="Abrir Busca Global Instantânea"
               >
-                <Search className="w-5 h-5" />
+                <Search className="w-[18px] h-[18px]" />
               </button>
             )}
             <button
@@ -4608,27 +4608,27 @@ export default function App() {
                 setIsFirstGuideVisit(false);
                 setGuideOpen(true);
               }}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+              className="hidden sm:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors shrink-0"
               title="Como usar / Orientações"
               aria-label="Como usar e orientações"
             >
-              <HelpCircle className="w-5 h-5" />
+              <HelpCircle className="w-[18px] h-[18px]" />
             </button>
 
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+              className="hidden sm:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors shrink-0"
               title="Configurações"
               aria-label="Abrir configurações"
             >
-              <Settings className="w-5 h-5" />
+              <Settings className="w-[18px] h-[18px]" />
             </button>
 
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors"
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#94A3B8] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B] transition-colors shrink-0"
               title="Menu da conta"
               aria-label="Abrir menu da conta"
             >
@@ -5324,10 +5324,9 @@ export default function App() {
         </footer>
       </main>
 
-      {/* Floating "+" Quick Action FAB — Hidden on mobile inside Saídas/Extrato so it never covers values or buttons */}
+      {/* Floating "+" Quick Action FAB — Hidden on Projeção & Gráficos (uses header CTA) and hidden on mobile inside Saídas/Extrato */}
       <QuickActionFab
         visible={
-          activeTab === 'projecao' ||
           activeTab === 'balanco' ||
           activeTab === 'compras_custos' ||
           activeTab === 'extrato'
@@ -5368,21 +5367,21 @@ export default function App() {
         } fixed bottom-0 inset-x-0 z-50 bg-white dark:bg-[#141B29] border-t border-[#E2E8F0] dark:border-[#243044] pb-[env(safe-area-inset-bottom)]`}
       >
         <div
-          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-4'} h-[64px] ${
+          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-4'} h-[62px] ${
             isCompactMode ? 'max-w-md' : 'max-w-xl'
-          } mx-auto px-1`}
+          } mx-auto px-0.5`}
         >
           <button
             type="button"
             onClick={() => setActiveTab('projecao')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+            className={`min-h-[44px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
               activeTab === 'projecao'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
-            <BarChart3 className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+            <BarChart3 className="w-[18px] h-[18px] sm:w-5 sm:h-5 shrink-0" />
+            <span className="text-[10px] sm:text-[11px] leading-tight font-semibold whitespace-nowrap">
               Projeção
             </span>
           </button>
@@ -5391,14 +5390,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('balanco')}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              className={`min-h-[44px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
                 activeTab === 'balanco'
                   ? 'text-[#0057B8] dark:text-[#3B82F6]'
                   : 'text-[#475569] dark:text-[#94A3B8]'
               }`}
             >
-              <Wallet className="w-5 h-5" />
-              <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+              <Wallet className="w-[18px] h-[18px] sm:w-5 sm:h-5 shrink-0" />
+              <span className="text-[10px] sm:text-[11px] leading-tight font-semibold whitespace-nowrap">
                 Balanço
               </span>
             </button>
@@ -5406,14 +5405,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('lancamento_rapido')}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              className={`min-h-[44px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
                 activeTab === 'lancamento_rapido'
                   ? 'text-[#0057B8] dark:text-[#3B82F6]'
                   : 'text-[#475569] dark:text-[#94A3B8]'
               }`}
             >
-              <Zap className="w-5 h-5" />
-              <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+              <Zap className="w-[18px] h-[18px] sm:w-5 sm:h-5 shrink-0" />
+              <span className="text-[10px] sm:text-[11px] leading-tight font-semibold whitespace-nowrap">
                 Rápido
               </span>
             </button>
@@ -5422,14 +5421,14 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('compras_custos')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+            className={`min-h-[44px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
               activeTab === 'compras_custos'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
-            <CreditCard className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+            <CreditCard className="w-[18px] h-[18px] sm:w-5 sm:h-5 shrink-0" />
+            <span className="text-[10px] sm:text-[11px] leading-tight font-semibold whitespace-nowrap">
               Saídas
             </span>
           </button>
@@ -5437,14 +5436,14 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('extrato')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+            className={`min-h-[44px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
               activeTab === 'extrato'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
-            <ReceiptText className="w-5 h-5" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+            <ReceiptText className="w-[18px] h-[18px] sm:w-5 sm:h-5 shrink-0" />
+            <span className="text-[10px] sm:text-[11px] leading-tight font-semibold whitespace-nowrap">
               Extrato
             </span>
           </button>
@@ -5453,14 +5452,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('fechamento')}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              className={`min-h-[44px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
                 activeTab === 'fechamento'
                   ? 'text-[#0057B8] dark:text-[#3B82F6]'
                   : 'text-[#475569] dark:text-[#94A3B8]'
               }`}
             >
-              <Calculator className="w-5 h-5" />
-              <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+              <Calculator className="w-[18px] h-[18px] sm:w-5 sm:h-5 shrink-0" />
+              <span className="text-[10px] sm:text-[11px] leading-tight font-semibold whitespace-nowrap">
                 Fechar
               </span>
             </button>

@@ -42,10 +42,10 @@ export function PWAInstallButton({
         onClick={() => void handleInstallClick()}
         title="Instalar App InHouse"
         aria-label="Instalar App"
-        className="min-h-[36px] px-2.5 py-1 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0057B8] dark:text-[#3B82F6] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 hover:bg-[#0057B8]/15 transition-colors"
+        className="min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border border-[#0057B8]/35 dark:border-[#3B82F6]/45 bg-[#EFF6FF] dark:bg-[#1E3A5F]/75 text-[#0057B8] dark:text-[#93C5FD] text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 hover:bg-[#DBEAFE] dark:hover:bg-[#1E3A5F] transition-colors"
       >
         <Download className="w-3.5 h-3.5 shrink-0" />
-        <span>Instalar</span>
+        <span className="hidden min-[410px]:inline">Instalar</span>
       </button>
     );
   }
@@ -58,10 +58,11 @@ export function PWAInstallButton({
         onClick={() => void handleInstallClick()}
         title="Instalar Gestão Minimercado InHouse neste dispositivo"
         aria-label="Instalar App"
-        className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/40 bg-[#0057B8]/8 dark:bg-[#3B82F6]/12 text-[#0057B8] dark:text-[#3B82F6] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[#0057B8]/15 transition-colors"
+        className="min-h-[36px] px-2.5 py-1.5 rounded-xl border border-[#0057B8]/35 dark:border-[#3B82F6]/45 bg-[#EFF6FF] dark:bg-[#1E3A5F]/75 text-[#0057B8] dark:text-[#93C5FD] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[#DBEAFE] dark:hover:bg-[#1E3A5F] transition-colors"
       >
         <Download className="w-3.5 h-3.5 shrink-0" />
-        <span>Instalar App</span>
+        <span className="hidden xl:inline">Instalar App</span>
+        <span className="xl:hidden">Instalar</span>
       </button>
     );
   }
