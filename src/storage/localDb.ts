@@ -8458,6 +8458,9 @@ export interface CyclePayableSlice {
 export interface CyclePayableBreakdown {
   competencia: string;
   totalToPay: number;
+  totalToPayGross: number;
+  cartoesGross: number;
+  cartoesDiscounts: number;
   cartoes: CyclePayableSlice;
   recorrentes: CyclePayableSlice;
   avulsosPix: CyclePayableSlice;
@@ -8469,7 +8472,8 @@ export interface CyclePayableBreakdown {
 
 /**
  * Computes the single unified "Total a Pagar no Ciclo" 3-slice breakdown
- * (Cartões + Recorrentes + Avulsos / Pix) without altering any existing accounting formulas.
+ * (Cartões líquido + Recorrentes + Avulsos / Pix), deducting recognized invoice discounts/credits
+ * (e.g. -R$ 17,10 on Cartão Atacadão) and keeping gross debits as secondary reference.
  */
 export function computeCyclePayableBreakdown(
   db: LocalFinanceDB,
@@ -8489,6 +8493,8 @@ export function computeCyclePayableBreakdown(
   };
 
   let cartoesTotal = 0;
+  let cartoesGross = 0;
+  let cartoesDiscounts = 0;
   let recorrentesTotal = 0;
   let avulsosTotal = 0;
   let adiantamentoSocioTotal = 0;
@@ -8499,31 +8505,41 @@ export function computeCyclePayableBreakdown(
     if (isInternalTransferMirrorTransaction(tx)) continue;
 
     const val = Number(tx.amount) || 0;
-    if (val <= 0) continue;
+    if (val === 0) continue;
 
     if (isPartnerAdvanceTransaction(tx)) {
-      adiantamentoSocioTotal += val;
-      adiantamentoSocioCount += 1;
+      if (val > 0) {
+        adiantamentoSocioTotal += val;
+        adiantamentoSocioCount += 1;
+      }
       continue;
     }
 
     if (tx.kind === 'cartao' || Boolean(tx.cardName)) {
       if (tx.linkedInvoiceId) continue;
       cartoesTotal += val;
+      if (val >= 0) {
+        cartoesGross += val;
+      } else {
+        cartoesDiscounts += Math.abs(val);
+      }
       const cardLabel = tx.cardName || 'Cartão';
       const parcLabel =
         (tx.totalInstallments || 1) > 1
           ? ` · ${tx.installmentNumber}/${tx.totalInstallments}`
           : '';
+      const discountTag = val < 0 ? ' · Desconto/Abatimento' : '';
       cartoesItems.push({
         id: tx.id,
         label: normalizeLeneToZeuText(tx.description).normalized || tx.description,
         amount: Number(val.toFixed(2)),
-        sublabel: `${cardLabel.replace('Cartão ', '').replace('Banco ', '')}${parcLabel}`,
+        sublabel: `${cardLabel.replace('Cartão ', '').replace('Banco ', '')}${parcLabel}${discountTag}`,
         cardName: cardLabel,
       });
       continue;
     }
+
+    if (val <= 0) continue;
 
     if (isRecurringMonthlySeriesBill(tx)) {
       recorrentesTotal += val;
@@ -8557,21 +8573,29 @@ export function computeCyclePayableBreakdown(
     });
   }
 
-  cartoesItems.sort((a, b) => b.amount - a.amount);
+  cartoesItems.sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount));
   recorrentesItems.sort((a, b) => b.amount - a.amount);
   avulsosItems.sort((a, b) => b.amount - a.amount);
 
   const safeCartoes = Number(cartoesTotal.toFixed(2));
+  const safeCartoesGross = Number(cartoesGross.toFixed(2));
+  const safeCartoesDiscounts = Number(cartoesDiscounts.toFixed(2));
   const safeRecorrentes = Number(recorrentesTotal.toFixed(2));
   const safeAvulsos = Number(avulsosTotal.toFixed(2));
   const totalToPay = Number((safeCartoes + safeRecorrentes + safeAvulsos).toFixed(2));
+  const totalToPayGross = Number((safeCartoesGross + safeRecorrentes + safeAvulsos).toFixed(2));
 
-  const pctOf = (v: number) => (totalToPay > 0 ? Math.round((v / totalToPay) * 1000) / 10 : 0);
+  const pctBase = Math.max(0, safeCartoes) + safeRecorrentes + safeAvulsos;
+  const pctOf = (v: number) =>
+    pctBase > 0 ? Math.round((Math.max(0, v) / pctBase) * 1000) / 10 : 0;
   const histRec = getCycleHistoricalFallback(db, competencia).record;
 
   return {
     competencia,
     totalToPay,
+    totalToPayGross,
+    cartoesGross: safeCartoesGross,
+    cartoesDiscounts: safeCartoesDiscounts,
     cartoes: {
       key: 'cartoes',
       label: 'Cartões',

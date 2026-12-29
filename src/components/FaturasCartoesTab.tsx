@@ -95,6 +95,11 @@ import {
   getTodayISO,
   parseBRL,
 } from '../utils/format';
+import {
+  matchesAmountSearchQuery,
+  parseAmountSearchQuery,
+  type AmountMatchMode,
+} from '../utils/amountSearch';
 
 type DynamicLaunchTypeKey =
   | 'cartao'
@@ -320,6 +325,7 @@ export function FaturasCartoesTab({
   const [categoryOverride, setCategoryOverride] = useState<string>('');
   const [subcategoryOverride, setSubcategoryOverride] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatchMode, setSearchMatchMode] = useState<AmountMatchMode>('contains');
   const [activeTypeChips, setActiveTypeChips] = useState<DynamicLaunchTypeKey[]>([]);
   const [selectedCardMethodChip, setSelectedCardMethodChip] = useState<string>('Todos');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterState>(
@@ -542,6 +548,14 @@ export function FaturasCartoesTab({
 
   const poolBeforePaymentChannel = useMemo(() => {
     const opts = { cycleLocked, competencia: selectedCompetencia };
+    const qRaw = searchQuery.trim();
+    const qNorm = qRaw
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const parsedAmount = qRaw ? parseAmountSearchQuery(qRaw) : null;
+    const tokens = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
+
     return baseMonthPool.filter((tx) => {
       if (
         activeTypeChips.length > 0 &&
@@ -552,14 +566,68 @@ export function FaturasCartoesTab({
       if (!matchesCategoryFilter(tx, categoryFilter)) {
         return false;
       }
-      if (searchQuery.trim()) {
-        const q = searchQuery.trim().toLowerCase();
-        const haystack = `${tx.description} ${tx.cardName || ''} ${tx.boletoPixType || tx.paymentMethod || ''} ${getTransactionCategory(tx)} ${getTransactionSubcategory(tx)} ${getTransactionOriginBadge(tx)} ${tx.attachmentNote || ''}`.toLowerCase();
-        return haystack.includes(q);
+      if (qRaw) {
+        if (parsedAmount !== null) {
+          if (matchesAmountSearchQuery(tx.amount, parsedAmount, searchMatchMode)) {
+            return true;
+          }
+          if (parsedAmount.kind !== 'value') {
+            return false;
+          }
+        }
+        const parcLabel =
+          (tx.totalInstallments || 1) > 1
+            ? `${tx.installmentNumber}/${tx.totalInstallments}`
+            : '';
+        const cardLabel = tx.cardName ? formatPaymentChannelLabel(tx.cardName) : '';
+        const exactFields = [
+          tx.description,
+          tx.cardName || '',
+          cardLabel,
+          tx.boletoPixType || tx.paymentMethod || '',
+          getTransactionCategory(tx),
+          getTransactionSubcategory(tx),
+          parcLabel,
+        ]
+          .filter(Boolean)
+          .map((s) =>
+            s
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .trim()
+          );
+
+        if (searchMatchMode === 'exact') {
+          return exactFields.some((f) => f === qNorm);
+        }
+
+        const haystack = [
+          ...exactFields,
+          getTransactionOriginBadge(tx),
+          tx.attachmentNote || '',
+          tx.note || '',
+          tx.amount.toFixed(2).replace('.', ','),
+          tx.amount.toFixed(2),
+        ]
+          .join(' ')
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+
+        return tokens.every((tk) => haystack.includes(tk));
       }
       return true;
     });
-  }, [baseMonthPool, activeTypeChips, categoryFilter, searchQuery, cycleLocked, selectedCompetencia]);
+  }, [
+    baseMonthPool,
+    activeTypeChips,
+    categoryFilter,
+    searchQuery,
+    searchMatchMode,
+    cycleLocked,
+    selectedCompetencia,
+  ]);
 
   const paymentChannelChips = useMemo(() => {
     const counts = new Map<string, number>();
@@ -649,6 +717,7 @@ export function FaturasCartoesTab({
     setSelectedCardMethodChip('Todos');
     setCategoryFilter(INITIAL_CATEGORY_FILTER_STATE);
     setSearchQuery('');
+    setSearchMatchMode('contains');
     setSelectedIds(new Set());
   };
 
@@ -794,16 +863,61 @@ export function FaturasCartoesTab({
     };
   }, [db, selectedCompetencia, activeCards]);
 
-  const filteredTotal = useMemo(
-    () =>
-      Number(
-        monthCardTxs
-          .filter((tx) => !tx.linkedInvoiceId)
-          .reduce((acc, tx) => acc + tx.amount, 0)
-          .toFixed(2)
-      ),
-    [monthCardTxs]
-  );
+  const {
+    filteredTotal,
+    filteredOperationalCount,
+    filteredExcludedSummary,
+  } = useMemo(() => {
+    const includeNonOperationalInSum =
+      originFilter === 'nao_saida' || originFilter === 'adiantamento_socio';
+    let sum = 0;
+    let opCount = 0;
+    let naoSaida = 0;
+    let projected = 0;
+    let linkedInvoice = 0;
+    let partnerAdvance = 0;
+
+    for (const tx of monthCardTxs) {
+      if (includeNonOperationalInSum) {
+        sum += Number(tx.amount) || 0;
+        opCount += 1;
+        continue;
+      }
+      if (tx.linkedInvoiceId) {
+        linkedInvoice += 1;
+        continue;
+      }
+      if (isPartnerAdvanceTransaction(tx)) {
+        partnerAdvance += 1;
+        continue;
+      }
+      const flow = classifyTransactionFlow(tx, selectedCompetencia);
+      if (flow.isNaoSaida) {
+        const isProj =
+          tx.projectedStatus === 'Previsto' ||
+          (flow.reason || '').toLowerCase().includes('proje');
+        if (isProj) projected += 1;
+        else naoSaida += 1;
+        continue;
+      }
+      sum += Number(tx.amount) || 0;
+      opCount += 1;
+    }
+
+    const parts: string[] = [];
+    if (naoSaida > 0) parts.push(`${naoSaida} Não saída`);
+    if (projected > 0) parts.push(`${projected} Projetado`);
+    if (linkedInvoice > 0) parts.push(`${linkedInvoice} Conciliado`);
+    if (partnerAdvance > 0) parts.push(`${partnerAdvance} Adiant. sócio`);
+    const excludedTotal = naoSaida + projected + linkedInvoice + partnerAdvance;
+
+    return {
+      filteredTotal: Number(sum.toFixed(2)),
+      filteredOperationalCount: opCount,
+      filteredExcludedSummary:
+        excludedTotal > 0 ? `${excludedTotal} fora do custo (${parts.join(', ')})` : null,
+    };
+  }, [monthCardTxs, originFilter, selectedCompetencia]);
 
   const openEditCardModal = (tx: FinanceTransaction) => {
     setEditingTx(tx);
@@ -4019,18 +4133,48 @@ export function FaturasCartoesTab({
                       · Forma/Cartão: {formatPaymentChannelLabel(selectedCardMethodChip)}
                     </span>
                   )}
+                {filteredExcludedSummary && (
+                  <span className="ml-1.5 text-[10px] font-medium text-[#64748B] dark:text-[#94A3B8]">
+                    · {filteredOperationalCount} no custo · {filteredExcludedSummary}
+                  </span>
+                )}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 sm:flex-initial sm:w-64">
+              <div className="relative flex-1 sm:flex-initial sm:w-72">
                 <Search className="w-4 h-4 text-[#475569] dark:text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Buscar compra..."
+                  placeholder="Buscar descrição, cartão, parcela ou valor (17,10, -17,10, >100, 100-300)..."
                   className="w-full min-h-[38px] pl-9 pr-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0F172A] border border-[#E2E8F0] dark:border-[#2A384C] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
                 />
+              </div>
+              <div
+                className="inline-flex rounded-xl border border-[#E2E8F0] dark:border-[#2A384C] bg-[#F8FAFC] dark:bg-[#0F172A] p-0.5 shrink-0"
+                role="group"
+                aria-label="Modo de correspondência da busca"
+              >
+                {(
+                  [
+                    { id: 'contains', label: 'Contém' },
+                    { id: 'exact', label: 'Exato' },
+                  ] as const
+                ).map((modeOpt) => (
+                  <button
+                    key={modeOpt.id}
+                    type="button"
+                    onClick={() => setSearchMatchMode(modeOpt.id)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                      searchMatchMode === modeOpt.id
+                        ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white'
+                        : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                    }`}
+                  >
+                    {modeOpt.label}
+                  </button>
+                ))}
               </div>
               {embedded && (
                 <button
@@ -4172,7 +4316,16 @@ export function FaturasCartoesTab({
 
           {/* Sticky Dynamic Summary & Master Bulk Selection Bar */}
           {monthCardTxs.length > 0 && (() => {
-            const visibleBillable = monthCardTxs.filter((tx) => !tx.linkedInvoiceId);
+            const includeNonOperational =
+              originFilter === 'nao_saida' || originFilter === 'adiantamento_socio';
+            const visibleBillable = includeNonOperational
+              ? monthCardTxs
+              : monthCardTxs.filter(
+                  (tx) =>
+                    !tx.linkedInvoiceId &&
+                    !isPartnerAdvanceTransaction(tx) &&
+                    !classifyTransactionFlow(tx, selectedCompetencia).isNaoSaida
+                );
             const visiblePaidCount = visibleBillable.filter((tx) => tx.checked).length;
             const visibleOpenCount = visibleBillable.length - visiblePaidCount;
             const visiblePaidSum = Number(

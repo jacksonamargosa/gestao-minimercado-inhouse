@@ -126,6 +126,15 @@ export function CyclePayableStackedChart({
               hideValues
             )}
           </p>
+          {breakdown.cartoesDiscounts > 0 && (
+            <p className="text-[10px] font-medium text-[#475569] dark:text-[#94A3B8] num-value">
+              Líquido após descontos · Bruto:{' '}
+              <span>{formatMoney(breakdown.totalToPayGross, hideValues)}</span>{' '}
+              <span className="text-[#047857] dark:text-[#34D399] font-semibold">
+                (− {formatMoney(breakdown.cartoesDiscounts, hideValues)})
+              </span>
+            </p>
+          )}
           {breakdown.adiantamentoSocioTotal > 0 && (
             <p className="text-[10px] font-medium text-[#92400E] dark:text-[#FCD34D] num-value">
               Adiantamento Sócio à parte: {formatMoney(breakdown.adiantamentoSocioTotal, hideValues)}
@@ -221,8 +230,16 @@ export function CyclePayableStackedChart({
                           · {item.sublabel}
                         </span>
                       </span>
-                      <span className="font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
-                        {formatMoney(item.amount, hideValues)}
+                      <span
+                        className={`font-bold num-value shrink-0 ${
+                          item.amount < 0
+                            ? 'text-[#047857] dark:text-[#34D399]'
+                            : 'text-[#0F172A] dark:text-[#F8FAFC]'
+                        }`}
+                      >
+                        {item.amount < 0
+                          ? `− ${formatMoney(Math.abs(item.amount), hideValues)}`
+                          : formatMoney(item.amount, hideValues)}
                       </span>
                     </div>
                   ))}
@@ -284,7 +301,16 @@ export function CyclePayableStackedChart({
                   {slice.count} {slice.count === 1 ? 'item' : 'itens'}
                 </span>
               </div>
-              <p className="text-[10px] opacity-75 truncate mt-0.5">{style.subtitle}</p>
+              {slice.key === 'cartoes' && breakdown.cartoesDiscounts > 0 ? (
+                <p className="text-[10px] opacity-85 truncate mt-0.5 num-value">
+                  Líquido · Bruto {formatMoney(breakdown.cartoesGross, hideValues)} ·{' '}
+                  <span className="text-[#047857] dark:text-[#34D399] font-semibold">
+                    − {formatMoney(breakdown.cartoesDiscounts, hideValues)}
+                  </span>
+                </p>
+              ) : (
+                <p className="text-[10px] opacity-75 truncate mt-0.5">{style.subtitle}</p>
+              )}
             </button>
           );
         })}

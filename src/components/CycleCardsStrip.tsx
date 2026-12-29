@@ -11,12 +11,33 @@ import type {
 } from '../types/finance';
 import {
   classifyTransactionFlow,
+  computeCyclePayableBreakdown,
   getActiveCards,
   getEffectiveTransactionsForCompetencia,
+  isInternalTransferMirrorTransaction,
   isPartnerAdvanceTransaction,
   looksLikeConsolidatedInvoiceTx,
 } from '../storage/localDb';
 import { formatMoney } from '../utils/format';
+
+interface ExcludedStatusCounts {
+  naoSaida: number;
+  projected: number;
+  linkedInvoice: number;
+  partnerAdvance: number;
+}
+
+function formatExcludedStatusNote(counts: ExcludedStatusCounts): string | null {
+  const parts: string[] = [];
+  if (counts.naoSaida > 0) parts.push(`${counts.naoSaida} Não saída`);
+  if (counts.projected > 0) parts.push(`${counts.projected} Projetado`);
+  if (counts.linkedInvoice > 0) parts.push(`${counts.linkedInvoice} Conciliado`);
+  if (counts.partnerAdvance > 0) parts.push(`${counts.partnerAdvance} Adiant. sócio`);
+  if (parts.length === 0) return null;
+  const total =
+    counts.naoSaida + counts.projected + counts.linkedInvoice + counts.partnerAdvance;
+  return `${total} fora (${parts.join(', ')})`;
+}
 
 interface CycleCardsStripProps {
   db: LocalFinanceDB;
@@ -52,9 +73,12 @@ export function CycleCardsStrip({
     reconciliationByCard,
     totalResumenDivergenceBRL,
     divergentCardsCount,
+    globalExcludedCounts,
+    diffVsListBRL,
   } = useMemo(() => {
-    const allMonth = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
-      (tx) => (tx.kind === 'cartao' || Boolean(tx.cardName)) && !tx.linkedInvoiceId
+    const allCardRaw = getEffectiveTransactionsForCompetencia(db, selectedCompetencia).filter(
+      (tx) =>
+        (tx.kind === 'cartao' || Boolean(tx.cardName)) && !isInternalTransferMirrorTransaction(tx)
     );
     const map = new Map<
       string,
@@ -70,22 +94,25 @@ export function CycleCardsStrip({
         inCostUnpaidTotal: number;
         hasConsolidatedInvoice: boolean;
         hasPaidConsolidatedInvoice: boolean;
+        excluded: ExcludedStatusCounts;
       }
     >();
+    const makeEmptyStat = () => ({
+      total: 0,
+      grossDebits: 0,
+      discountsCredits: 0,
+      interChargesPendingTotal: 0,
+      paid: 0,
+      count: 0,
+      unpaidCount: 0,
+      inCostUnpaidCount: 0,
+      inCostUnpaidTotal: 0,
+      hasConsolidatedInvoice: false,
+      hasPaidConsolidatedInvoice: false,
+      excluded: { naoSaida: 0, projected: 0, linkedInvoice: 0, partnerAdvance: 0 },
+    });
     for (const card of activeCards) {
-      map.set(card.name, {
-        total: 0,
-        grossDebits: 0,
-        discountsCredits: 0,
-        interChargesPendingTotal: 0,
-        paid: 0,
-        count: 0,
-        unpaidCount: 0,
-        inCostUnpaidCount: 0,
-        inCostUnpaidTotal: 0,
-        hasConsolidatedInvoice: false,
-        hasPaidConsolidatedInvoice: false,
-      });
+      map.set(card.name, makeEmptyStat());
     }
 
     let totalSum = 0;
@@ -95,31 +122,50 @@ export function CycleCardsStrip({
     let evandroAdv = 0;
     let globalInCostUnpaidCount = 0;
     let globalInCostUnpaidTotal = 0;
+    const globalExcluded: ExcludedStatusCounts = {
+      naoSaida: 0,
+      projected: 0,
+      linkedInvoice: 0,
+      partnerAdvance: 0,
+    };
 
-    for (const tx of allMonth) {
+    for (const tx of allCardRaw) {
+      const key = tx.cardName || 'Cartão Atacadão';
+      const cur = map.get(key) || makeEmptyStat();
+
+      if (tx.linkedInvoiceId) {
+        cur.excluded.linkedInvoice += 1;
+        globalExcluded.linkedInvoice += 1;
+        map.set(key, cur);
+        continue;
+      }
+
       if (isPartnerAdvanceTransaction(tx)) {
+        cur.excluded.partnerAdvance += 1;
+        globalExcluded.partnerAdvance += 1;
         if (tx.cardName === 'Cartão Evandro') {
           evandroAdv = Number((evandroAdv + tx.amount).toFixed(2));
         }
+        map.set(key, cur);
         continue;
       }
-      const isNaoSaida = classifyTransactionFlow(tx, selectedCompetencia).isNaoSaida;
-      if (isNaoSaida) continue;
 
-      const key = tx.cardName || 'Cartão Atacadão';
-      const cur = map.get(key) || {
-        total: 0,
-        grossDebits: 0,
-        discountsCredits: 0,
-        interChargesPendingTotal: 0,
-        paid: 0,
-        count: 0,
-        unpaidCount: 0,
-        inCostUnpaidCount: 0,
-        inCostUnpaidTotal: 0,
-        hasConsolidatedInvoice: false,
-        hasPaidConsolidatedInvoice: false,
-      };
+      const flow = classifyTransactionFlow(tx, selectedCompetencia);
+      if (flow.isNaoSaida) {
+        const isProjected =
+          tx.projectedStatus === 'Previsto' ||
+          (flow.reason || '').toLowerCase().includes('proje');
+        if (isProjected) {
+          cur.excluded.projected += 1;
+          globalExcluded.projected += 1;
+        } else {
+          cur.excluded.naoSaida += 1;
+          globalExcluded.naoSaida += 1;
+        }
+        map.set(key, cur);
+        continue;
+      }
+
       const isInCost = !tx.excludedFromMonthCost;
       const isConsolidated = looksLikeConsolidatedInvoiceTx(tx);
       const amt = Number(tx.amount) || 0;
@@ -187,6 +233,10 @@ export function CycleCardsStrip({
       }
     }
 
+    // Audit line: compare official cards net total against the operational cycle list ("Cartões" slice)
+    const payableBreakdown = computeCyclePayableBreakdown(db, selectedCompetencia);
+    const diffVsList = Number((totalSum - payableBreakdown.cartoes.total).toFixed(2));
+
     return {
       cardTotals: map,
       allCardsTotal: totalSum,
@@ -200,6 +250,8 @@ export function CycleCardsStrip({
       reconciliationByCard: recMap,
       totalResumenDivergenceBRL: divTotal,
       divergentCardsCount: divCards,
+      globalExcludedCounts: globalExcluded,
+      diffVsListBRL: Math.abs(diffVsList) < 0.005 ? 0 : diffVsList,
     };
   }, [db, selectedCompetencia, activeCards]);
 
@@ -219,7 +271,9 @@ export function CycleCardsStrip({
             inCostUnpaidTotal: 0,
             hasConsolidatedInvoice: false,
             hasPaidConsolidatedInvoice: false,
+            excluded: { naoSaida: 0, projected: 0, linkedInvoice: 0, partnerAdvance: 0 },
           };
+          const cardExcludedNote = formatExcludedStatusNote(stat.excluded);
           const active = selectedPaymentFilter === card.name;
           const isEvandro = card.name === 'Cartão Evandro';
           const isInter = card.name === 'Banco Inter';
@@ -291,11 +345,16 @@ export function CycleCardsStrip({
 
                 <p className="text-[10px] text-[#475569] dark:text-[#94A3B8] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                   <span>
-                    {stat.count} lançamento(s) · Vence dia {card.dueDay}
+                    {stat.count} no custo · Vence dia {card.dueDay}
                   </span>
                   {stat.inCostUnpaidCount > 0 && (
                     <span className="font-bold text-[#B45309] dark:text-[#FCD34D]">
                       · {stat.inCostUnpaidCount} em aberto
+                    </span>
+                  )}
+                  {cardExcludedNote && (
+                    <span className="text-[#64748B] dark:text-[#94A3B8]">
+                      · {cardExcludedNote}
                     </span>
                   )}
                 </p>
@@ -387,11 +446,14 @@ export function CycleCardsStrip({
               </p>
             </div>
             <p className="text-[10px] text-[#475569] dark:text-[#94A3B8]">
-              {allCardsCount} item(ns) · alimenta o custo do ciclo
+              {allCardsCount} item(ns) no custo
+              {formatExcludedStatusNote(globalExcludedCounts)
+                ? ` · ${formatExcludedStatusNote(globalExcludedCounts)}`
+                : ' · alimenta o custo do ciclo'}
             </p>
           </button>
 
-          <div className="mt-2 pt-1.5 border-t border-[#CBD5E1]/70 dark:border-[#2A384C] flex items-center justify-between gap-1.5">
+          <div className="mt-2 pt-1.5 border-t border-[#CBD5E1]/70 dark:border-[#2A384C] flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             {divergentCardsCount > 0 ? (
               <button
                 type="button"
@@ -411,6 +473,18 @@ export function CycleCardsStrip({
                 <span>Resumo oficial conciliado</span>
               </span>
             )}
+            <span
+              className={`text-[10px] font-semibold num-value ${
+                Math.abs(diffVsListBRL) > 0.01
+                  ? 'text-[#B45309] dark:text-[#FCD34D]'
+                  : 'text-[#64748B] dark:text-[#94A3B8]'
+              }`}
+              title="Auditoria pré-sincronização entre Total Cartões (Líquido) e a fatia Cartões da lista do ciclo"
+            >
+              Diferença vs. lista:{' '}
+              {diffVsListBRL > 0 ? '+' : ''}
+              {formatMoney(diffVsListBRL, hideValues)}
+            </span>
           </div>
         </div>
       </div>
@@ -424,7 +498,7 @@ export function CycleCardsStrip({
               {inCostUnpaidCount > 0 ? (
                 <>
                   <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                    {inCostUnpaidCount} item(ns) &ldquo;No custo&rdquo; em aberto (
+                    {inCostUnpaidCount} de {allCardsCount} item(ns) &ldquo;No custo&rdquo; em aberto (
                     <span className="num-value">
                       {formatMoney(inCostUnpaidTotal, hideValues)}
                     </span>
@@ -433,6 +507,9 @@ export function CycleCardsStrip({
                   {hasMaskedPaymentReading
                     ? ' — atenção: existem itens em aberto junto a fatura marcada como paga; confira para não mascarar a leitura de pagamento.'
                     : ' impactando o custo do ciclo sem marcação de Pago.'}
+                  {formatExcludedStatusNote(globalExcludedCounts)
+                    ? ` (${formatExcludedStatusNote(globalExcludedCounts)})`
+                    : ''}
                 </>
               ) : (
                 <>

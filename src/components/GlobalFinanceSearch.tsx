@@ -34,6 +34,10 @@ import {
   formatMoney,
   getCurrentCompetencia,
 } from '../utils/format';
+import {
+  matchesAmountSearchQuery,
+  parseAmountSearchQuery,
+} from '../utils/amountSearch';
 
 export type GlobalSearchFilter =
   | 'tudo'
@@ -88,20 +92,6 @@ function normalizeText(value: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
-}
-
-function tryParseSearchAmount(raw: string): number | null {
-  const trimmed = raw.trim().replace(/^r\$\s*/i, '');
-  if (!/^[\d.,]+$/.test(trimmed)) return null;
-  if (!/\d/.test(trimmed)) return null;
-  let normalized = trimmed;
-  if (normalized.includes(',') && normalized.includes('.')) {
-    normalized = normalized.replace(/\./g, '').replace(',', '.');
-  } else if (normalized.includes(',')) {
-    normalized = normalized.replace(',', '.');
-  }
-  const num = Number.parseFloat(normalized);
-  return Number.isFinite(num) && num > 0 ? num : null;
 }
 
 export function GlobalFinanceSearch({
@@ -338,7 +328,7 @@ export function GlobalFinanceSearch({
     useMemo(() => {
       const qRaw = query.trim();
       const qNorm = normalizeText(qRaw);
-      const parsedNum = tryParseSearchAmount(qRaw);
+      const parsedAmount = parseAmountSearchQuery(qRaw);
       const tokens = qNorm.split(/\s+/).filter(Boolean);
 
       const list = allItems.filter((item) => {
@@ -359,21 +349,18 @@ export function GlobalFinanceSearch({
 
         if (!qNorm) return true;
 
-        if (matchMode === 'exact') {
-          if (parsedNum !== null && Math.abs(item.amount - parsedNum) <= 0.01) {
+        if (parsedAmount !== null) {
+          if (matchesAmountSearchQuery(item.amount, parsedAmount, matchMode)) {
             return true;
           }
-          return item.exactFields.some((field) => field === qNorm);
+          // Comparadores explícitos (>100, <50, 100-300, 100..300) filtram exclusivamente por valor
+          if (parsedAmount.kind !== 'value') {
+            return false;
+          }
         }
 
-        // Contains mode (default)
-        if (parsedNum !== null) {
-          const isWholeQuery = !qRaw.includes(',') && !qRaw.includes('.');
-          const diff = Math.abs(item.amount - parsedNum);
-          if (diff <= (isWholeQuery ? 1.0 : 0.15)) return true;
-          if (item.amount.toFixed(2).replace('.', ',').includes(qRaw.replace('.', ','))) {
-            return true;
-          }
+        if (matchMode === 'exact') {
+          return item.exactFields.some((field) => field === qNorm);
         }
 
         return tokens.every((tk) => item.searchableText.includes(tk));
@@ -489,7 +476,7 @@ export function GlobalFinanceSearch({
               value={query}
               onFocus={() => setIsFocused(true)}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Buscar em todo o histórico: descrição, categoria, cartão (Atacadão, Inter), parcela ou valor..."
+              placeholder="Buscar por descrição, categoria, cartão, parcela ou valor (ex.: 17,10, -17,10, >100, 100-300)..."
               className="w-full min-h-[44px] pl-10 pr-3 rounded-xl bg-[#F4F6F8] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#334155] focus:border-[#0057B8] dark:focus:border-[#3B82F6] focus:outline-none text-xs sm:text-sm text-[#0F172A] dark:text-[#F8FAFC] placeholder:text-[#64748B]"
             />
           </div>
