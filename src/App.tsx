@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType }
 import {
   AlertTriangle,
   ArrowDownLeft,
+  BarChart3,
   Calculator,
   Clock,
   CloudDownload,
@@ -126,6 +127,7 @@ import { ComprasCustosTab } from './components/ComprasCustosTab';
 import { ExtratoTab } from './components/ExtratoTab';
 import { FechamentoConfigTab } from './components/FechamentoConfigTab';
 import { LancamentoRapidoTab } from './components/LancamentoRapidoTab';
+import { ProjecaoGraficosTab } from './components/ProjecaoGraficosTab';
 import { InvoiceConferenceDrawer } from './components/InvoiceConferenceDrawer';
 import type { RecurringBatchItemPayload } from './components/RecurringBatchLauncher';
 import { AuditDetailsDrawer, type AuditDrawerSection } from './components/AuditDetailsDrawer';
@@ -173,6 +175,10 @@ import {
   applyScopedCleanupToDB,
   type CleanupScopeId,
 } from './utils/scopedCleanup';
+import {
+  canUserMutateTransaction,
+  normalizeUserRoleInput,
+} from './utils/rolePermissions';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -193,6 +199,13 @@ const BASE_TABS: Array<{
   icon: ComponentType<{ className?: string }>;
   masterOnly?: boolean;
 }> = [
+  {
+    id: 'projecao',
+    label: 'Projeção & Gráficos',
+    userLabel: 'Projeção & Gráficos',
+    shortLabel: 'Projeção',
+    icon: BarChart3,
+  },
   {
     id: 'balanco',
     label: 'Balanço',
@@ -526,11 +539,22 @@ export default function App() {
     [effectiveRole]
   );
 
-  // Immediately bounce away from Master-only tabs (Entradas, Fechamento) and close Audit Drawer in Usuário mode
+  // Auto-open operational home ('projecao') whenever entering Sócio mode (real Sócio login OR Master simulation)
+  const prevEffectiveRoleRef = useRef<UserRole | null>(null);
+  useEffect(() => {
+    if (prevEffectiveRoleRef.current !== effectiveRole) {
+      if (effectiveRole !== 'master') {
+        setActiveTab('projecao');
+      }
+      prevEffectiveRoleRef.current = effectiveRole;
+    }
+  }, [effectiveRole]);
+
+  // Immediately bounce away from Master-only tabs (Entradas, Fechamento) and close Audit Drawer in Sócio mode
   useEffect(() => {
     if (effectiveRole !== 'master') {
       if (activeTab === 'fechamento' || activeTab === 'entradas') {
-        setActiveTab('balanco');
+        setActiveTab('projecao');
       }
       if (selectedPaymentFilter === 'Boletos e Pix') {
         setSelectedPaymentFilter('Todos');
@@ -2164,14 +2188,48 @@ export default function App() {
 
   const handleConfirmInvoiceAdjustment = (competencia: string, cardName: string) => {
     const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
     setDb((prev) => {
       const existingList = prev.invoiceReconciliationByCycle?.[competencia] || [];
-      const updated = existingList.map((item) =>
-        item.cardName.toLowerCase() === cardName.toLowerCase()
-          ? { ...item, adjustmentConfirmed: true, updatedAt: new Date().toISOString() }
-          : item
+      const exists = existingList.some(
+        (item) => item.cardName.toLowerCase() === cardName.toLowerCase()
       );
-      const detail = `Ajuste/Encargos da fatura ${cardName} (${competencia}) confirmado para fechamento.`;
+      let updated: InvoiceReconciliationRecord[];
+      if (exists) {
+        updated = existingList.map((item) =>
+          item.cardName.toLowerCase() === cardName.toLowerCase()
+            ? { ...item, adjustmentConfirmed: true, updatedAt: nowIso }
+            : item
+        );
+      } else {
+        const cardNetTotal = Number(
+          prev.transactions
+            .filter(
+              (tx) =>
+                tx.competencia === competencia &&
+                (tx.cardName || '').toLowerCase() === cardName.toLowerCase() &&
+                !tx.linkedInvoiceId &&
+                tx.flowClassification !== 'nao_saida' &&
+                !tx.isPartnerAdvance
+            )
+            .reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0)
+            .toFixed(2)
+        );
+        updated = [
+          ...existingList,
+          {
+            competencia,
+            cardName,
+            resumoTotalBRL: cardNetTotal,
+            lancamentosTotalBRL: cardNetTotal,
+            diffBRL: 0,
+            adjustmentLineAdded: false,
+            adjustmentConfirmed: true,
+            updatedAt: nowIso,
+          },
+        ];
+      }
+      const detail = `Fatura ${cardName} (${competencia}) marcada como conferida sem alterar valores líquidos.`;
       return enqueuePendingSync(
         appendAuditLog(
           {
@@ -2182,14 +2240,14 @@ export default function App() {
             },
           },
           actor,
-          'Ajuste de fatura confirmado',
+          'Fatura marcada como conferida',
           detail
         ),
         'closing',
         detail
       );
     });
-    notify(`Conferência da fatura ${cardName} (${competencia}) confirmada.`);
+    notify(`Fatura ${cardName} (${competencia}) marcada como conferida.`);
   };
 
   // Complete atomic Anti-Duplicity Conflict Resolver:
@@ -2986,9 +3044,21 @@ export default function App() {
     updates: BillOrPixEditPayload,
     scope: BillEditScope
   ) => {
-    if (accessStatus.role !== 'master') return;
-    const actor = session?.email || 'master';
-    const result = applyBillOrPixEdit(dbRef.current, tx, updates, scope, actor);
+    const actor = session?.email || 'usuario';
+    const perm = canUserMutateTransaction({
+      tx,
+      currentUserEmail: actor,
+      cycleLocked: isCycleLocked(dbRef.current, tx.competencia),
+      effectiveRole,
+      realRole: accessStatus.role,
+      masterEmail: dbRef.current.masterEmail,
+    });
+    if (!perm.allowed) {
+      notify(perm.reason || 'Sem permissão para editar este lançamento.', 'warning');
+      return;
+    }
+    const effectiveScope: BillEditScope = effectiveRole === 'master' ? scope : 'single';
+    const result = applyBillOrPixEdit(dbRef.current, tx, updates, effectiveScope, actor);
     if (result.blockedCycles.length > 0) {
       const lockedNames = result.blockedCycles.map((c) => formatCompetenciaLong(c)).join(', ');
       notify(
@@ -3459,9 +3529,23 @@ export default function App() {
     updates: CardOrProjectionEditPayload,
     scope: 'single' | 'future'
   ) => {
-    if (accessStatus.role !== 'master') return;
-    const actor = session?.email || 'master';
-    const result = applyCardOrProjectionEdit(dbRef.current, tx, updates, scope, actor);
+    const actor = session?.email || 'usuario';
+    const perm = canUserMutateTransaction({
+      tx,
+      currentUserEmail: actor,
+      cycleLocked: isCycleLocked(dbRef.current, tx.competencia),
+      effectiveRole,
+      realRole: accessStatus.role,
+      masterEmail: dbRef.current.masterEmail,
+    });
+    if (!perm.allowed) {
+      notify(perm.reason || 'Sem permissão para editar este lançamento.', 'warning');
+      return;
+    }
+    const safeScope: 'single' | 'future' = effectiveRole === 'master' ? scope : 'single';
+    const safeUpdates: CardOrProjectionEditPayload =
+      effectiveRole === 'master' ? updates : { ...updates, promoteToPaid: false };
+    const result = applyCardOrProjectionEdit(dbRef.current, tx, safeUpdates, safeScope, actor);
     if (result.blockedCycles.length > 0) {
       const lockedNames = result.blockedCycles.map((c) => formatCompetenciaLong(c)).join(', ');
       notify(
@@ -3536,12 +3620,20 @@ export default function App() {
       return;
     }
     const deletedBy = session?.email || 'usuario';
-    if (accessStatus.role !== 'master') {
-      const owner = (tx.createdBy || '').trim().toLowerCase();
-      if (!owner || owner !== deletedBy.trim().toLowerCase()) {
-        notify('Você só pode excluir lançamentos criados pela sua própria conta.', 'warning');
-        return;
-      }
+    const perm = canUserMutateTransaction({
+      tx,
+      currentUserEmail: deletedBy,
+      cycleLocked: isCycleLocked(dbRef.current, tx.competencia),
+      effectiveRole,
+      realRole: accessStatus.role,
+      masterEmail: dbRef.current.masterEmail,
+    });
+    if (!perm.allowed) {
+      notify(
+        perm.reason || 'Você só pode excluir lançamentos criados por você em ciclos abertos.',
+        'warning'
+      );
+      return;
     }
     void forceServiceWorkerUpdate('delete_transaction');
     const deletedAt = new Date().toISOString();
@@ -4137,9 +4229,10 @@ export default function App() {
   };
 
   // --- Settings Handlers ---
-  const handleAddAuthorizedUser = (name: string, email: string) => {
+  const handleAddAuthorizedUser = (name: string, email: string, role: UserRole = 'secundario') => {
     if (accessStatus.role !== 'master') return;
     const cleanEmail = email.trim().toLowerCase();
+    const resolvedRole = normalizeUserRoleInput(role);
     const nextDb: LocalFinanceDB = {
       ...dbRef.current,
       authorizedUsers: [
@@ -4148,23 +4241,28 @@ export default function App() {
           id: generateId('USR'),
           name: name.trim(),
           email: cleanEmail,
-          role: 'secundario',
+          role: resolvedRole,
           active: true,
           addedAt: new Date().toISOString(),
         },
       ],
     };
     setDb(nextDb);
-    notify(`Acesso Secundário liberado para ${cleanEmail}.`);
+    notify(
+      resolvedRole === 'master'
+        ? `Acesso Master liberado para ${cleanEmail}.`
+        : `Acesso Sócio (Operacional) liberado para ${cleanEmail}.`
+    );
     void pushConfigToSheetsBackground(nextDb);
   };
 
   const handleToggleAuthorizedUserActive = (userId: string) => {
     if (accessStatus.role !== 'master') return;
+    const primaryMaster = (dbRef.current.masterEmail || '').trim().toLowerCase();
     let toggledUserName = '';
     let nextActive = true;
     const nextUsers = dbRef.current.authorizedUsers.map((u) => {
-      if (u.role === 'master' || u.id !== userId) return u;
+      if (u.email.trim().toLowerCase() === primaryMaster || u.id !== userId) return u;
       nextActive = u.active === false;
       toggledUserName = u.name || u.email;
       return { ...u, active: nextActive };
@@ -4186,10 +4284,11 @@ export default function App() {
 
   const handleRemoveAuthorizedUser = (userId: string) => {
     if (accessStatus.role !== 'master') return;
+    const primaryMaster = (dbRef.current.masterEmail || '').trim().toLowerCase();
     const nextDb: LocalFinanceDB = {
       ...dbRef.current,
       authorizedUsers: dbRef.current.authorizedUsers.filter(
-        (u) => u.role === 'master' || u.id !== userId
+        (u) => u.email.trim().toLowerCase() === primaryMaster || u.id !== userId
       ),
     };
     setDb(nextDb);
@@ -4469,6 +4568,25 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
+            {accessStatus.role === 'master' && (
+              <button
+                type="button"
+                onClick={() => setPreviewAsSecundario((prev) => !prev)}
+                className={`min-h-[34px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 mr-0.5 ${
+                  previewAsSecundario
+                    ? 'bg-[#0284C7]/12 dark:bg-[#38BDF8]/15 border-[#0284C7]/40 text-[#0284C7] dark:text-[#38BDF8]'
+                    : 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/35 text-[#0057B8] dark:text-[#60A5FA]'
+                }`}
+                title="Alternar simulador Master ↔ Visão Sócio"
+              >
+                {previewAsSecundario ? (
+                  <UserCheck className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Shield className="w-3 h-3 shrink-0" />
+                )}
+                <span>{previewAsSecundario ? 'Visão Sócio' : 'Master'}</span>
+              </button>
+            )}
             <PWAInstallButton
               variant="header-mobile"
               onInstalled={() => notify('App InHouse instalado com sucesso!')}
@@ -4566,23 +4684,36 @@ export default function App() {
               onInstalled={() => notify('App InHouse instalado com sucesso!')}
             />
             {accessStatus.role === 'master' && (
-              <button
-                type="button"
-                onClick={() => setPreviewAsSecundario((prev) => !prev)}
-                className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                  previewAsSecundario
-                    ? 'bg-[#0284C7]/12 dark:bg-[#38BDF8]/15 border-[#0284C7]/40 dark:border-[#38BDF8]/40 text-[#0284C7] dark:text-[#38BDF8]'
-                    : 'bg-[#0057B8]/10 dark:bg-[#3B82F6]/15 border-[#0057B8]/35 dark:border-[#3B82F6]/35 text-[#0057B8] dark:text-[#3B82F6]'
-                }`}
-                title="Alternar entre visão Master e visão Usuário (Evandro)"
+              <div
+                className="inline-flex items-center rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0B0F17] p-0.5 shrink-0"
+                role="group"
+                aria-label="Simulador de perfil Master e Visão Sócio"
               >
-                {previewAsSecundario ? (
-                  <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                ) : (
+                <button
+                  type="button"
+                  onClick={() => setPreviewAsSecundario(false)}
+                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    !previewAsSecundario
+                      ? 'bg-[#0057B8] dark:bg-[#3B82F6] text-white shadow-xs'
+                      : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                  }`}
+                >
                   <Shield className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>{previewAsSecundario ? 'Usuário' : 'Master'}</span>
-              </button>
+                  <span>Master</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAsSecundario(true)}
+                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    previewAsSecundario
+                      ? 'bg-[#0284C7] dark:bg-[#38BDF8] text-white dark:text-[#0B0F17] shadow-xs'
+                      : 'text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>Visão Sócio</span>
+                </button>
+              </div>
             )}
 
             {effectiveRole === 'master' ? (
@@ -4696,16 +4827,20 @@ export default function App() {
           isCompactMode ? 'pt-16 pb-32' : 'pt-16 md:pt-20 pb-32 md:pb-14'
         }`}
       >
-        {/* Subtle Banner when Master is actively previewing Usuário (Evandro) mode */}
+        {/* Discreet Banner when Master is actively simulating Visão Sócio */}
         {accessStatus.role === 'master' && previewAsSecundario && (
-          <div className="print:hidden mb-4 px-3.5 py-2.5 rounded-xl bg-[#0284C7]/10 dark:bg-[#38BDF8]/12 border border-[#0284C7]/25 dark:border-[#38BDF8]/25 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-[#0284C7] dark:text-[#38BDF8]">
-              Visualizando como Usuário / Evandro (apenas Teto de Reposição e lançamentos operacionais)
+          <div className="print:hidden mb-4 px-3.5 py-2.5 rounded-xl bg-[#0284C7]/10 dark:bg-[#38BDF8]/12 border border-[#0284C7]/30 dark:border-[#38BDF8]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-[#0369A1] dark:text-[#38BDF8] inline-flex items-center gap-1.5">
+              <UserCheck className="w-4 h-4 shrink-0" />
+              <span>
+                Modo Simulação: Visão Sócio — exibindo exatamente a experiência operacional (sem
+                telas administrativas, auditoria ou divisão fina).
+              </span>
             </span>
             <button
               type="button"
               onClick={() => setPreviewAsSecundario(false)}
-              className="min-h-[34px] px-2.5 rounded-lg font-bold text-[#0057B8] dark:text-[#3B82F6] hover:underline shrink-0"
+              className="min-h-[34px] px-3 rounded-lg bg-[#0057B8] dark:bg-[#3B82F6] text-white font-bold hover:opacity-95 shrink-0"
             >
               Voltar para Master
             </button>
@@ -4838,6 +4973,23 @@ export default function App() {
           </div>
         )}
 
+        {/* Aba Projeção & Gráficos (Home padrão do Sócio + Aba dedicada no Master) */}
+        {activeTab === 'projecao' && (
+          <ProjecaoGraficosTab
+            db={db}
+            effectiveRole={effectiveRole}
+            realRole={accessStatus.role}
+            currentUserEmail={session.email}
+            currentUserName={session.displayName || session.email}
+            selectedCompetencia={selectedCompetencia}
+            onChangeCompetencia={setSelectedCompetencia}
+            theme={theme}
+            hideValues={hideValues}
+            onNavigateTab={setActiveTab}
+            onNotify={notify}
+          />
+        )}
+
         {/* Aba 1 — Balanço (Master) / Teto de Compras (Evandro) */}
         {activeTab === 'balanco' && (
           <FluxoCaixaTab
@@ -4882,6 +5034,7 @@ export default function App() {
             selectedCompetencia={selectedCompetencia}
             onChangeCompetencia={setSelectedCompetencia}
             hideValues={hideValues}
+            isOnline={isOnline}
             onRequestAddTransactions={handleRequestAddTransactions}
             onNavigateTab={setActiveTab}
             onNotify={notify}
@@ -4934,9 +5087,7 @@ export default function App() {
             onRequestAddTransactions={handleRequestAddTransactions}
             onToggleChecked={handleToggleChecked}
             onEditBillTransaction={handleEditBillOrPix}
-            onEditCardTransaction={
-              effectiveRole === 'master' ? handleEditCardOrProjection : undefined
-            }
+            onEditCardTransaction={handleEditCardOrProjection}
             onReconcileInvoice={effectiveRole === 'master' ? handleReconcileInvoice : undefined}
             onDeleteTransaction={handleDeleteTransaction}
             onBulkMarkPaid={handleBulkMarkBillsPaid}
@@ -4964,6 +5115,9 @@ export default function App() {
               setInvoiceConferenceCard(cardName || null);
               setInvoiceConferenceOpen(true);
             }}
+            onConfirmInvoiceAdjustment={
+              effectiveRole === 'master' ? handleConfirmInvoiceAdjustment : undefined
+            }
             focusDueAlertsSignal={dueAlertsFilterSignal}
             onUpdateEvandroStatus={
               effectiveRole === 'master' ? handleUpdateEvandroConferenceStatus : undefined
@@ -5172,7 +5326,12 @@ export default function App() {
 
       {/* Floating "+" Quick Action FAB — Hidden on mobile inside Saídas/Extrato so it never covers values or buttons */}
       <QuickActionFab
-        visible={activeTab === 'balanco' || activeTab === 'compras_custos' || activeTab === 'extrato'}
+        visible={
+          activeTab === 'projecao' ||
+          activeTab === 'balanco' ||
+          activeTab === 'compras_custos' ||
+          activeTab === 'extrato'
+        }
         hideOnMobile={activeTab === 'compras_custos' || activeTab === 'extrato'}
         disabled={isCycleLocked(db, selectedCompetencia)}
         effectiveRole={effectiveRole}
@@ -5201,7 +5360,7 @@ export default function App() {
         onNotify={notify}
       />
 
-      {/* FIXED Mobile Bottom Bar — 5 symmetrical tabs (Master: Balanço | Entradas | Saídas | Extrato | Fechar; Usuário: Teto | Saídas | Extrato) */}
+      {/* FIXED Mobile Bottom Bar — Master: Projeção | Balanço | Saídas | Extrato | Fechar; Sócio: Projeção | Rápido | Saídas | Extrato */}
       <nav
         aria-label="Navegação inferior"
         className={`print:hidden ${
@@ -5209,38 +5368,53 @@ export default function App() {
         } fixed bottom-0 inset-x-0 z-50 bg-white dark:bg-[#141B29] border-t border-[#E2E8F0] dark:border-[#243044] pb-[env(safe-area-inset-bottom)]`}
       >
         <div
-          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-3'} h-[64px] ${
+          className={`grid ${effectiveRole === 'master' ? 'grid-cols-5' : 'grid-cols-4'} h-[64px] ${
             isCompactMode ? 'max-w-md' : 'max-w-xl'
           } mx-auto px-1`}
         >
           <button
             type="button"
-            onClick={() => setActiveTab('balanco')}
+            onClick={() => setActiveTab('projecao')}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === 'balanco'
+              activeTab === 'projecao'
                 ? 'text-[#0057B8] dark:text-[#3B82F6]'
                 : 'text-[#475569] dark:text-[#94A3B8]'
             }`}
           >
-            <Wallet className="w-5 h-5" />
+            <BarChart3 className="w-5 h-5" />
             <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              {effectiveRole === 'master' ? 'Balanço' : 'Teto'}
+              Projeção
             </span>
           </button>
 
-          {effectiveRole === 'master' && (
+          {effectiveRole === 'master' ? (
             <button
               type="button"
-              onClick={() => setActiveTab('entradas')}
+              onClick={() => setActiveTab('balanco')}
               className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                activeTab === 'entradas'
+                activeTab === 'balanco'
                   ? 'text-[#0057B8] dark:text-[#3B82F6]'
                   : 'text-[#475569] dark:text-[#94A3B8]'
               }`}
             >
-              <ArrowDownLeft className="w-5 h-5" />
+              <Wallet className="w-5 h-5" />
               <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-                Entradas
+                Balanço
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setActiveTab('lancamento_rapido')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeTab === 'lancamento_rapido'
+                  ? 'text-[#0057B8] dark:text-[#3B82F6]'
+                  : 'text-[#475569] dark:text-[#94A3B8]'
+              }`}
+            >
+              <Zap className="w-5 h-5" />
+              <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+                Rápido
               </span>
             </button>
           )}

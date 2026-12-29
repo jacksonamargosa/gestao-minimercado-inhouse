@@ -133,6 +133,7 @@ interface ComprasCustosTabProps {
   onOpenAuditDrawer?: () => void;
   onOpenProjectionInFechamento?: () => void;
   onOpenInvoiceConference?: (cardName?: string) => void;
+  onConfirmInvoiceAdjustment?: (competencia: string, cardName: string) => void;
   focusDueAlertsSignal?: number;
   onUpdateEvandroStatus?: (
     tx: FinanceTransaction,
@@ -236,6 +237,7 @@ export function ComprasCustosTab({
   onOpenAuditDrawer,
   onOpenProjectionInFechamento,
   onOpenInvoiceConference,
+  onConfirmInvoiceAdjustment,
   focusDueAlertsSignal = 0,
   onUpdateEvandroStatus,
   onRegisterEvandroPixSettlement,
@@ -895,6 +897,7 @@ export function ComprasCustosTab({
         hideValues={hideValues}
         isMaster={isMaster}
         onOpenInvoiceConference={onOpenInvoiceConference}
+        onConfirmInvoiceAdjustment={onConfirmInvoiceAdjustment}
       />
 
       {/* 3. Gráfico único "Total a Pagar no Ciclo" (Cartões + Recorrentes + Avulsos / Pix) */}

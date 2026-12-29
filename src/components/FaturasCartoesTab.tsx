@@ -100,6 +100,10 @@ import {
   parseAmountSearchQuery,
   type AmountMatchMode,
 } from '../utils/amountSearch';
+import {
+  canUserMutateTransaction,
+  getTransactionOriginDisplayBadge,
+} from '../utils/rolePermissions';
 
 type DynamicLaunchTypeKey =
   | 'cartao'
@@ -4526,12 +4530,18 @@ export function FaturasCartoesTab({
                   !isCardTx && tx.purchaseDate && tx.dueDate && tx.purchaseDate !== tx.dueDate
                 );
                 const isRowSelected = selectedIds.has(tx.id);
-                const canDeleteTx =
-                  !cycleLocked &&
-                  (isMaster ||
-                    (typeof tx.createdBy === 'string' &&
-                      tx.createdBy.trim().toLowerCase() ===
-                        currentUserEmail.trim().toLowerCase()));
+                const mutationGuard = canUserMutateTransaction({
+                  tx,
+                  currentUserEmail,
+                  cycleLocked,
+                  effectiveRole,
+                  masterEmail: db.masterEmail,
+                });
+                const canDeleteTx = mutationGuard.allowed;
+                const canEditTx =
+                  mutationGuard.allowed &&
+                  (isCardTx ? Boolean(onEditCardTransaction) : Boolean(onOpenBillForEdit));
+                const captureOriginBadge = getTransactionOriginDisplayBadge(tx);
 
                 return (
                   <div
@@ -4629,6 +4639,20 @@ export function FaturasCartoesTab({
                           >
                             {originBadge}
                           </span>
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                              captureOriginBadge === 'Voz'
+                                ? 'bg-[#E0F2FE] dark:bg-[#0284C7]/20 text-[#0369A1] dark:text-[#7DD3FC]'
+                                : captureOriginBadge === 'Foto'
+                                  ? 'bg-[#F3E8FF] dark:bg-[#7C3AED]/20 text-[#6D28D9] dark:text-[#C4B5FD]'
+                                  : captureOriginBadge === 'Importado'
+                                    ? 'bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]'
+                                    : 'bg-[#F8FAFC] dark:bg-[#0F172A] border border-[#E2E8F0] dark:border-[#334155] text-[#475569] dark:text-[#94A3B8]'
+                            }`}
+                            title={`Origem do registro: ${captureOriginBadge}`}
+                          >
+                            {captureOriginBadge}
+                          </span>
                           {dueTier && dueTier.isDueSoonOrOverdue && (
                             <span
                               className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
@@ -4700,7 +4724,7 @@ export function FaturasCartoesTab({
                                 : 'Em aberto'}
                         </p>
                       </div>
-                      {isMaster && !cycleLocked && (isCardTx ? Boolean(onEditCardTransaction) : Boolean(onOpenBillForEdit)) && (
+                      {canEditTx && (
                         <button
                           type="button"
                           onClick={() => {

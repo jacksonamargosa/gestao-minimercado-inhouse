@@ -116,7 +116,7 @@ interface SettingsModalProps {
   onTrashDuplicate: (txId: string) => void;
   onOverwriteFromSheets: () => void;
   onResetLocalCache: () => void;
-  onAddAuthorizedUser: (name: string, email: string) => void;
+  onAddAuthorizedUser: (name: string, email: string, role?: UserRole) => void;
   onToggleAuthorizedUserActive: (userId: string) => void;
   onRemoveAuthorizedUser: (userId: string) => void;
   onRestoreTrashItem: (trashId: string) => void;
@@ -150,7 +150,7 @@ function triggerFileDownload(filename: string, content: string, mime: string) {
 
 const ROLE_LABEL: Record<UserRole, string> = {
   master: 'Master (Administrador)',
-  secundario: 'Usuário (Operacional / Evandro)',
+  secundario: 'Sócio (Operacional)',
 };
 
 export function SettingsModal({
@@ -232,6 +232,7 @@ export function SettingsModal({
   // Authorized Users state
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('secundario');
   const [userError, setUserError] = useState<string | null>(null);
 
   // Master Card CRUD state
@@ -290,9 +291,10 @@ export function SettingsModal({
       setUserError('Este e-mail já está autorizado.');
       return;
     }
-    onAddAuthorizedUser(cleanName, cleanEmail);
+    onAddAuthorizedUser(cleanName, cleanEmail, newUserRole);
     setNewUserName('');
     setNewUserEmail('');
+    setNewUserRole('secundario');
   };
 
   const resetCardForm = () => {
@@ -999,6 +1001,8 @@ export function SettingsModal({
               <ul className="divide-y divide-[#E2E8F0] dark:divide-[#243044] border border-[#E2E8F0] dark:border-[#243044] rounded-xl overflow-hidden">
                 {db.authorizedUsers.map((u) => {
                   const isActive = u.active !== false;
+                  const isPrimaryMaster =
+                    u.email.trim().toLowerCase() === db.masterEmail.trim().toLowerCase();
                   return (
                     <li
                       key={u.id}
@@ -1015,7 +1019,7 @@ export function SettingsModal({
                           >
                             {u.name}
                           </p>
-                          {u.role !== 'master' && !isActive && (
+                          {!isPrimaryMaster && !isActive && (
                             <span className="text-[11px] font-semibold text-[#B91C1C] dark:text-[#EF4444]">
                               Inativo
                             </span>
@@ -1025,19 +1029,25 @@ export function SettingsModal({
                           {u.email}
                         </p>
                       </div>
-                      {u.role === 'master' ? (
+                      {isPrimaryMaster ? (
                         <span className="text-xs font-semibold text-[#0057B8] dark:text-[#3B82F6] shrink-0">
-                          Master
+                          Master (Principal)
                         </span>
                       ) : (
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] mr-1">
-                            Secundário
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md mr-0.5 ${
+                              u.role === 'master'
+                                ? 'bg-[#0057B8]/12 dark:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#93C5FD]'
+                                : 'bg-[#0284C7]/12 dark:bg-[#38BDF8]/15 text-[#0284C7] dark:text-[#38BDF8]'
+                            }`}
+                          >
+                            {u.role === 'master' ? 'Master' : 'Sócio'}
                           </span>
                           <button
                             type="button"
                             onClick={() => onToggleAuthorizedUserActive(u.id)}
-                            className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition-colors ${
+                            className={`min-h-[40px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 transition-colors ${
                               isActive
                                 ? 'border-[#B45309]/40 dark:border-[#F59E0B]/40 text-[#B45309] dark:text-[#F59E0B] hover:bg-[#B45309]/10'
                                 : 'border-[#047857]/40 dark:border-[#10B981]/40 text-[#047857] dark:text-[#10B981] hover:bg-[#047857]/10'
@@ -1059,7 +1069,7 @@ export function SettingsModal({
                           <button
                             type="button"
                             onClick={() => onRemoveAuthorizedUser(u.id)}
-                            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#B91C1C] dark:text-[#EF4444] hover:bg-[#B91C1C]/10"
                             aria-label={`Remover acesso de ${u.email}`}
                             title="Remover usuário"
                           >
@@ -1077,7 +1087,7 @@ export function SettingsModal({
               )}
 
               <form onSubmit={handleAddUser} className="space-y-2.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <input
                     type="text"
                     required
@@ -1094,13 +1104,24 @@ export function SettingsModal({
                     onChange={(e) => setNewUserEmail(e.target.value)}
                     className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] text-base sm:text-sm text-[#0F172A] dark:text-[#F8FAFC]"
                   />
+                  <select
+                    value={newUserRole}
+                    onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                    aria-label="Papel do usuário"
+                    className="w-full px-3 py-2.5 min-h-[44px] rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F4F6F8] dark:bg-[#0B0F17] text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    <option value="secundario">Sócio (Operacional)</option>
+                    <option value="master">Master (Administrador)</option>
+                  </select>
                 </div>
                 <button
                   type="submit"
                   className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] text-white text-sm font-semibold transition-colors"
                 >
                   <UserPlus className="w-4 h-4" />
-                  <span>Liberar Gmail (Perfil Secundário)</span>
+                  <span>
+                    Autorizar E-mail ({newUserRole === 'master' ? 'Master' : 'Sócio / Operacional'})
+                  </span>
                 </button>
               </form>
             </section>

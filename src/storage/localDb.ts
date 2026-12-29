@@ -427,7 +427,10 @@ export const DEFAULT_MONTHLY_PAYMENT_TEMPLATES: MonthlyPaymentTemplateItem[] = [
 ];
 
 function normalizeRole(raw: unknown): UserRole {
-  return raw === 'master' ? 'master' : 'secundario';
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase();
+  return s === 'master' || s === 'admin' ? 'master' : 'secundario';
 }
 
 export function createInitialDB(): LocalFinanceDB {

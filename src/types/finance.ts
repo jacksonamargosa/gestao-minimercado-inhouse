@@ -241,6 +241,7 @@ export interface DuplicateConflictPair {
 }
 
 export type MainTab =
+  | 'projecao'
   | 'balanco'
   | 'lancamento_rapido'
   | 'entradas'

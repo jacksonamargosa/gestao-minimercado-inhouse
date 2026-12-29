@@ -1,18 +1,23 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Camera,
   CheckCircle2,
   ClipboardPaste,
+  CloudOff,
   CreditCard,
   FileSpreadsheet,
+  Loader2,
   Lock,
   Mic,
   MicOff,
   PenLine,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Store,
+  Trash2,
   Upload,
   Wallet,
   Zap,
@@ -38,6 +43,7 @@ import {
   isCycleLocked,
 } from '../storage/localDb';
 import {
+  addMonthsToCompetencia,
   formatCompetenciaLong,
   formatCompetenciaShort,
   formatISOToBR,
@@ -55,12 +61,14 @@ import {
   parseVoiceQuickEntry,
   QUICK_PAYMENT_OPTIONS,
   recognizeWholesaleMerchant,
+  RECURRING_PURCHASE_SHORTCUTS,
   WHOLESALE_SHORTCUTS,
   type QuickEntryDraft,
   type QuickEntryMode,
   type QuickPaymentOption,
   type RecognitionConfidence,
 } from '../utils/quickEntryEngine';
+import { getTransactionOriginDisplayBadge } from '../utils/rolePermissions';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -86,6 +94,46 @@ interface SpeechRecognitionLike extends EventTarget {
   stop: () => void;
 }
 
+interface OfflineQuickDraftItem {
+  id: string;
+  createdAt: string;
+  description: string;
+  totalAmount: number;
+  competencia: string;
+  transactions: FinanceTransaction[];
+  successMessage: string;
+}
+
+const OFFLINE_DRAFTS_STORAGE_KEY = 'inhouse_offline_quick_drafts_v1';
+
+function readOfflineQuickDrafts(): OfflineQuickDraftItem[] {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_DRAFTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as OfflineQuickDraftItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineQuickDrafts(items: OfflineQuickDraftItem[]): void {
+  try {
+    window.localStorage.setItem(OFFLINE_DRAFTS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function isoDayDistance(a: string, b: string): number {
+  const ma = /^(\d{4})-(\d{2})-(\d{2})$/.exec(a || '');
+  const mb = /^(\d{4})-(\d{2})-(\d{2})$/.exec(b || '');
+  if (!ma || !mb) return 999;
+  const ta = Date.UTC(Number(ma[1]), Number(ma[2]) - 1, Number(ma[3]));
+  const tb = Date.UTC(Number(mb[1]), Number(mb[2]) - 1, Number(mb[3]));
+  return Math.abs(Math.round((ta - tb) / 86400000));
+}
+
 interface LancamentoRapidoTabProps {
   db: LocalFinanceDB;
   effectiveRole: UserRole;
@@ -93,6 +141,7 @@ interface LancamentoRapidoTabProps {
   selectedCompetencia: string;
   onChangeCompetencia: (comp: string) => void;
   hideValues: boolean;
+  isOnline?: boolean;
   onRequestAddTransactions: (
     txs: FinanceTransaction[],
     recurringRule?: RecurringExpenseRule,
@@ -147,24 +196,6 @@ const INPUT_MODES: Array<{
   },
 ];
 
-function getOrigemBadgeLabel(origem?: LancamentoOrigem): string {
-  switch (origem) {
-    case 'voz':
-      return 'Voz';
-    case 'sms':
-      return 'SMS';
-    case 'foto':
-      return 'Foto';
-    case 'planilha':
-      return 'Planilha';
-    case 'operador_evandro':
-      return 'Evandro';
-    case 'importado_fatura':
-      return 'Fatura';
-    default:
-      return 'Manual';
-  }
-}
 
 function getConfidenceStyle(confidence: RecognitionConfidence): {
   label: string;
@@ -196,11 +227,19 @@ export function LancamentoRapidoTab({
   effectiveRole,
   currentUserEmail,
   selectedCompetencia,
+  onChangeCompetencia,
   hideValues,
+  isOnline: isOnlineProp,
   onRequestAddTransactions,
   onNavigateTab,
   onNotify,
 }: LancamentoRapidoTabProps) {
+  const isOnline =
+    typeof isOnlineProp === 'boolean'
+      ? isOnlineProp
+      : typeof navigator !== 'undefined'
+        ? navigator.onLine
+        : true;
   const isMaster = effectiveRole === 'master';
   const activeCards = useMemo(() => getActiveCards(db), [db]);
   const categories = useMemo(() => getCategories(db), [db]);
@@ -208,6 +247,14 @@ export function LancamentoRapidoTab({
     () => isCycleLocked(db, selectedCompetencia),
     [db, selectedCompetencia]
   );
+  const nextOpenCompetencia = useMemo(() => {
+    for (let i = 0; i <= 24; i += 1) {
+      const candidate = addMonthsToCompetencia(selectedCompetencia, i);
+      if (!isCycleLocked(db, candidate)) return candidate;
+    }
+    return addMonthsToCompetencia(selectedCompetencia, 1);
+  }, [db, selectedCompetencia]);
+
   const evandroSummary = useMemo(
     () => computeEvandroAccountSummary(db, selectedCompetencia),
     [db, selectedCompetencia]
@@ -238,7 +285,7 @@ export function LancamentoRapidoTab({
   const [pixReembolsoInput, setPixReembolsoInput] = useState('');
   const [pixProLaboreInput, setPixProLaboreInput] = useState('');
 
-  // Anti-shock explicit confirmation state
+  // Mandatory 3-essential-fields visual confirmation state
   const [antiShockConfirmed, setAntiShockConfirmed] = useState(false);
 
   // Voice mode state
@@ -249,10 +296,18 @@ export function LancamentoRapidoTab({
   // SMS mode state
   const [smsRawText, setSmsRawText] = useState('');
 
-  // Photo / receipt mode state
+  // Photo / receipt mode state (with optional client-side OCR via tesseract.js)
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
   const [photoFileName, setPhotoFileName] = useState('');
+  const [photoFileObj, setPhotoFileObj] = useState<File | null>(null);
   const [receiptRawText, setReceiptRawText] = useState('');
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState(0);
+
+  // Offline drafts queue (localStorage)
+  const [offlineDrafts, setOfflineDrafts] = useState<OfflineQuickDraftItem[]>(() =>
+    readOfflineQuickDrafts()
+  );
 
   // Spreadsheet batch mode state
   const [sheetPasteText, setSheetPasteText] = useState('');
@@ -367,13 +422,96 @@ export function LancamentoRapidoTab({
     [db, projectionPreview.firstCompetencia]
   );
 
-  // Anti-shock rule: require explicit confirmation when confidence < alta OR installments > 1
+  // Auto-flush offline drafts when connection returns
+  const flushOfflineDrafts = (manualTrigger = false) => {
+    const current = readOfflineQuickDrafts();
+    if (current.length === 0) return;
+    const readyTxs: FinanceTransaction[] = [];
+    const remaining: OfflineQuickDraftItem[] = [];
+
+    for (const draft of current) {
+      const allowed = draft.transactions.filter((tx) => !isCycleLocked(db, tx.competencia));
+      if (allowed.length > 0) {
+        readyTxs.push(...allowed);
+      } else {
+        remaining.push(draft);
+      }
+    }
+
+    if (readyTxs.length > 0) {
+      writeOfflineQuickDrafts(remaining);
+      setOfflineDrafts(remaining);
+      onRequestAddTransactions(
+        readyTxs,
+        undefined,
+        `${readyTxs.length} rascunho(s) offline sincronizado(s) automaticamente.`
+      );
+    } else if (manualTrigger && remaining.length > 0) {
+      onNotify(
+        'Os rascunhos pendentes apontam para ciclos Travados. Selecione um ciclo aberto.',
+        'warning'
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (isOnline && offlineDrafts.length > 0) {
+      flushOfflineDrafts(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnline]);
+
+  const handleRemoveOfflineDraft = (draftId: string) => {
+    const next = offlineDrafts.filter((d) => d.id !== draftId);
+    writeOfflineQuickDrafts(next);
+    setOfflineDrafts(next);
+    onNotify('Rascunho offline removido.');
+  };
+
+  const handleJumpToNextOpenCycle = () => {
+    onChangeCompetencia(nextOpenCompetencia);
+    const today = getTodayISO();
+    setPurchaseDate(
+      today.startsWith(nextOpenCompetencia) ? today : `${nextOpenCompetencia}-05`
+    );
+    onNotify(`Ciclo alterado para ${formatCompetenciaShort(nextOpenCompetencia)} (Aberto).`);
+  };
+
+  // Discreet live check for similar entries (same cycle, similar amount ±R$ 0,50 & date ±2d)
+  const similarCycleDuplicates = useMemo(() => {
+    if (isEvandroSettlementMode || parsedAmount <= 0) return [];
+    const targetComp = projectionPreview.firstCompetencia || selectedCompetencia;
+    const expectedParcelAmount =
+      projectionPreview.rows[0]?.amount && projectionPreview.rows[0].amount > 0
+        ? projectionPreview.rows[0].amount
+        : parsedAmount;
+
+    return getEffectiveTransactionsForCompetencia(db, targetComp)
+      .filter((tx) => {
+        if (tx.flowClassification === 'nao_saida' || tx.isPartnerAdvance) return false;
+        const amountDiffParcel = Math.abs(Math.abs(tx.amount) - expectedParcelAmount);
+        const amountDiffTotal = Math.abs(Math.abs(tx.amount) - parsedAmount);
+        const closeAmount = amountDiffParcel <= 0.5 || amountDiffTotal <= 0.5;
+        if (!closeAmount) return false;
+        const dayDiff = isoDayDistance(tx.purchaseDate, purchaseDate);
+        return dayDiff <= 2;
+      })
+      .slice(0, 3);
+  }, [
+    db,
+    isEvandroSettlementMode,
+    parsedAmount,
+    projectionPreview.firstCompetencia,
+    projectionPreview.rows,
+    purchaseDate,
+    selectedCompetencia,
+  ]);
+
+  // Mandatory visual confirmation of the 3 essential fields (Estabelecimento, Valor, Data)
   const needsAntiShockConfirmation = useMemo(() => {
     if (isEvandroSettlementMode) return false;
-    const isParceled = isCardPayment && totalInstallments > 1;
-    const lowConfidence = recognition.confidence !== 'alta';
-    return isParceled || lowConfidence;
-  }, [isEvandroSettlementMode, isCardPayment, totalInstallments, recognition.confidence]);
+    return description.trim().length > 0 && parsedAmount > 0;
+  }, [isEvandroSettlementMode, description, parsedAmount]);
 
   // Reset confirmation whenever key values change
   useEffect(() => {
@@ -404,7 +542,9 @@ export function LancamentoRapidoTab({
   };
 
   const handleWholesaleChipClick = (shortcutId: string) => {
-    const found = WHOLESALE_SHORTCUTS.find((s) => s.id === shortcutId);
+    const found =
+      WHOLESALE_SHORTCUTS.find((s) => s.id === shortcutId) ||
+      RECURRING_PURCHASE_SHORTCUTS.find((s) => s.id === shortcutId);
     if (!found) return;
     setDescription(found.canonicalSupplier);
     setCategory(found.defaultCategory);
@@ -531,6 +671,53 @@ export function LancamentoRapidoTab({
     );
   };
 
+  const runLocalReceiptOcr = async (file: File) => {
+    setOcrLoading(true);
+    setOcrProgress(10);
+    try {
+      const tesseractMod = await import('tesseract.js');
+      const recognizeFn =
+        tesseractMod.recognize ||
+        (tesseractMod.default as { recognize?: typeof tesseractMod.recognize } | undefined)?.recognize;
+      if (!recognizeFn) {
+        throw new Error('OCR indisponível neste navegador.');
+      }
+      const res = await recognizeFn(file, 'por', {
+        logger: (m: { status?: string; progress?: number }) => {
+          if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+            setOcrProgress(Math.max(15, Math.min(98, Math.round(m.progress * 100))));
+          }
+        },
+      });
+      const extractedText = (res?.data?.text || '').trim();
+      if (!extractedText) {
+        onNotify(
+          'Não foi possível ler o texto da foto. Preencha estabelecimento, valor e data manualmente.',
+          'warning'
+        );
+        return;
+      }
+      setReceiptRawText(extractedText);
+      const parsed = parseReceiptTextQuickEntry(
+        extractedText,
+        file.name,
+        isMaster ? paymentChannel : 'Cartão Evandro'
+      );
+      applyDraftToForm(parsed);
+      onNotify(
+        `Leitura da nota concluída: ${parsed.description}${parsed.amount ? ` · ${formatMoney(parsed.amount, hideValues)}` : ''}. Confira os 3 campos essenciais antes de salvar.`
+      );
+    } catch {
+      onNotify(
+        'Leitura automática não conseguiu extrair a nota. Edite estabelecimento, valor e data manualmente.',
+        'warning'
+      );
+    } finally {
+      setOcrLoading(false);
+      setOcrProgress(0);
+    }
+  };
+
   const handlePhotoUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -538,13 +725,16 @@ export function LancamentoRapidoTab({
     const url = URL.createObjectURL(file);
     setPhotoPreviewUrl(url);
     setPhotoFileName(file.name);
+    setPhotoFileObj(file);
     const parsed = parseReceiptTextQuickEntry(
       receiptRawText,
       file.name,
       isMaster ? paymentChannel : 'Cartão Evandro'
     );
     applyDraftToForm(parsed);
-    onNotify(`Foto "${file.name}" carregada. Confira ou cole o texto do cupom e confirme.`);
+    onNotify(
+      `Foto "${file.name}" carregada. Toque em "Ler nota automaticamente" ou ajuste os campos manualmente.`
+    );
   };
 
   const handleInterpretReceiptText = () => {
@@ -780,15 +970,15 @@ export function LancamentoRapidoTab({
     }
     if (needsAntiShockConfirmation && !antiShockConfirmed) {
       onNotify(
-        'Confirme Valor Total, Data da compra e Parcelas (N) no quadro de verificação anti-choque antes de salvar.',
+        'Confirme Estabelecimento, Valor e Data no quadro de conferência antes de salvar.',
         'warning'
       );
       return;
     }
 
-    const resolvedOrigem: LancamentoOrigem = !isMaster
-      ? 'operador_evandro'
-      : mode === 'voz'
+    // Preserve voz / foto / sms / planilha origins even for Sócio entries!
+    const resolvedOrigem: LancamentoOrigem =
+      mode === 'voz'
         ? 'voz'
         : mode === 'foto'
           ? 'foto'
@@ -796,7 +986,9 @@ export function LancamentoRapidoTab({
             ? 'sms'
             : mode === 'planilha'
               ? 'planilha'
-              : 'manual';
+              : !isMaster
+                ? 'operador_evandro'
+                : 'manual';
 
     const resolvedEvandroNatureza: EvandroNatureza | undefined =
       paymentChannel === 'Cartão Evandro'
@@ -812,6 +1004,34 @@ export function LancamentoRapidoTab({
       : paymentChannel === 'Cartão Evandro' && resolvedEvandroNatureza === 'custo_operacional_evandro'
         ? 'aprovado_pix'
         : undefined;
+
+    const dispatchOrQueueOffline = (
+      txsToSave: FinanceTransaction[],
+      successMsg: string,
+      compLabel: string,
+      totalAmt: number
+    ) => {
+      if (!isOnline) {
+        const draftItem: OfflineQuickDraftItem = {
+          id: `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          createdAt: new Date().toISOString(),
+          description: cleanDesc,
+          totalAmount: totalAmt,
+          competencia: compLabel,
+          transactions: txsToSave,
+          successMessage: successMsg,
+        };
+        const next = [draftItem, ...offlineDrafts];
+        writeOfflineQuickDrafts(next);
+        setOfflineDrafts(next);
+        onNotify(
+          `Sem internet: salvo como rascunho offline (${formatMoney(totalAmt, hideValues)}). Será sincronizado automaticamente ao reconectar.`,
+          'warning'
+        );
+        return;
+      }
+      onRequestAddTransactions(txsToSave, undefined, successMsg);
+    };
 
     if (!isCardPayment) {
       const targetComp = purchaseDate.slice(0, 7);
@@ -859,12 +1079,13 @@ export function LancamentoRapidoTab({
         }),
       }));
 
-      onRequestAddTransactions(
+      dispatchOrQueueOffline(
         enriched,
-        undefined,
         resolvedEvandroNatureza === 'pro_labore_evandro'
           ? `Pró-labore Evandro (${formatMoney(parsedAmount, hideValues)}) registrado em Distribuição (fora do custo operacional e do Teto).`
-          : `Lançamento Pix (${formatMoney(parsedAmount, hideValues)}) salvo com sucesso.`
+          : `Lançamento Pix (${formatMoney(parsedAmount, hideValues)}) salvo com sucesso.`,
+        targetComp,
+        parsedAmount
       );
     } else {
       const created = createCardPurchaseTransactions({
@@ -902,12 +1123,13 @@ export function LancamentoRapidoTab({
         return;
       }
 
-      onRequestAddTransactions(
+      dispatchOrQueueOffline(
         allowed,
-        undefined,
         !isMaster
           ? `Lançado no Cartão Evandro (${formatMoney(projectionPreview.totalAmount, hideValues)}) como "Pendente conferência" para validação do Master.`
-          : `${allowed.length} parcela(s) registrada(s) em ${paymentChannel} (${formatMoney(projectionPreview.totalAmount, hideValues)})${blockedFuture.length > 0 ? ` · ${blockedFuture.length} parcela(s) em ciclo travado ignorada(s)` : ''}.`
+          : `${allowed.length} parcela(s) registrada(s) em ${paymentChannel} (${formatMoney(projectionPreview.totalAmount, hideValues)})${blockedFuture.length > 0 ? ` · ${blockedFuture.length} parcela(s) em ciclo travado ignorada(s)` : ''}.`,
+        projectionPreview.firstCompetencia,
+        projectionPreview.totalAmount
       );
     }
 
@@ -922,6 +1144,7 @@ export function LancamentoRapidoTab({
     setSmsRawText('');
     setReceiptRawText('');
     setPhotoFileName('');
+    setPhotoFileObj(null);
     if (photoPreviewUrl) {
       URL.revokeObjectURL(photoPreviewUrl);
       setPhotoPreviewUrl(null);
@@ -1024,15 +1247,94 @@ export function LancamentoRapidoTab({
         </div>
       </section>
 
-      {cycleLocked && (
-        <div className="rounded-xl bg-[#FEE2E2] dark:bg-[#EF4444]/15 border border-[#DC2626]/35 px-4 py-3 flex items-center gap-3 text-xs text-[#991B1B] dark:text-[#FCA5A5]">
-          <Lock className="w-4 h-4 shrink-0" />
-          <span>
-            <strong>Ciclo {formatCompetenciaShort(selectedCompetencia)} está Travado.</strong>{' '}
-            Inclusões, edições e alterações retroativas ficam bloqueadas. Selecione um ciclo aberto
-            para lançar.
-          </span>
+      {(cycleLocked || targetFirstCycleLocked) && (
+        <div className="rounded-xl bg-[#FEE2E2] dark:bg-[#EF4444]/15 border border-[#DC2626]/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#991B1B] dark:text-[#FCA5A5]">
+          <div className="flex items-start gap-2.5">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              <strong>
+                Ciclo{' '}
+                {formatCompetenciaShort(
+                  targetFirstCycleLocked ? projectionPreview.firstCompetencia : selectedCompetencia
+                )}{' '}
+                está Travado.
+              </strong>{' '}
+              Inclusões, edições e alterações retroativas ficam bloqueadas. Use um ciclo aberto para
+              registrar compras.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleJumpToNextOpenCycle}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+          >
+            <span>Ir para ciclo aberto ({formatCompetenciaShort(nextOpenCompetencia)})</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
         </div>
+      )}
+
+      {(!isOnline || offlineDrafts.length > 0) && (
+        <section className="rounded-2xl bg-[#FEF3C7]/85 dark:bg-[#F59E0B]/12 border border-[#B45309]/35 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#92400E] dark:text-[#FCD34D]">
+              <CloudOff className="w-4 h-4 shrink-0" />
+              <span>
+                {!isOnline
+                  ? 'Modo Offline ativo — novos lançamentos serão salvos como rascunho local (não sincronizado).'
+                  : `${offlineDrafts.length} rascunho(s) offline aguardando sincronização.`}
+              </span>
+            </div>
+            {isOnline && offlineDrafts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => flushOfflineDrafts(true)}
+                className="min-h-[36px] px-3 rounded-xl bg-[#B45309] hover:bg-[#92400E] text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Sincronizar rascunhos agora</span>
+              </button>
+            )}
+          </div>
+          {offlineDrafts.length > 0 && (
+            <div className="space-y-1.5">
+              {offlineDrafts.map((draft) => (
+                <div
+                  key={draft.id}
+                  className="rounded-xl bg-white/85 dark:bg-[#0B0F17]/75 border border-[#B45309]/25 px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                        {draft.description}
+                      </span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D]">
+                        Rascunho offline · não sincronizado
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#64748B]">
+                      Ciclo {formatCompetenciaShort(draft.competencia)} · {draft.transactions.length}{' '}
+                      item(ns)
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(draft.totalAmount, hideValues)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveOfflineDraft(draft.id)}
+                      className="p-1.5 rounded-lg text-[#94A3B8] hover:text-[#B91C1C]"
+                      title="Descartar rascunho offline"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Mode-Specific Capture Helper Panel */}
@@ -1159,16 +1461,42 @@ export function LancamentoRapidoTab({
                 rows={4}
                 value={receiptRawText}
                 onChange={(e) => setReceiptRawText(e.target.value)}
-                placeholder="Opcional: cole texto copiado do cupom/NFC-e (ex.: ASSAI ATACADISTA 696 SALVADOR / TOTAL A PAGAR R$ 284,90 / 12/11/2026)"
+                placeholder="Opcional: cole texto copiado do cupom/NFC-e ou clique em Ler nota automaticamente (OCR local)"
                 className="w-full p-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#2D3B52] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
               />
-              <button
-                type="button"
-                onClick={handleInterpretReceiptText}
-                className="min-h-[38px] px-3.5 rounded-xl bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold"
-              >
-                Extrair do texto do cupom
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {photoFileObj && (
+                  <button
+                    type="button"
+                    disabled={ocrLoading}
+                    onClick={() => void runLocalReceiptOcr(photoFileObj)}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    {ocrLoading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Lendo nota ({ocrProgress}%)...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Ler nota automaticamente (OCR)</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleInterpretReceiptText}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#047857] dark:bg-[#10B981] text-white dark:text-[#0B0F17] text-xs font-bold"
+                >
+                  Extrair do texto do cupom
+                </button>
+              </div>
+              <p className="text-[11px] text-[#64748B]">
+                Leitura assistida local (sem envio externo de chaves): preenche estabelecimento,
+                data e valor total para sua conferência manual.
+              </p>
             </div>
           </div>
         </section>
@@ -1302,35 +1630,65 @@ export function LancamentoRapidoTab({
         >
           {/* Left Column: Shortcuts + Inputs */}
           <div className="xl:col-span-7 rounded-2xl bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-4 sm:p-5 space-y-4">
-            {/* Wholesale Shortcuts */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1.5">
-                  <Store className="w-3.5 h-3.5" />
-                  Atalhos de Atacado Frequentes
-                </span>
-                <span className="text-[11px] text-[#64748B]">1 toque para preencher</span>
+            {/* Wholesale + Recurring 1-Tap Shortcuts */}
+            <div className="space-y-3">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1.5">
+                    <Store className="w-3.5 h-3.5" />
+                    Atalhos de Atacado Frequentes
+                  </span>
+                  <span className="text-[11px] text-[#64748B]">1 toque para preencher</span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {WHOLESALE_SHORTCUTS.map((chip) => {
+                    const selected =
+                      recognition.canonicalSupplier.toLowerCase() ===
+                      chip.canonicalSupplier.toLowerCase();
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => handleWholesaleChipClick(chip.id)}
+                        className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold border transition-colors ${
+                          selected
+                            ? 'bg-[#0057B8]/12 dark:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#93C5FD] border-[#0057B8]/40'
+                            : 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#334155] dark:text-[#CBD5E1] border-[#E2E8F0] dark:border-[#243044] hover:border-[#0057B8]/40'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {WHOLESALE_SHORTCUTS.map((chip) => {
-                  const selected =
-                    recognition.canonicalSupplier.toLowerCase() ===
-                    chip.canonicalSupplier.toLowerCase();
-                  return (
-                    <button
-                      key={chip.id}
-                      type="button"
-                      onClick={() => handleWholesaleChipClick(chip.id)}
-                      className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold border transition-colors ${
-                        selected
-                          ? 'bg-[#0057B8]/12 dark:bg-[#3B82F6]/20 text-[#0057B8] dark:text-[#93C5FD] border-[#0057B8]/40'
-                          : 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#334155] dark:text-[#CBD5E1] border-[#E2E8F0] dark:border-[#243044] hover:border-[#0057B8]/40'
-                      }`}
-                    >
-                      {chip.label}
-                    </button>
-                  );
-                })}
+
+              <div className="space-y-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] inline-flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-[#047857] dark:text-[#34D399]" />
+                  Compras Recorrentes (1 toque)
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {RECURRING_PURCHASE_SHORTCUTS.map((chip) => {
+                    const selected =
+                      recognition.canonicalSupplier.toLowerCase() ===
+                      chip.canonicalSupplier.toLowerCase();
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => handleWholesaleChipClick(chip.id)}
+                        className={`min-h-[36px] px-3 rounded-xl text-xs font-bold border transition-colors ${
+                          selected
+                            ? 'bg-[#047857]/12 dark:bg-[#10B981]/20 text-[#047857] dark:text-[#34D399] border-[#047857]/40'
+                            : 'bg-[#F8FAFC] dark:bg-[#0B0F17] text-[#334155] dark:text-[#CBD5E1] border-[#E2E8F0] dark:border-[#243044] hover:border-[#047857]/40'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -1659,25 +2017,70 @@ export function LancamentoRapidoTab({
               </>
             )}
 
-            {/* Anti-Shock Confirmation Gate (when confidence < alta OR N > 1) */}
+            {/* Discreet Possible-Duplicate Warning */}
+            {similarCycleDuplicates.length > 0 && (
+              <div className="rounded-xl bg-[#FFFBEB] dark:bg-[#F59E0B]/10 border border-[#D97706]/35 p-3 space-y-1.5">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#92400E] dark:text-[#FCD34D]">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    Possível duplicidade detectada ({similarCycleDuplicates.length} lançamento(s)
+                    parecido(s) no ciclo)
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {similarCycleDuplicates.map((dup) => (
+                    <div
+                      key={dup.id}
+                      className="flex items-center justify-between gap-2 text-[11px] text-[#78350F] dark:text-[#FDE68A] bg-white/70 dark:bg-[#0B0F17]/60 rounded-lg px-2.5 py-1"
+                    >
+                      <span className="truncate">
+                        {formatISOToBR(dup.purchaseDate)} · <strong>{dup.description}</strong> (
+                        {dup.cardName || dup.paymentMethod})
+                      </span>
+                      <span className="font-bold num-value shrink-0">
+                        {formatMoney(dup.amount, hideValues)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Mandatory Visual Confirmation of the 3 Essential Fields */}
             {needsAntiShockConfirmation && (
-              <div className="rounded-xl bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/12 border border-[#B45309]/35 p-3.5 space-y-2">
+              <div className="rounded-xl bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/12 border border-[#B45309]/35 p-3.5 space-y-2.5">
                 <div className="flex items-start gap-2 text-xs text-[#92400E] dark:text-[#FCD34D]">
                   <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <p className="font-bold">Confirmação obrigatória anti-choque</p>
-                    <p className="text-[11px]">
-                      {totalInstallments > 1
-                        ? `Compra parcelada em ${totalInstallments}x · `
-                        : ''}
-                      {recognition.confidence !== 'alta'
-                        ? `Confiança ${recognition.confidence} · `
-                        : ''}
-                      Confirme <strong>Valor Total</strong> (
-                      {formatMoney(projectionPreview.totalAmount, hideValues)}),{' '}
-                      <strong>Data</strong> ({formatISOToBR(purchaseDate)}) e{' '}
-                      <strong>Parcelas</strong> ({isCardPayment ? totalInstallments : 1}x).
+                  <div className="space-y-1 w-full">
+                    <p className="font-bold">
+                      Conferência visual obrigatória (3 campos essenciais)
                     </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
+                      <div className="rounded-lg bg-white/80 dark:bg-[#0B0F17]/70 px-2.5 py-1.5 border border-[#B45309]/20">
+                        <div className="text-[10px] uppercase tracking-wider text-[#92400E] dark:text-[#FCD34D]">
+                          Estabelecimento
+                        </div>
+                        <div className="font-extrabold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+                          {description.trim()}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white/80 dark:bg-[#0B0F17]/70 px-2.5 py-1.5 border border-[#B45309]/20">
+                        <div className="text-[10px] uppercase tracking-wider text-[#92400E] dark:text-[#FCD34D]">
+                          Valor {isCardPayment && totalInstallments > 1 ? `(${totalInstallments}x)` : '(1x)'}
+                        </div>
+                        <div className="font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatMoney(projectionPreview.totalAmount, hideValues)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white/80 dark:bg-[#0B0F17]/70 px-2.5 py-1.5 border border-[#B45309]/20">
+                        <div className="text-[10px] uppercase tracking-wider text-[#92400E] dark:text-[#FCD34D]">
+                          Data da compra
+                        </div>
+                        <div className="font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
+                          {formatISOToBR(purchaseDate)}
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
                 <label className="flex items-center gap-2 text-xs font-bold text-[#78350F] dark:text-[#FDE68A] cursor-pointer pt-1">
@@ -1687,8 +2090,9 @@ export function LancamentoRapidoTab({
                     onChange={(e) => setAntiShockConfirmed(e.target.checked)}
                   />
                   <span>
-                    Conferi Valor Total ({formatMoney(projectionPreview.totalAmount, hideValues)}),
-                    Data ({formatISOToBR(purchaseDate)}) e Parcelas ({isCardPayment ? totalInstallments : 1}x)
+                    Confirmo estabelecimento, valor (
+                    {formatMoney(projectionPreview.totalAmount, hideValues)}) e data (
+                    {formatISOToBR(purchaseDate)}) antes de salvar
                   </span>
                 </label>
               </div>
@@ -1837,7 +2241,7 @@ export function LancamentoRapidoTab({
                             </>
                           )}
                           <span className="px-1.5 py-0.5 rounded bg-[#E2E8F0]/70 dark:bg-[#243044] text-[10px] font-semibold text-[#334155] dark:text-[#CBD5E1]">
-                            {getOrigemBadgeLabel(tx.origem)}
+                            {getTransactionOriginDisplayBadge(tx)}
                           </span>
                           {tx.evandroConferenciaStatus === 'pendente_conferencia' && (
                             <span className="px-1.5 py-0.5 rounded bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[10px] font-bold text-[#B45309] dark:text-[#FCD34D]">

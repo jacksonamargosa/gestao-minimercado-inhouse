@@ -256,9 +256,16 @@ export function buildPartnerClosingReport(
   const activeCards = getActiveCards(db);
   const cycleTxs = getEffectiveTransactionsForCompetencia(db, competencia);
   const recs = db.invoiceReconciliationByCycle?.[competencia] || [];
-  const recMap = new Map<string, { diffBRL: number; resumoTotalBRL: number }>();
+  const recMap = new Map<
+    string,
+    { diffBRL: number; resumoTotalBRL: number; adjustmentConfirmed: boolean }
+  >();
   for (const r of recs) {
-    recMap.set(r.cardName, { diffBRL: r.diffBRL, resumoTotalBRL: r.resumoTotalBRL });
+    recMap.set(r.cardName, {
+      diffBRL: r.diffBRL,
+      resumoTotalBRL: r.resumoTotalBRL,
+      adjustmentConfirmed: Boolean(r.adjustmentConfirmed),
+    });
   }
 
   const cardStatMap = new Map<
@@ -340,13 +347,17 @@ export function buildPartnerClosingReport(
 
   for (const [cardName, stat] of cardStatMap.entries()) {
     const rec = recMap.get(cardName);
-    const hasRecDiff = Boolean(rec && Math.abs(rec.diffBRL) > 0.01);
+    const isManuallyConfirmed = Boolean(rec?.adjustmentConfirmed);
+    const hasRecDiff = Boolean(rec && Math.abs(rec.diffBRL) > 0.01 && !isManuallyConfirmed);
     let conferenceStatus: PartnerReportCardRow['conferenceStatus'] = 'conferido';
     let conferenceLabel = 'Conferido';
 
     if (stat.itemCount === 0) {
       conferenceStatus = 'sem_lancamentos';
       conferenceLabel = 'Sem lançamentos';
+    } else if (isManuallyConfirmed) {
+      conferenceStatus = 'conferido';
+      conferenceLabel = 'Fatura conferida';
     } else if (hasRecDiff && rec) {
       conferenceStatus = 'divergente';
       const sign = rec.diffBRL > 0 ? '+' : '−';
@@ -368,8 +379,10 @@ export function buildPartnerClosingReport(
     cardsTotalDiscounts = round2(cardsTotalDiscounts + stat.discountsCredits);
     cardsTotalNet = round2(cardsTotalNet + stat.netTotal);
     cardsTotalItems += stat.itemCount;
-    cardsTotalUnpaidItems += stat.inCostUnpaidCount;
-    cardsTotalUnpaidAmount = round2(cardsTotalUnpaidAmount + stat.inCostUnpaidTotal);
+    if (!isManuallyConfirmed) {
+      cardsTotalUnpaidItems += stat.inCostUnpaidCount;
+      cardsTotalUnpaidAmount = round2(cardsTotalUnpaidAmount + stat.inCostUnpaidTotal);
+    }
 
     cards.push({
       cardName,
@@ -377,8 +390,8 @@ export function buildPartnerClosingReport(
       discountsCredits: stat.discountsCredits,
       netTotal: stat.netTotal,
       itemCount: stat.itemCount,
-      inCostUnpaidCount: stat.inCostUnpaidCount,
-      inCostUnpaidTotal: stat.inCostUnpaidTotal,
+      inCostUnpaidCount: isManuallyConfirmed ? 0 : stat.inCostUnpaidCount,
+      inCostUnpaidTotal: isManuallyConfirmed ? 0 : stat.inCostUnpaidTotal,
       resumoTotalBRL: rec ? rec.resumoTotalBRL : null,
       resumoDiffBRL: rec ? rec.diffBRL : null,
       conferenceStatus,

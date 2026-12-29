@@ -115,9 +115,9 @@ export function MobileMenuSheet({
               <p className="text-[11px] font-semibold mt-0.5 text-[#0057B8] dark:text-[#3B82F6]">
                 {isRealMaster
                   ? previewAsSecundario
-                    ? 'Master (visualizando como Usuário / Evandro)'
+                    ? 'Modo Simulação: Visão Sócio'
                     : 'Master (Administrador)'
-                  : 'Usuário (Operacional / Evandro)'}
+                  : 'Sócio (Operacional)'}
               </p>
             </div>
           </div>
@@ -134,7 +134,23 @@ export function MobileMenuSheet({
 
         {/* Scrollable Sheet Content */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {/* Quick jump to Extrato (5th tab) */}
+          {/* Quick jump to Projeção & Gráficos */}
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onNavigateTab('projecao');
+            }}
+            className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl border border-[#047857]/30 dark:border-[#10B981]/35 bg-[#047857]/8 dark:bg-[#10B981]/12 text-[#047857] dark:text-[#34D399] font-semibold text-sm flex items-center justify-between gap-3 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Sparkles className="w-5 h-5 shrink-0" />
+              <span>Projeção &amp; Gráficos (3M / 6M / 12M)</span>
+            </span>
+            <span className="text-xs opacity-90">Abrir</span>
+          </button>
+
+          {/* Quick jump to Extrato */}
           <button
             type="button"
             onClick={() => {
@@ -168,7 +184,7 @@ export function MobileMenuSheet({
             </button>
           )}
 
-          {/* Real Master ONLY: Switch Master <-> Usuário (Evandro) preview */}
+          {/* Real Master ONLY: Switch Master <-> Visão Sócio */}
           {isRealMaster && (
             <button
               type="button"
@@ -189,7 +205,7 @@ export function MobileMenuSheet({
                   <UserCheck className="w-4 h-4 shrink-0" />
                 )}
                 <span>
-                  {previewAsSecundario ? 'Voltar para visão Master' : 'Ver como Usuário (Evandro)'}
+                  {previewAsSecundario ? 'Voltar para Master' : 'Simular Visão Sócio'}
                 </span>
               </span>
             </button>

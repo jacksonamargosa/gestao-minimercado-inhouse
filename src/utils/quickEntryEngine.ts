@@ -98,6 +98,45 @@ export const WHOLESALE_SHORTCUTS: WholesaleShortcutItem[] = [
   },
 ];
 
+export const RECURRING_PURCHASE_SHORTCUTS: WholesaleShortcutItem[] = [
+  {
+    id: 'reposicao_bebidas',
+    label: 'Reposição bebidas',
+    canonicalSupplier: 'Reposição de Bebidas',
+    defaultCategory: 'Compras de Reposição',
+    defaultSubcategory: 'Bebidas',
+    defaultPaymentHint: 'Banco Inter',
+    aliases: ['reposicao bebidas', 'reposicao de bebidas', 'bebidas', 'refrigerante', 'cerveja'],
+  },
+  {
+    id: 'picole',
+    label: 'Picolé',
+    canonicalSupplier: 'Picolé (Reposição)',
+    defaultCategory: 'Compras de Reposição',
+    defaultSubcategory: 'Picolé / Sazonal',
+    defaultPaymentHint: 'Pix',
+    aliases: ['picole', 'picoles', 'kibon', 'sorvete', 'sorvetes', 'sorveteria'],
+  },
+  {
+    id: 'marmita',
+    label: 'Marmita',
+    canonicalSupplier: 'Marmita / Alimentação',
+    defaultCategory: 'Operacional',
+    defaultSubcategory: 'Alimentação / Marmita',
+    defaultPaymentHint: 'Pix',
+    aliases: ['marmita', 'marmitex', 'almoco', 'refeicao', 'restaurante', 'quentinhas', 'quentinha'],
+  },
+  {
+    id: 'agua_gas',
+    label: 'Água/Gás',
+    canonicalSupplier: 'Água / Gás',
+    defaultCategory: 'Contas Fixas',
+    defaultSubcategory: 'Água / Gás',
+    defaultPaymentHint: 'Pix',
+    aliases: ['agua gas', 'agua e gas', 'gas', 'botijao', 'agua mineral', 'galao agua', 'garrafao'],
+  },
+];
+
 interface MerchantDictionaryEntry {
   canonicalSupplier: string;
   category: string;
@@ -108,6 +147,13 @@ interface MerchantDictionaryEntry {
 
 const MERCHANT_DICTIONARY: MerchantDictionaryEntry[] = [
   ...WHOLESALE_SHORTCUTS.map((s) => ({
+    canonicalSupplier: s.canonicalSupplier,
+    category: s.defaultCategory,
+    subcategory: s.defaultSubcategory,
+    aliases: s.aliases,
+    isWholesaleShortcut: true,
+  })),
+  ...RECURRING_PURCHASE_SHORTCUTS.map((s) => ({
     canonicalSupplier: s.canonicalSupplier,
     category: s.defaultCategory,
     subcategory: s.defaultSubcategory,
@@ -154,13 +200,6 @@ const MERCHANT_DICTIONARY: MerchantDictionaryEntry[] = [
     category: 'Compras de Reposição',
     subcategory: 'Bebidas',
     aliases: ['ambev', 'distribuidora bebidas', 'coca cola', 'solar coca', 'heineken'],
-    isWholesaleShortcut: false,
-  },
-  {
-    canonicalSupplier: 'Picolé (Compra Avulsa)',
-    category: 'Compras de Reposição',
-    subcategory: 'Picolé / Sazonal',
-    aliases: ['picole', 'picoles', 'kibon', 'sorvete', 'sorvetes', 'sorveteria'],
     isWholesaleShortcut: false,
   },
   {

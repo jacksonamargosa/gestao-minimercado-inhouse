@@ -14,6 +14,7 @@ import {
   computeCyclePayableBreakdown,
   getActiveCards,
   getEffectiveTransactionsForCompetencia,
+  isCycleLocked,
   isInternalTransferMirrorTransaction,
   isPartnerAdvanceTransaction,
   looksLikeConsolidatedInvoiceTx,
@@ -47,6 +48,7 @@ interface CycleCardsStripProps {
   hideValues: boolean;
   isMaster: boolean;
   onOpenInvoiceConference?: (cardName?: string) => void;
+  onConfirmInvoiceAdjustment?: (competencia: string, cardName: string) => void;
 }
 
 export function CycleCardsStrip({
@@ -57,8 +59,13 @@ export function CycleCardsStrip({
   hideValues,
   isMaster,
   onOpenInvoiceConference,
+  onConfirmInvoiceAdjustment,
 }: CycleCardsStripProps) {
   const activeCards = useMemo(() => getActiveCards(db), [db]);
+  const cycleLocked = useMemo(
+    () => isCycleLocked(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
 
   const {
     cardTotals,
@@ -212,24 +219,39 @@ export function CycleCardsStrip({
       totalCount += 1;
     }
 
-    // Check if any card mixes a paid consolidated invoice with unpaid "No custo" items or has open "No custo" items
-    let masked = false;
-    for (const stat of map.values()) {
-      if (stat.hasPaidConsolidatedInvoice && stat.inCostUnpaidCount > 0) {
-        masked = true;
-      }
-    }
-
-    // Official Resumo divergence (> R$ 0.01)
+    // Official Resumo divergence (> R$ 0.01) & manual invoice confirmation
     const recs = db.invoiceReconciliationByCycle?.[selectedCompetencia] || [];
-    const recMap = new Map<string, { diffBRL: number; resumoTotalBRL: number }>();
+    const recMap = new Map<
+      string,
+      { diffBRL: number; resumoTotalBRL: number; adjustmentConfirmed: boolean }
+    >();
     let divTotal = 0;
     let divCards = 0;
     for (const r of recs) {
-      recMap.set(r.cardName, { diffBRL: r.diffBRL, resumoTotalBRL: r.resumoTotalBRL });
-      if (Math.abs(r.diffBRL) > 0.01) {
+      const confirmed = Boolean(r.adjustmentConfirmed);
+      recMap.set(r.cardName, {
+        diffBRL: r.diffBRL,
+        resumoTotalBRL: r.resumoTotalBRL,
+        adjustmentConfirmed: confirmed,
+      });
+      if (Math.abs(r.diffBRL) > 0.01 && !confirmed) {
         divTotal = Number((divTotal + r.diffBRL).toFixed(2));
         divCards += 1;
+      }
+    }
+
+    // Recompute pending conference counters excluding cards already confirmed via "Marcar fatura como conferida"
+    // (does NOT alter any card net total or operational cost)
+    globalInCostUnpaidCount = 0;
+    globalInCostUnpaidTotal = 0;
+    let masked = false;
+    for (const [cardKey, stat] of map.entries()) {
+      const rec = recMap.get(cardKey);
+      if (rec?.adjustmentConfirmed) continue;
+      globalInCostUnpaidCount += stat.inCostUnpaidCount;
+      globalInCostUnpaidTotal = Number((globalInCostUnpaidTotal + stat.inCostUnpaidTotal).toFixed(2));
+      if (stat.hasPaidConsolidatedInvoice && stat.inCostUnpaidCount > 0) {
+        masked = true;
       }
     }
 
@@ -278,7 +300,17 @@ export function CycleCardsStrip({
           const isEvandro = card.name === 'Cartão Evandro';
           const isInter = card.name === 'Banco Inter';
           const rec = reconciliationByCard.get(card.name);
-          const hasDivergence = Boolean(rec && Math.abs(rec.diffBRL) > 0.01);
+          const isManuallyConfirmed = Boolean(rec?.adjustmentConfirmed);
+          const hasDivergence = Boolean(
+            rec && Math.abs(rec.diffBRL) > 0.01 && !isManuallyConfirmed
+          );
+          const canConfirmCard =
+            isMaster &&
+            !cycleLocked &&
+            Boolean(onConfirmInvoiceAdjustment) &&
+            !isManuallyConfirmed &&
+            stat.count > 0 &&
+            (stat.inCostUnpaidCount > 0 || hasDivergence);
           const dotColor =
             card.name === 'Cartão Atacadão'
               ? 'bg-[#059669] dark:bg-[#34D399]'
@@ -287,19 +319,21 @@ export function CycleCardsStrip({
                 : 'bg-[#0284C7] dark:bg-[#38BDF8]';
 
           return (
-            <button
+            <div
               key={card.id}
-              type="button"
-              onClick={() =>
-                onSelectCardFilter(active ? 'Todos' : (card.name as OfficialPaymentFilter))
-              }
               className={`text-left bg-white dark:bg-[#1E293B] border rounded-2xl p-3.5 transition-colors flex flex-col justify-between ${
                 active
                   ? 'border-[#2563EB] dark:border-[#60A5FA] bg-[#EFF6FF]/65 dark:bg-[#1E3A5F]/55 ring-1 ring-[#2563EB]/25'
                   : 'border-[#E2E8F0] dark:border-[#2A384C] hover:border-[#94A3B8] dark:hover:border-[#475569]'
               }`}
             >
-              <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onSelectCardFilter(active ? 'Todos' : (card.name as OfficialPaymentFilter))
+                }
+                className="text-left w-full space-y-1.5"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F172A] dark:text-[#F8FAFC] truncate">
                     <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
@@ -347,10 +381,17 @@ export function CycleCardsStrip({
                   <span>
                     {stat.count} no custo · Vence dia {card.dueDay}
                   </span>
-                  {stat.inCostUnpaidCount > 0 && (
-                    <span className="font-bold text-[#B45309] dark:text-[#FCD34D]">
-                      · {stat.inCostUnpaidCount} em aberto
+                  {isManuallyConfirmed ? (
+                    <span className="font-bold text-[#047857] dark:text-[#34D399] inline-flex items-center gap-0.5">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>Fatura conferida</span>
                     </span>
+                  ) : (
+                    stat.inCostUnpaidCount > 0 && (
+                      <span className="font-bold text-[#B45309] dark:text-[#FCD34D]">
+                        · {stat.inCostUnpaidCount} em aberto
+                      </span>
+                    )
                   )}
                   {cardExcludedNote && (
                     <span className="text-[#64748B] dark:text-[#94A3B8]">
@@ -358,7 +399,7 @@ export function CycleCardsStrip({
                     </span>
                   )}
                 </p>
-              </div>
+              </button>
 
               {isInter && stat.interChargesPendingTotal > 0 && (
                 <p className="mt-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#2A384C] text-[10px] leading-snug text-[#475569] dark:text-[#94A3B8]">
@@ -380,6 +421,19 @@ export function CycleCardsStrip({
                 </p>
               )}
 
+              {canConfirmCard && onConfirmInvoiceAdjustment && (
+                <div className="mt-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#2A384C]">
+                  <button
+                    type="button"
+                    onClick={() => onConfirmInvoiceAdjustment(selectedCompetencia, card.name)}
+                    className="w-full min-h-[28px] px-2 rounded-lg bg-[#ECFDF5] hover:bg-[#D1FAE5] dark:bg-[#10B981]/15 dark:hover:bg-[#10B981]/25 border border-[#047857]/25 text-[#047857] dark:text-[#34D399] text-[10px] font-bold inline-flex items-center justify-center gap-1 transition-colors"
+                  >
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    <span>Marcar fatura como conferida</span>
+                  </button>
+                </div>
+              )}
+
               {isEvandro && (
                 <p className="mt-2 pt-1.5 border-t border-[#E2E8F0] dark:border-[#2A384C] text-[10px] leading-snug text-[#92400E] dark:text-[#FCD34D]">
                   Adiantamentos/acertos de sócio ficam fora do Custo Operacional antes do 70/30
@@ -389,7 +443,7 @@ export function CycleCardsStrip({
                   .
                 </p>
               )}
-            </button>
+            </div>
           );
         })}
 
