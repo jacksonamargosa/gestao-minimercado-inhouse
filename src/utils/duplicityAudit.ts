@@ -7,14 +7,15 @@ import type {
 import {
   classifyTransactionFlow,
   getEffectiveTransactionsForCompetencia,
+  getTransactionCanonicalKey,
   isCycleLocked,
   isPicoleSeasonalTransaction,
 } from '../storage/localDb';
 import { normalizeMerchantNameForDuplicity } from './invoiceParser';
 import { recognizeWholesaleMerchant } from './quickEntryEngine';
-import { APP_BUILD_TIME_BR, APP_VERSION } from './appVersion';
+import { APP_BUILD_TIME_BR, APP_VERSION, SW_CACHE_VERSION } from './appVersion';
 
-export const CURRENT_SW_CACHE_NAME = 'inhouse-pwa-v3';
+export const CURRENT_SW_CACHE_NAME = SW_CACHE_VERSION;
 
 export interface SuspectDuplicateItem {
   id: string;
@@ -123,17 +124,7 @@ export function formatTxChannelLabel(tx: FinanceTransaction): string {
 }
 
 export function buildAuditCanonicalKey(tx: FinanceTransaction): string {
-  if (tx.fingerprint && tx.fingerprint.trim()) return tx.fingerprint.trim();
-  const card = (tx.cardName || tx.paymentMethod || 'cartao').toLowerCase().trim();
-  const desc = (tx.description || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-  const inst = `${tx.installmentNumber || 1}/${tx.totalInstallments || 1}`;
-  const cents = Math.round(Number(tx.amount || 0) * 100);
-  return `${card}|${tx.competencia}|${desc}|${inst}|${cents}`;
+  return getTransactionCanonicalKey(tx);
 }
 
 export function isZeuLinkedComponent(tx: FinanceTransaction): boolean {

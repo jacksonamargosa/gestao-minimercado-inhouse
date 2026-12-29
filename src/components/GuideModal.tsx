@@ -118,7 +118,7 @@ export function GuideModal({ open, isFirstVisit, onClose }: GuideModalProps) {
               <p className="text-xs text-[#475569] dark:text-[#94A3B8] leading-relaxed">
                 O app salva tudo localmente e sincroniza com a planilha{' '}
                 <strong className="text-[#0F172A] dark:text-[#F8FAFC]">
-                  Controle Financeiro Minimercado InHouse
+                  20261228_InHouse_PalmVille_v2_DB
                 </strong>{' '}
                 no seu Google Drive. No modo{' '}
                 <strong className="text-[#0F172A] dark:text-[#F8FAFC]">Usuário (Evandro)</strong>,

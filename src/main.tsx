@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { forceServiceWorkerUpdate } from './utils/pwaVersionGuard';
 
 createRoot(document.getElementById('root')!).render(<App />);
 
@@ -11,11 +12,14 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker
       .register(swUrl)
       .then((registration) => {
-        // Trigger a non-blocking update check on startup and when returning to foreground on mobile
+        // Trigger immediate update check and clear legacy caches on startup
         registration.update().catch(() => undefined);
+        void forceServiceWorkerUpdate('startup');
+
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
             registration.update().catch(() => undefined);
+            void forceServiceWorkerUpdate('visibilitychange');
           }
         });
       })

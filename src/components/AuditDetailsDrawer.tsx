@@ -539,7 +539,7 @@ export function AuditDetailsDrawer({
                   <div className="flex items-center justify-between gap-2">
                     <span>Planilha vinculada</span>
                     <strong className="text-[#0F172A] dark:text-[#F8FAFC] truncate max-w-[230px]">
-                      {db.sheetsMeta.spreadsheetName || 'Controle Financeiro Minimercado InHouse'}
+                      {db.sheetsMeta.spreadsheetName || '20261228_InHouse_PalmVille_v2_DB'}
                     </strong>
                   </div>
                   <div className="flex items-center justify-between gap-2">

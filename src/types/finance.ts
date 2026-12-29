@@ -367,6 +367,7 @@ export interface FinanceTransaction {
   linkedSettlementTxId?: string; // ID do Pix de liquidação Evandro vinculado a este lançamento
   settledTransactionIds?: string[]; // IDs de compras/pró-labore liquidados por este Pix (sem duplicar custo)
   fingerprint?: string;
+  updatedAt?: string; // ISO datetime da última atualização/merge para comparação com tombstones
 }
 
 export interface TrashItem {
@@ -715,6 +716,23 @@ export interface PendingSyncChange {
 
 export type SpreadsheetLinkStatus = 'linked' | 'not_found' | 'no_permission' | 'unverified';
 
+export interface SyncTombstone {
+  id: string;
+  canonicalKey: string;
+  cycleKey: string; // YYYY-MM
+  deletedAt: string; // ISO-8601
+  deviceId: string;
+  entityType?: 'transaction' | 'transfer';
+}
+
+export interface RemoteSyncVersionMeta {
+  appVersion: string;
+  schemaVersion: number;
+  updatedAt: string;
+  deviceId?: string;
+  etag?: string;
+}
+
 export interface SheetsSyncMetadata {
   folderId?: string;
   spreadsheetId?: string;
@@ -724,10 +742,19 @@ export interface SheetsSyncMetadata {
   linkStatus?: SpreadsheetLinkStatus;
   lastCheckedAt?: string;
   lastCheckMessage?: string;
+  remoteSyncVersion?: RemoteSyncVersionMeta;
+}
+
+export interface ImportConflictModifiedRow {
+  rowKey: string;
+  local: FinanceTransaction;
+  remote: FinanceTransaction;
+  reasons: string[];
 }
 
 export interface LockedCycleImportConflict {
   competencia: string;
+  isLockedLocally?: boolean;
   localTransactionsCount: number;
   localTransfersCount: number;
   localEntradasInter: number;
@@ -740,6 +767,14 @@ export interface LockedCycleImportConflict {
   sheetLiquido: number;
   sheetHistoricoStatus?: string;
   reason: string;
+  diff?: CycleSideBySideDiff;
+  modifiedRows?: ImportConflictModifiedRow[];
+  localCycleTransactions?: FinanceTransaction[];
+  sheetCycleTransactions?: FinanceTransaction[];
+  localCycleTransfers?: InterTransferEntry[];
+  sheetCycleTransfers?: InterTransferEntry[];
+  sheetCycleClosing?: MonthlyClosingRecord;
+  sheetCycleHistorico?: HistoricalClosingSummary;
 }
 
 export interface LocalFinanceDB {
@@ -771,7 +806,8 @@ export interface LocalFinanceDB {
   reconciliationToleranceBRL?: number; // Tolerância configurável em centavos (padrão R$ 0,05)
   ignoredDuplicatePairs?: string[]; // Pares marcados como "Ignorar" na Conferência Anti-Duplicidade
   invoiceReconciliationByCycle?: Record<string, InvoiceReconciliationRecord[]>;
-  pendingDeletedTransactionIds?: string[]; // Tombstones pendentes para sync com Google Sheets (evita reidratação no pull)
+  tombstones?: SyncTombstone[]; // Exclusões lógicas persistidas localmente e sincronizadas na aba Tombstones
+  pendingDeletedTransactionIds?: string[]; // Tombstones legados pendentes para sync com Google Sheets
   pendingDeletedCanonicalKeys?: string[]; // Chaves canônicas removidas aguardando push para o Sheets
   pendingDeletedTransferIds?: string[]; // IDs de entradas removidas aguardando push para o Sheets
   sheetsMeta: SheetsSyncMetadata;

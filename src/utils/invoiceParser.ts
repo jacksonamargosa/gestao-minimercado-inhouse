@@ -1599,6 +1599,7 @@ export function parseInvoiceStatement(
       installmentNumber: entry.currentInstallment,
       totalInstallments: entry.totalInstallments,
       amount: entry.amount,
+      purchaseDate: entry.purchaseDate,
     });
 
     let isDuplicate = false;

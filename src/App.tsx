@@ -51,6 +51,7 @@ import type {
   MonthlyPaymentTemplateItem,
   OfficialPaymentFilter,
   RecurringExpenseRule,
+  RemoteSyncVersionMeta,
   SheetComparisonReport,
   SheetConflictItem,
   ShoppbudTracker,
@@ -80,6 +81,7 @@ import {
   deleteHistoricoFechamentoRowBackground,
   ensureDriveSpreadsheet,
   fetchAuthorizedUsersFromSheets,
+  fetchRemoteSyncVersionMeta,
   listDriveSpreadsheets,
   pullFromGoogleSheets,
   pushToGoogleSheets,
@@ -115,6 +117,7 @@ import {
   normalizeReconciliationToleranceBRL,
   reconcileInvoiceWithInstallments,
   saveLocalDB,
+  upsertTransactionsWithCanonicalMerge,
   type ManualInvoiceLinkPatch,
 } from './storage/localDb';
 import { SignedOutScreen } from './components/SignedOutScreen';
@@ -136,7 +139,25 @@ import { MobileMenuSheet } from './components/MobileMenuSheet';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickActionFab, type QuickCaptureMode } from './components/QuickActionFab';
 import { QuickCaptureModal, type QuickCapturePreset } from './components/QuickCaptureModal';
-import { APP_BUILD_TIME_BR, APP_VERSION } from './utils/appVersion';
+import {
+  ImportConflictDiffModal,
+  type CycleRowResolutionPayload,
+} from './components/ImportConflictDiffModal';
+import {
+  APP_BUILD_TIME_BR,
+  APP_VERSION,
+  SCHEMA_VERSION,
+  isRemoteVersionNewer,
+} from './utils/appVersion';
+import {
+  forceReloadToLatestBundle,
+  forceServiceWorkerUpdate,
+  OutdatedAppVersionError,
+} from './utils/pwaVersionGuard';
+import {
+  appendTombstonesRespectingLock,
+  createTombstonesForTransactions,
+} from './utils/syncTombstones';
 import { loadDBFromIndexedDB } from './storage/indexedDbMirror';
 import {
   downloadDatedExcelBackup,
@@ -307,6 +328,11 @@ export default function App() {
   const [importLockedConflicts, setImportLockedConflicts] = useState<LockedCycleImportConflict[]>(
     []
   );
+  const [outdatedRemoteVersion, setOutdatedRemoteVersion] =
+    useState<RemoteSyncVersionMeta | null>(() => {
+      const meta = db.sheetsMeta?.remoteSyncVersion;
+      return meta && isRemoteVersionNewer(meta) ? meta : null;
+    });
   const [isSyncing, setIsSyncing] = useState(false);
   const [isRefreshingToken, setIsRefreshingToken] = useState(false);
   const [isCheckingLink, setIsCheckingLink] = useState(false);
@@ -331,6 +357,26 @@ export default function App() {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  // Force Service Worker update check and remote version gate verification when returning from background
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      void forceServiceWorkerUpdate('app_visibilitychange');
+      const sheetId = dbRef.current.sheetsMeta?.spreadsheetId?.trim();
+      if (isOnline && accessToken && sheetId) {
+        void fetchRemoteSyncVersionMeta(accessToken, sheetId)
+          .then((remoteMeta) => {
+            if (remoteMeta && isRemoteVersionNewer(remoteMeta)) {
+              setOutdatedRemoteVersion(remoteMeta);
+            }
+          })
+          .catch(() => undefined);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [isOnline, accessToken]);
 
   // Navigation & UI state (5 tabs: Balanço, Entradas, Saídas, Extrato, Fechamento)
   const [activeTab, setActiveTab] = useState<MainTab>('balanco');
@@ -368,6 +414,20 @@ export default function App() {
     setToastTone(tone);
     setToast(msg);
   }, []);
+
+  const guardVersionWrite = useCallback(
+    (actionLabel: string): boolean => {
+      if (outdatedRemoteVersion && isRemoteVersionNewer(outdatedRemoteVersion)) {
+        notify(
+          `Escrita bloqueada (${actionLabel}): versão local ${APP_VERSION} (schema v${SCHEMA_VERSION}) é inferior à planilha (${outdatedRemoteVersion.appVersion} / schema v${outdatedRemoteVersion.schemaVersion}). Recarregue o app para atualizar.`,
+          'warning'
+        );
+        return false;
+      }
+      return true;
+    },
+    [outdatedRemoteVersion, notify]
+  );
 
   useEffect(() => {
     if (!toast) return;
@@ -509,7 +569,8 @@ export default function App() {
           dbRef.current.sheetsMeta.spreadsheetId
         );
         const nowIso = new Date().toISOString();
-        const { mergedDb, importedCounts } = await pullFromGoogleSheets(
+        void forceServiceWorkerUpdate('initial_pull');
+        const { mergedDb, importedCounts, remoteSyncVersion } = await pullFromGoogleSheets(
           accessToken,
           info.spreadsheetId,
           {
@@ -527,6 +588,9 @@ export default function App() {
           }
         );
         if (cancelled) return;
+        if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
+          setOutdatedRemoteVersion(remoteSyncVersion);
+        }
         setDb({
           ...mergedDb,
           sheetsMeta: {
@@ -542,7 +606,7 @@ export default function App() {
           },
         });
         if (info.createdNew) {
-          notify('Planilha "Controle Financeiro Minimercado InHouse" criada no Google Drive.');
+          notify(`Planilha "${info.spreadsheetName}" criada no Google Drive.`);
         } else if (importedCounts.lancamentos > 0 || importedCounts.fechamentos > 0) {
           notify('Dados sincronizados com a planilha do Google Drive.');
         }
@@ -572,7 +636,8 @@ export default function App() {
       !sheetId ||
       pendingCount === 0 ||
       isSyncing ||
-      autoFlushInFlightRef.current
+      autoFlushInFlightRef.current ||
+      (outdatedRemoteVersion && isRemoteVersionNewer(outdatedRemoteVersion))
     ) {
       return;
     }
@@ -580,6 +645,7 @@ export default function App() {
     autoFlushInFlightRef.current = true;
     void (async () => {
       try {
+        await forceServiceWorkerUpdate('auto_flush');
         await pushToGoogleSheets(accessToken, sheetId, dbRef.current);
         const nowIso = new Date().toISOString();
         setDb((prev) => ({
@@ -597,7 +663,10 @@ export default function App() {
         }));
         notify(`${pendingCount} pendência(s) offline sincronizada(s) com a planilha.`);
       } catch (err) {
-        if (err instanceof WorkspaceAuthError) {
+        if (err instanceof OutdatedAppVersionError) {
+          setOutdatedRemoteVersion(err.remoteMeta);
+          notify(err.message, 'warning');
+        } else if (err instanceof WorkspaceAuthError) {
           clearCachedAccessToken();
           setAccessToken(null);
         }
@@ -966,6 +1035,7 @@ export default function App() {
   const handleConfirmPullFromSheets = async () => {
     setIsSyncing(true);
     try {
+      await forceServiceWorkerUpdate('pull_from_sheets');
       const token = await resolveTokenForSync();
       if (!token) {
         notify('Autorize o acesso ao Google Drive/Sheets para puxar os dados.', 'warning');
@@ -973,11 +1043,11 @@ export default function App() {
       }
       const info = await ensureDriveSpreadsheet(token, dbRef.current.sheetsMeta.spreadsheetId);
       const nowIso = new Date().toISOString();
-      const { mergedDb, importedCounts } = await pullFromGoogleSheets(
-        token,
-        info.spreadsheetId,
-        dbRef.current
-      );
+      const { mergedDb, importedCounts, remoteSyncVersion, tombstonedSkippedCount } =
+        await pullFromGoogleSheets(token, info.spreadsheetId, dbRef.current);
+      if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
+        setOutdatedRemoteVersion(remoteSyncVersion);
+      }
       setDb({
         ...mergedDb,
         sheetsMeta: {
@@ -994,7 +1064,11 @@ export default function App() {
       });
       setSyncModalOpen(false);
       notify(
-        `Leitura concluída: ${importedCounts.lancamentos} lançamento(s), ${importedCounts.fechamentos} fechamento(s) e ${importedCounts.historicoFechamento} ciclo(s) em Historico_Fechamento.`
+        `Leitura concluída: ${importedCounts.lancamentos} lançamento(s), ${importedCounts.fechamentos} fechamento(s)${
+          tombstonedSkippedCount > 0
+            ? ` · ${tombstonedSkippedCount} exclusão(ões) preservada(s) via Tombstones`
+            : ''
+        }.`
       );
     } catch (err) {
       if (err instanceof WorkspaceAuthError) {
@@ -1013,8 +1087,10 @@ export default function App() {
   };
 
   const handleConfirmBidirectionalSync = async () => {
+    if (!guardVersionWrite('Sincronização bidirecional')) return;
     setIsSyncing(true);
     try {
+      await forceServiceWorkerUpdate('bidirectional_sync');
       const token = await resolveTokenForSync();
       if (!token) {
         notify('Autorize o acesso ao Google Drive/Sheets para sincronizar.', 'warning');
@@ -1022,8 +1098,20 @@ export default function App() {
       }
       const info = await ensureDriveSpreadsheet(token, dbRef.current.sheetsMeta.spreadsheetId);
       const nowIso = new Date().toISOString();
-      // Merge remote rows first (non-destructive), then push unified snapshot after explicit user confirmation
-      const { mergedDb } = await pullFromGoogleSheets(token, info.spreadsheetId, dbRef.current);
+      // Merge remote rows first (non-destructive, honoring Tombstones & canonical Upsert), then push unified snapshot
+      const { mergedDb, remoteSyncVersion } = await pullFromGoogleSheets(
+        token,
+        info.spreadsheetId,
+        dbRef.current
+      );
+      if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
+        setOutdatedRemoteVersion(remoteSyncVersion);
+        notify(
+          `Sincronização de escrita bloqueada: a planilha foi atualizada por ${remoteSyncVersion.appVersion} (schema v${remoteSyncVersion.schemaVersion}). Recarregue o app antes de enviar dados.`,
+          'warning'
+        );
+        return;
+      }
       const updatedDb: LocalFinanceDB = {
         ...mergedDb,
         pendingSyncQueue: [],
@@ -1054,9 +1142,12 @@ export default function App() {
         )
       );
       setSyncModalOpen(false);
-      notify('Sincronização bidirecional concluída nas 4 abas do Google Sheets.');
+      notify('Sincronização bidirecional concluída no Google Sheets (incluindo aba Tombstones).');
     } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
+      if (err instanceof OutdatedAppVersionError) {
+        setOutdatedRemoteVersion(err.remoteMeta);
+        notify(err.message, 'warning');
+      } else if (err instanceof WorkspaceAuthError) {
         clearCachedAccessToken();
         setAccessToken(null);
         notify('Sessão Google expirada. Clique em Sincronizar novamente para reautorizar.', 'warning');
@@ -1073,8 +1164,10 @@ export default function App() {
 
   // Direct push of current App state to Google Sheets (used by Pending Queue & Divergence resolver)
   const handlePushToSheetsNow = async () => {
+    if (!guardVersionWrite('Envio para Planilha')) return;
     setIsSyncing(true);
     try {
+      await forceServiceWorkerUpdate('push_to_sheets');
       const token = await resolveTokenForSync();
       if (!token) {
         notify('Autorize o acesso ao Google Drive/Sheets para enviar os dados.', 'warning');
@@ -1110,7 +1203,10 @@ export default function App() {
       );
       notify('Dados enviados para o Google Sheets com sucesso.');
     } catch (err) {
-      if (err instanceof WorkspaceAuthError) {
+      if (err instanceof OutdatedAppVersionError) {
+        setOutdatedRemoteVersion(err.remoteMeta);
+        notify(err.message, 'warning');
+      } else if (err instanceof WorkspaceAuthError) {
         clearCachedAccessToken();
         setAccessToken(null);
         notify('Sessão Google expirada. Clique novamente para reautorizar.', 'warning');
@@ -1129,6 +1225,7 @@ export default function App() {
   const handleOverwriteFromSheets = async () => {
     setIsSyncing(true);
     try {
+      await forceServiceWorkerUpdate('overwrite_from_sheets');
       const token = await resolveTokenForSync();
       if (!token) {
         notify('Autorize o acesso ao Google Drive/Sheets para puxar os dados da planilha.', 'warning');
@@ -1141,12 +1238,14 @@ export default function App() {
         dbRef.current,
         'Pré-importação Google Sheets (Sobrescrever App)'
       );
-      const { mergedDb, importedCounts, preservedLockedConflicts } = await pullFromGoogleSheets(
-        token,
-        info.spreadsheetId,
-        dbRef.current,
-        { overwriteLocal: true, preserveLockedLocalCycles: true }
-      );
+      const { mergedDb, importedCounts, preservedLockedConflicts, remoteSyncVersion } =
+        await pullFromGoogleSheets(token, info.spreadsheetId, dbRef.current, {
+          overwriteLocal: true,
+          preserveLockedLocalCycles: true,
+        });
+      if (remoteSyncVersion && isRemoteVersionNewer(remoteSyncVersion)) {
+        setOutdatedRemoteVersion(remoteSyncVersion);
+      }
       setDb(
         appendAuditLog(
           {
@@ -1178,7 +1277,7 @@ export default function App() {
       if (preservedLockedConflicts.length > 0) {
         setImportLockedConflicts(preservedLockedConflicts);
         notify(
-          `Importação concluída (${importedCounts.historicoFechamento} ciclos em Historico_Fechamento), mas ${preservedLockedConflicts.length} ciclo(s) travado(s) local(is) foi(ram) preservado(s). Confira o comparativo.`,
+          `Importação concluída (${importedCounts.historicoFechamento} ciclos em Historico_Fechamento), mas ${preservedLockedConflicts.length} ciclo(s) divergente(s) aguardam resolução no Diff.`,
           'warning'
         );
       } else {
@@ -1200,6 +1299,209 @@ export default function App() {
     } finally {
       setIsSyncing(false);
     }
+  };
+
+  // Diff-oriented Conflict Resolution: Per-row choices ("Manter App" | "Manter Planilha")
+  const handleApplyConflictRowChoices = (resolutions: CycleRowResolutionPayload[]) => {
+    if (!guardVersionWrite('Resolução de conflito por linha')) return;
+    if (resolutions.length === 0) {
+      setImportLockedConflicts([]);
+      return;
+    }
+
+    // Automatic safety snapshot in Backups BEFORE applying any resolution
+    handleCaptureSafetySnapshot(
+      `Backup pré-resolução de conflito por linha (${resolutions.map((r) => r.competencia).join(', ')})`
+    );
+    try {
+      downloadSafetySnapshotJson(
+        dbRef.current,
+        `Backups-pre-resolucao-diff-${resolutions[0]?.competencia || selectedCompetencia}`
+      );
+    } catch {
+      // Non-blocking inside sandboxed iframes
+    }
+
+    const actor = session?.email || 'master';
+    const nowIso = new Date().toISOString();
+    const conflictByComp = new Map(importLockedConflicts.map((c) => [c.competencia, c]));
+
+    setDb((prev) => {
+      let nextTxs = [...prev.transactions];
+      let nextTrash = [...prev.trash];
+      let nextTombstones = prev.tombstones || [];
+
+      for (const res of resolutions) {
+        const conflict = conflictByComp.get(res.competencia);
+        if (!conflict) continue;
+
+        const dropSet = new Set(res.dropAppIds);
+        const acceptSheetSet = new Set(res.acceptSheetIds);
+        const rejectSheetSet = new Set(res.rejectSheetIds);
+
+        // 1) Drop App-only rows where user picked "Manter Planilha"
+        if (dropSet.size > 0) {
+          const dropped = nextTxs.filter(
+            (tx) => tx.competencia === res.competencia && dropSet.has(tx.id)
+          );
+          nextTxs = nextTxs.filter(
+            (tx) => !(tx.competencia === res.competencia && dropSet.has(tx.id))
+          );
+          const trashBatch: TrashItem[] = dropped.map((original) => ({
+            id: generateId('TRASH'),
+            deletedAt: nowIso,
+            deletedBy: actor,
+            original,
+          }));
+          nextTrash = [...trashBatch, ...nextTrash].slice(0, 500);
+          if (!isCycleLocked(prev, res.competencia)) {
+            nextTombstones = appendTombstonesRespectingLock(
+              prev,
+              createTombstonesForTransactions(dropped, { deletedAt: nowIso })
+            );
+          }
+        }
+
+        // 2) Accept Sheet-only rows where user picked "Manter Planilha"
+        if (acceptSheetSet.size > 0 && conflict.sheetCycleTransactions) {
+          const toAdd = conflict.sheetCycleTransactions.filter((tx) => acceptSheetSet.has(tx.id));
+          if (toAdd.length > 0) {
+            const upserted = upsertTransactionsWithCanonicalMerge(nextTxs, toAdd);
+            nextTxs = upserted.transactions;
+          }
+        }
+
+        // 3) Reject Sheet-only rows where user picked "Manter App" (record tombstone if cycle is open)
+        if (rejectSheetSet.size > 0 && conflict.sheetCycleTransactions && !isCycleLocked(prev, res.competencia)) {
+          const rejected = conflict.sheetCycleTransactions.filter((tx) =>
+            rejectSheetSet.has(tx.id)
+          );
+          if (rejected.length > 0) {
+            nextTombstones = appendTombstonesRespectingLock(
+              prev,
+              createTombstonesForTransactions(rejected, { deletedAt: nowIso })
+            );
+          }
+        }
+
+        // 4) Apply modified-row choices ("Manter App" vs "Manter Planilha")
+        if (conflict.modifiedRows && conflict.modifiedRows.length > 0) {
+          for (const mod of conflict.modifiedRows) {
+            const picked = res.modifiedChoices[mod.local.id];
+            if (picked === 'sheet') {
+              nextTxs = nextTxs.map((tx) =>
+                tx.id === mod.local.id
+                  ? { ...mod.remote, id: mod.local.id, updatedAt: nowIso }
+                  : tx
+              );
+            }
+          }
+        }
+      }
+
+      const nextDb: LocalFinanceDB = {
+        ...prev,
+        transactions: nextTxs,
+        trash: nextTrash,
+        tombstones: nextTombstones,
+      };
+      return enqueuePendingSync(
+        appendAuditLog(
+          nextDb,
+          actor,
+          'Conflito de importação resolvido linha a linha',
+          `Ciclo(s): ${resolutions.map((r) => r.competencia).join(', ')}`
+        ),
+        'tx',
+        `Resolução de conflito Diff (${resolutions.map((r) => r.competencia).join(', ')})`
+      );
+    });
+
+    setImportLockedConflicts([]);
+    notify('Backup salvo e escolhas por linha aplicadas com sucesso.');
+  };
+
+  // Global Footer Action 1: "Usar Planilha como Fonte da Verdade" (with automatic Backups snapshot)
+  const handleUseSheetAsSourceOfTruth = () => {
+    if (importLockedConflicts.length === 0) return;
+    const comps = importLockedConflicts.map((c) => c.competencia);
+    handleCaptureSafetySnapshot(
+      `Backup pré-Fonte da Verdade Planilha (${comps.join(', ')})`
+    );
+    try {
+      downloadSafetySnapshotJson(
+        dbRef.current,
+        `Backups-pre-planilha-verdade-${comps[0] || selectedCompetencia}`
+      );
+    } catch {
+      // Non-blocking
+    }
+
+    const actor = session?.email || 'master';
+    const compSet = new Set(comps);
+    setDb((prev) => {
+      let nextTxs = prev.transactions.filter((tx) => !compSet.has(tx.competencia));
+      let nextTrfs = prev.interTransfers.filter((tr) => !compSet.has(tr.competencia));
+      const nextClosings = { ...prev.monthlyClosings };
+      const nextHist = { ...(prev.historicoFechamento || {}) };
+
+      for (const conflict of importLockedConflicts) {
+        if (conflict.sheetCycleTransactions) {
+          const upserted = upsertTransactionsWithCanonicalMerge(
+            nextTxs,
+            conflict.sheetCycleTransactions
+          );
+          nextTxs = upserted.transactions;
+        }
+        if (conflict.sheetCycleTransfers) {
+          nextTrfs = [...nextTrfs, ...conflict.sheetCycleTransfers];
+        }
+        if (conflict.sheetCycleClosing) {
+          nextClosings[conflict.competencia] = conflict.sheetCycleClosing;
+        }
+        if (conflict.sheetCycleHistorico) {
+          nextHist[conflict.competencia] = conflict.sheetCycleHistorico;
+        }
+      }
+
+      return appendAuditLog(
+        {
+          ...prev,
+          transactions: nextTxs,
+          interTransfers: nextTrfs,
+          monthlyClosings: nextClosings,
+          historicoFechamento: nextHist,
+          pendingSyncQueue: [],
+        },
+        actor,
+        'Usou Planilha como Fonte da Verdade',
+        `Ciclo(s) alinhado(s) pela planilha: ${comps.join(', ')}`
+      );
+    });
+
+    setImportLockedConflicts([]);
+    notify(
+      `Backup salvo em Backups. Planilha aplicada como fonte da verdade para ${comps.join(', ')}.`
+    );
+  };
+
+  // Global Footer Action 2: "Forçar Estado Local para Planilha" (with automatic Backups snapshot)
+  const handleForceLocalToSheet = async () => {
+    if (!guardVersionWrite('Forçar Estado Local para Planilha')) return;
+    const comps = importLockedConflicts.map((c) => c.competencia);
+    handleCaptureSafetySnapshot(
+      `Backup pré-Forçar Estado Local para Planilha (${comps.join(', ')})`
+    );
+    try {
+      downloadSafetySnapshotJson(
+        dbRef.current,
+        `Backups-pre-forcar-local-${comps[0] || selectedCompetencia}`
+      );
+    } catch {
+      // Non-blocking
+    }
+    await handlePushToSheetsNow();
+    setImportLockedConflicts([]);
   };
 
   // Master Maintenance: Wipe 100% of local app cache without touching Google Sheets or Google session
@@ -1364,6 +1666,7 @@ export default function App() {
   };
 
   const handleBulkTrashDuplicates = (txIds: string[], competencia: string) => {
+    if (!guardVersionWrite('Remoção de duplicidades')) return;
     if (accessStatus.role !== 'master' || txIds.length === 0) return;
     if (isCycleLocked(dbRef.current, competencia)) {
       notify(
@@ -1372,6 +1675,7 @@ export default function App() {
       );
       return;
     }
+    void forceServiceWorkerUpdate('bulk_trash_duplicates');
     const actor = session?.email || 'master';
     const idSet = new Set(txIds);
     const targets = dbRef.current.transactions.filter(
@@ -1387,23 +1691,28 @@ export default function App() {
         deletedBy: actor,
         original: t,
       }));
+      const nextTombstones = appendTombstonesRespectingLock(
+        prev,
+        createTombstonesForTransactions(targets, { deletedAt: nowIso })
+      );
       const next: LocalFinanceDB = {
         ...prev,
         transactions: prev.transactions.filter((t) => !removedSet.has(t.id)),
         trash: [...trashItems, ...prev.trash].slice(0, 300),
+        tombstones: nextTombstones,
       };
       return enqueuePendingSync(
         appendAuditLog(
           next,
           actor,
           'Duplicidades removidas em lote',
-          `${targets.length} cópia(s) movida(s) para a Lixeira (${competencia})`
+          `${targets.length} cópia(s) movida(s) para a Lixeira (${competencia}) com Tombstones registrados`
         ),
         'tx',
         `Lote anti-duplicidade: ${targets.length} cópia(s) removida(s)`
       );
     });
-    notify(`${targets.length} cópia(s) duplicada(s) movida(s) para a Lixeira.`);
+    notify(`${targets.length} cópia(s) duplicada(s) movida(s) para a Lixeira (Tombstones registrados).`);
   };
 
   const handleIgnoreDuplicatePairs = (pairIds: string[], competencia: string) => {
@@ -1685,9 +1994,12 @@ export default function App() {
     recurringRule?: RecurringExpenseRule,
     replaceTransactionIds?: string[]
   ) => {
+    if (!guardVersionWrite('Novo lançamento / importação')) return;
     const hasReplacements = Boolean(replaceTransactionIds && replaceTransactionIds.length > 0);
     if (txs.length === 0 && !recurringRule && !hasReplacements) return;
+    void forceServiceWorkerUpdate('pre_write_tx');
     const actor = session?.email || 'usuario';
+    const nowIso = new Date().toISOString();
     const replaceSet = new Set(replaceTransactionIds || []);
     const normalizedTxs = txs.map((tx) => {
       const norm = normalizeLeneToZeuText(tx.description);
@@ -1695,6 +2007,7 @@ export default function App() {
         ...tx,
         description: norm.normalized || tx.description,
         originalDescriptionAudit: tx.originalDescriptionAudit || norm.originalAudit,
+        updatedAt: tx.updatedAt || nowIso,
       };
     });
     setDb((prev) => {
@@ -1704,9 +2017,21 @@ export default function App() {
               (item) => !(replaceSet.has(item.id) && !isCycleLocked(prev, item.competencia))
             )
           : prev.transactions;
+      const candidateCompetencias = new Set<string>([
+        ...Object.keys(prev.lockedCycles || {}),
+        ...Object.keys(prev.monthlyClosings || {}),
+        ...Object.keys(prev.historicoFechamento || {}),
+        ...normalizedTxs.map((tx) => tx.competencia),
+      ]);
+      const lockedSet = new Set(
+        Array.from(candidateCompetencias).filter((comp) => isCycleLocked(prev, comp))
+      );
+      const upserted = upsertTransactionsWithCanonicalMerge(baseTransactions, normalizedTxs, {
+        lockedCompetencias: lockedSet,
+      });
       const draftNext: LocalFinanceDB = {
         ...prev,
-        transactions: [...baseTransactions, ...normalizedTxs],
+        transactions: upserted.transactions,
         recurringRules: recurringRule
           ? [...prev.recurringRules, recurringRule]
           : prev.recurringRules,
@@ -1719,9 +2044,11 @@ export default function App() {
           : normalizedTxs[0]?.captureOrigin === 'audio'
             ? '[Áudio] '
             : '';
-      const totalReplaced = replaceSet.size + cleaned.removedCount;
+      const totalReplaced = replaceSet.size + cleaned.removedCount + upserted.mergedCount;
       const replaceSuffix =
-        totalReplaced > 0 ? ` (${totalReplaced} projeção(ões) reconciliada(s)/removida(s))` : '';
+        totalReplaced > 0
+          ? ` (${upserted.mergedCount > 0 ? `${upserted.mergedCount} mesclado(s) via Upsert` : `${totalReplaced} projeção(ões) reconciliada(s)`})`
+          : '';
       const detail =
         normalizedTxs.length === 0
           ? `Limpeza automática de ${totalReplaced} projeção(ões) obsoleta(s)`
@@ -2793,6 +3120,7 @@ export default function App() {
     confirmCycleCode: string;
     syncDeletionToSheets: boolean;
   }) => {
+    if (!guardVersionWrite('Limpeza seletiva')) return;
     const { competencia, scope, confirmCycleCode, syncDeletionToSheets } = params;
     if (effectiveRole !== 'master') return;
     if (isCycleLocked(dbRef.current, competencia)) {
@@ -2802,6 +3130,7 @@ export default function App() {
       );
       return;
     }
+    void forceServiceWorkerUpdate('scoped_cleanup');
 
     // Mandatory automatic safety snapshot in Backups BEFORE removing any item
     handleCaptureSafetySnapshot(
@@ -3198,6 +3527,7 @@ export default function App() {
   };
 
   const handleDeleteTransaction = (tx: FinanceTransaction, scope: 'single' | 'future') => {
+    if (!guardVersionWrite('Exclusão de lançamento')) return;
     if (isCycleLocked(dbRef.current, tx.competencia)) {
       notify(
         `O ciclo ${tx.competencia} está fechado. Use "Reabrir para ajuste" no Fechamento (com motivo).`,
@@ -3213,6 +3543,7 @@ export default function App() {
         return;
       }
     }
+    void forceServiceWorkerUpdate('delete_transaction');
     const deletedAt = new Date().toISOString();
 
     setDb((prev) => {
@@ -3224,12 +3555,12 @@ export default function App() {
         if (scope === 'future') {
           removed = prev.transactions.filter(
             (item) =>
-              item.recurringRuleId === tx.recurringRuleId && item.competencia >= tx.competencia
+              item.recurringRuleId === tx.recurringRuleId &&
+              item.competencia >= tx.competencia &&
+              !isCycleLocked(prev, item.competencia)
           );
-          nextTransactions = prev.transactions.filter(
-            (item) =>
-              !(item.recurringRuleId === tx.recurringRuleId && item.competencia >= tx.competencia)
-          );
+          const remIds = new Set(removed.map((r) => r.id));
+          nextTransactions = prev.transactions.filter((item) => !remIds.has(item.id));
           nextRules = prev.recurringRules.map((rule) =>
             rule.id === tx.recurringRuleId ? { ...rule, active: false } : rule
           );
@@ -3249,11 +3580,13 @@ export default function App() {
         }
       } else if (scope === 'future') {
         removed = prev.transactions.filter(
-          (item) => item.groupId === tx.groupId && item.competencia >= tx.competencia
+          (item) =>
+            item.groupId === tx.groupId &&
+            item.competencia >= tx.competencia &&
+            !isCycleLocked(prev, item.competencia)
         );
-        nextTransactions = prev.transactions.filter(
-          (item) => !(item.groupId === tx.groupId && item.competencia >= tx.competencia)
-        );
+        const remIds = new Set(removed.map((r) => r.id));
+        nextTransactions = prev.transactions.filter((item) => !remIds.has(item.id));
       } else {
         removed = prev.transactions.filter((item) => item.id === tx.id);
         nextTransactions = prev.transactions.filter((item) => item.id !== tx.id);
@@ -3265,19 +3598,24 @@ export default function App() {
         deletedBy,
         original,
       }));
+      const nextTombstones = appendTombstonesRespectingLock(
+        prev,
+        createTombstonesForTransactions(removed, { deletedAt })
+      );
 
       const next: LocalFinanceDB = {
         ...prev,
         transactions: nextTransactions,
         recurringRules: nextRules,
         trash: [...newTrashItems, ...prev.trash].slice(0, 300),
+        tombstones: nextTombstones,
       };
       return enqueuePendingSync(
         appendAuditLog(
           next,
           deletedBy,
           scope === 'future' ? 'Excluiu item e futuros' : 'Movido para Lixeira',
-          tx.description
+          `${tx.description} (Tombstone registrado)`
         ),
         'tx',
         tx.description
@@ -3286,8 +3624,8 @@ export default function App() {
 
     notify(
       scope === 'future'
-        ? 'Lançamento atual e futuros movidos para a Lixeira.'
-        : 'Lançamento movido para a Lixeira.'
+        ? 'Lançamento atual e futuros movidos para a Lixeira (Tombstone registrado).'
+        : 'Lançamento movido para a Lixeira (Tombstone registrado).'
     );
   };
 
@@ -4059,6 +4397,34 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full max-w-full bg-[#F4F6F8] dark:bg-[#0B0F17] text-[#0F172A] dark:text-[#F8FAFC] flex flex-col">
+      {/* Mandatory Version / Schema Reload Banner when local PWA bundle is behind remote Sheets write */}
+      {outdatedRemoteVersion && isRemoteVersionNewer(outdatedRemoteVersion) && (
+        <div
+          role="alert"
+          className="print:hidden fixed top-14 inset-x-0 z-50 bg-[#B91C1C] text-white border-b border-[#7F1D1D] shadow-lg px-4 py-2.5"
+        >
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <p className="leading-snug">
+                <strong>Atualização obrigatória do App:</strong> sua versão local ({APP_VERSION} ·
+                schema v{SCHEMA_VERSION}) está atrás da última escrita na planilha (
+                {outdatedRemoteVersion.appVersion} · schema v{outdatedRemoteVersion.schemaVersion}).
+                Escrita local bloqueada para evitar conflitos e duplicidades.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void forceReloadToLatestBundle()}
+              className="min-h-[34px] px-3.5 rounded-lg bg-white text-[#B91C1C] hover:bg-[#FEE2E2] font-extrabold text-xs inline-flex items-center gap-1.5 shrink-0 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Atualizar e Recarregar agora
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* FIXED Top Header — Never has overflow-hidden ancestors */}
       <header className="print:hidden fixed top-0 inset-x-0 z-40 bg-white/95 dark:bg-[#141B29]/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-[#243044]">
         {/* Mobile Compact Header (< md, or forced when displayMode === 'compact'): ONLY "InHouse" + Sync dot (+ discreet pending count) + ? + Gear */}
@@ -5088,145 +5454,17 @@ export default function App() {
         onBeforeBatchSnapshot={handleCaptureSafetySnapshot}
       />
 
-      {/* Conflict / Comparison Modal when locked local cycles (e.g. Dezembro 2026) are protected during overwrite import */}
+      {/* Diff-oriented Import Conflict Resolution Modal */}
       {importLockedConflicts.length > 0 && effectiveRole === 'master' && (
-        <div
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="locked-import-conflict-title"
-        >
-          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#141B29] border border-[#F59E0B]/50 rounded-2xl shadow-2xl p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#FEF3C7] dark:bg-[#F59E0B]/15 text-[#B45309] dark:text-[#F59E0B] flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <h2
-                  id="locked-import-conflict-title"
-                  className="text-base font-extrabold text-[#0F172A] dark:text-[#F8FAFC]"
-                >
-                  Conflito na Importação — Ciclo(s) Travado(s) Preservado(s)
-                </h2>
-                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-1 leading-relaxed">
-                  Os ciclos abaixo já estavam <strong>travados localmente com lançamentos no App</strong>.
-                  Para evitar perda de dados ou sobrescrita com R$ 0,00, os lançamentos locais foram{' '}
-                  <strong>mantidos intactos</strong>. Revise o comparativo com a planilha:
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              {importLockedConflicts.map((item) => (
-                <div
-                  key={item.competencia}
-                  className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-extrabold text-[#0F172A] dark:text-[#F8FAFC]">
-                        {formatCompetenciaLong(item.competencia)} ({item.competencia})
-                      </p>
-                      <p className="text-[11px] text-[#B45309] dark:text-[#F59E0B] font-semibold mt-0.5">
-                        {item.reason}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedCompetencia(item.competencia);
-                        setActiveTab('fechamento');
-                        setImportLockedConflicts([]);
-                      }}
-                      className="min-h-[34px] px-3 rounded-lg bg-[#0057B8] hover:bg-[#004694] text-white text-[11px] font-bold transition-colors"
-                    >
-                      Abrir Fechamento
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                    <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#047857]/30 p-3 space-y-1">
-                      <p className="text-[11px] font-bold text-[#047857] dark:text-[#10B981]">
-                        App Local (Preservado)
-                      </p>
-                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        {item.localTransactionsCount} saída(s) · {item.localTransfersCount} entrada(s)
-                      </p>
-                      <div className="grid grid-cols-3 gap-1.5 pt-1 num-value text-[11px]">
-                        <div>
-                          <span className="block text-[10px] text-[#64748B]">Entradas</span>
-                          <strong>{formatMoney(item.localEntradasInter, hideValues)}</strong>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] text-[#64748B]">Saídas</span>
-                          <strong>{formatMoney(item.localSaidasTotal, hideValues)}</strong>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] text-[#64748B]">Líquido</span>
-                          <strong
-                            className={
-                              item.localLiquido >= 0
-                                ? 'text-[#047857] dark:text-[#10B981]'
-                                : 'text-[#B91C1C] dark:text-[#EF4444]'
-                            }
-                          >
-                            {formatMoney(item.localLiquido, hideValues)}
-                          </strong>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-3 space-y-1">
-                      <p className="text-[11px] font-bold text-[#475569] dark:text-[#94A3B8]">
-                        Planilha Google{' '}
-                        {item.sheetHistoricoStatus ? `(${item.sheetHistoricoStatus})` : ''}
-                      </p>
-                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        {item.sheetTransactionsCount} saída(s) · {item.sheetTransfersCount} entrada(s)
-                      </p>
-                      <div className="grid grid-cols-3 gap-1.5 pt-1 num-value text-[11px]">
-                        <div>
-                          <span className="block text-[10px] text-[#64748B]">Entradas</span>
-                          <strong>{formatMoney(item.sheetEntradasInter, hideValues)}</strong>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] text-[#64748B]">Saídas</span>
-                          <strong>{formatMoney(item.sheetSaidasTotal, hideValues)}</strong>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] text-[#64748B]">Líquido</span>
-                          <strong>{formatMoney(item.sheetLiquido, hideValues)}</strong>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
-              <button
-                type="button"
-                onClick={() => {
-                  const firstComp = importLockedConflicts[0]?.competencia;
-                  if (firstComp) setSelectedCompetencia(firstComp);
-                  setImportLockedConflicts([]);
-                  setSettingsOpen(true);
-                }}
-                className="min-h-[40px] px-3.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F4F6F8] dark:hover:bg-[#1D273B]"
-              >
-                Abrir Comparativo App × Planilha
-              </button>
-              <button
-                type="button"
-                onClick={() => setImportLockedConflicts([])}
-                className="min-h-[40px] px-4 rounded-xl bg-[#0057B8] hover:bg-[#004694] text-white text-xs font-bold transition-colors"
-              >
-                Entendido — Manter dados locais preservados
-              </button>
-            </div>
-          </div>
-        </div>
+        <ImportConflictDiffModal
+          conflicts={importLockedConflicts}
+          hideValues={hideValues}
+          isSyncing={isSyncing}
+          onClose={() => setImportLockedConflicts([])}
+          onApplyRowChoices={handleApplyConflictRowChoices}
+          onUseSheetAsTruth={handleUseSheetAsSourceOfTruth}
+          onForceLocalToSheet={handleForceLocalToSheet}
+        />
       )}
     </div>
   );

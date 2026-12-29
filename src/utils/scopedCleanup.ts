@@ -16,6 +16,11 @@ import {
 } from '../storage/localDb';
 import { generateId } from './format';
 import { buildAuditCanonicalKey, isZeuLinkedComponent } from './duplicityAudit';
+import {
+  appendTombstonesRespectingLock,
+  createTombstonesForTransactions,
+  createTombstonesForTransfers,
+} from './syncTombstones';
 
 export type CleanupScopeId =
   | 'cartao_atacadao'
@@ -350,6 +355,7 @@ export function applyScopedCleanupToDB(
   let nextPendingDeletedTxIds = db.pendingDeletedTransactionIds || [];
   let nextPendingDeletedCanon = db.pendingDeletedCanonicalKeys || [];
   let nextPendingDeletedTrfIds = db.pendingDeletedTransferIds || [];
+  let nextTombstones = db.tombstones || [];
   let tombstonesRecorded = 0;
 
   if (syncDeletionToSheets) {
@@ -370,6 +376,12 @@ export function applyScopedCleanupToDB(
     nextPendingDeletedTxIds = Array.from(txIdSet).slice(-1500);
     nextPendingDeletedCanon = Array.from(canonSet).slice(-1500);
     nextPendingDeletedTrfIds = Array.from(trfIdSet).slice(-500);
+
+    const createdTombstones = [
+      ...createTombstonesForTransactions(preview.matchedTransactions, { deletedAt: nowIso }),
+      ...createTombstonesForTransfers(preview.matchedTransfers, { deletedAt: nowIso }),
+    ];
+    nextTombstones = appendTombstonesRespectingLock(db, createdTombstones);
   }
 
   let nextDb: LocalFinanceDB = {
@@ -378,6 +390,7 @@ export function applyScopedCleanupToDB(
     interTransfers: db.interTransfers.filter((tr) => !removeTransferIds.has(tr.id)),
     monthlyRevenues: nextMonthlyRevenues,
     trash: [...trashItems, ...db.trash].slice(0, 500),
+    tombstones: nextTombstones,
     pendingDeletedTransactionIds: nextPendingDeletedTxIds,
     pendingDeletedCanonicalKeys: nextPendingDeletedCanon,
     pendingDeletedTransferIds: nextPendingDeletedTrfIds,

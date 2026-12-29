@@ -46,6 +46,7 @@ import {
   type RecurringExpenseRule,
   type SheetExpenseType,
   type ShoppbudTracker,
+  type SyncTombstone,
   type TransactionOriginBadge,
   type UserRole,
   type ZeuSaidaLineType,
@@ -926,25 +927,194 @@ export function splitInstallmentsExact(totalAmount: number, totalInstallments: n
   return Array.from({ length: count }, (_, idx) => (idx === 0 ? firstCents : baseCents) / 100);
 }
 
-export function normalizeDescriptionForKey(description: string): string {
-  return (description || '')
+const STORE_CITY_UF_TOKENS = new Set([
+  'salvador',
+  'pituba',
+  'palmas',
+  'paralela',
+  'lauro',
+  'freitas',
+  'feira',
+  'santana',
+  'camacari',
+  'amargosa',
+  'iguatemi',
+  'itaigara',
+  'barra',
+  'brotas',
+  'stella',
+  'maris',
+  'itapua',
+  'cajazeiras',
+  'simoes',
+  'filho',
+  'brasilia',
+  'recife',
+  'fortaleza',
+  'aracaju',
+  'maceio',
+  'curitiba',
+  'goiania',
+  'ba',
+  'to',
+  'sp',
+  'rj',
+  'mg',
+  'df',
+  'pe',
+  'ce',
+  'se',
+  'al',
+  'go',
+  'pr',
+  'sc',
+  'rs',
+  'es',
+  'pa',
+  'am',
+  'ma',
+  'pi',
+  'pb',
+  'rn',
+  'mt',
+  'ms',
+  'ro',
+  'rr',
+  'ap',
+  'ac',
+  'br',
+  'bra',
+  'brasil',
+  'ltda',
+  'sa',
+  'me',
+  'epp',
+  'eireli',
+  'comercio',
+  'comercial',
+  'supermercados',
+  'supermercado',
+  'atacadista',
+]);
+
+/**
+ * Normalizes a merchant / store description into a deterministic `storeSlug`:
+ * - Lowercase, accent-free
+ * - Removes installment markers (k/N), masked card numbers, branch codes (LJ12, FILIAL 04, LOJA 03)
+ * - Removes common city/neighborhood/UF suffixes (SALVADOR, PITUBA, PALMAS, BA, TO, etc.)
+ * - Collapses known wholesale & seasonal aliases (Atacadão, Assaí, Atakarejo, Americanas, Picolé)
+ * - Preserves Zeu 2-line distinction (`comissao_20` vs `fixo_mensal`) so Zeu lines NEVER collide.
+ */
+export function normalizeStoreSlug(
+  description: string,
+  options?: { tipoLinhaZeu?: ZeuSaidaLineType; repasseZeuId?: string }
+): string {
+  const raw = (description || '')
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    // Normalize legacy Lene / Zelu to canonical Zeu across filters, keys & aggregations
+    // Normalize legacy Lene / Zelu to canonical Zeu
     .replace(/\b(lene|zelu)\b/g, 'zeu')
     // Strip installment markers in descriptions before hashing
     .replace(/\(?\s*parc(?:ela)?\.?\s*\d{1,2}\s*(?:de|\/|-)\s*\d{1,2}\s*\)?/gi, ' ')
     .replace(/[-–—]?\s*\d{1,2}\s*[-]?\s*\/\s*\d{1,2}\b/g, ' ')
     // Strip masked card numbers (e.g. 5497****2042)
     .replace(/\b\d{4}\*+\d{4}\b/g, ' ')
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 40);
+    // Strip branch / store / PDV / checkout suffixes (LJ01, LJ 142, LOJA 3, FILIAL 02, FL 05, UNID 2)
+    .replace(/\b(?:lj|loja|filial|fl|unid(?:ade)?|pdv|cx|box|num|nr?)\s*[-#:.]?\s*\d+\b/gi, ' ')
+    .replace(/\blj\d+\b/gi, ' ')
+    // Strip multi-word city names
+    .replace(/\b(?:lauro\s+de\s+freitas|feira\s+de\s+santana|simoes\s+filho|sao\s+paulo|rio\s+de\s+janeiro|belo\s+horizonte|stella\s+maris)\b/gi, ' ');
+
+  // Detect Zeu 2-line component to guarantee zero collision between Comissão 20% and Fixo Mensal
+  const inferredZeuSuffix =
+    options?.tipoLinhaZeu === 'comissao_20' || (/\bzeu\b/.test(raw) && /(comiss|20%)/.test(raw))
+      ? 'zeu_comissao20'
+      : options?.tipoLinhaZeu === 'fixo_mensal' ||
+          (/\bzeu\b/.test(raw) && /(fixo|mensal|pro[-\s]?labore|monitoramento)/.test(raw))
+        ? 'zeu_fixomensal'
+        : null;
+  if (inferredZeuSuffix) {
+    return inferredZeuSuffix;
+  }
+
+  // Seasonal Picolé canonical slug
+  if (/\bpicole(?:s)?\b/.test(raw) || /\bpicole\b/.test(raw.replace(/[^a-z0-9]+/g, ' '))) {
+    return 'picole';
+  }
+
+  // Known wholesale canonical aliases
+  if (/\batacadao\b/.test(raw)) return 'atacadao';
+  if (/\b(?:assai|sendas)\b/.test(raw)) return 'assai';
+  if (/\batakarejo\b/.test(raw)) return 'atakarejo';
+  if (/\b(?:lojas\s+)?americanas\b/.test(raw)) return 'americanas';
+  if (/\bmix\s*mateus\b/.test(raw)) return 'mixmateus';
+  if (/\bsam'?s\s*club\b/.test(raw)) return 'samsclub';
+
+  const tokens = raw
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => {
+      if (!tok) return false;
+      if (STORE_CITY_UF_TOKENS.has(tok)) return false;
+      // Drop pure trailing store numbers (2 to 5 digits) like "142", "0012"
+      if (/^\d{2,5}$/.test(tok)) return false;
+      return true;
+    });
+
+  const slug = tokens.join('').slice(0, 36);
+  if (slug) return slug;
+
+  // Fallback if all tokens were stripped
+  return raw.replace(/[^a-z0-9]/g, '').slice(0, 36) || 'item';
+}
+
+export function normalizeDescriptionForKey(description: string): string {
+  return normalizeStoreSlug(description);
+}
+
+export function normalizeChannelSlug(cardName?: string): string {
+  const norm = (cardName || 'fixo')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '');
+  if (!norm) return 'fixo';
+  if (norm.includes('atacadao')) return 'cartaoatacadao';
+  if (norm.includes('inter')) return 'bancointer';
+  if (norm.includes('evandro')) return 'cartaoevandro';
+  if (norm.includes('boleto')) return 'boleto';
+  if (norm.includes('pix')) return 'pix';
+  return norm;
+}
+
+export function normalizeInstallmentToken(
+  installmentNumber?: number,
+  totalInstallments?: number
+): string {
+  const instNum = Math.max(1, Math.round(installmentNumber || 1));
+  const instTotal = Math.max(instNum, Math.round(totalInstallments || 1));
+  return instTotal <= 1 ? 'avista' : `${instNum}/${instTotal}`;
+}
+
+export interface ParsedCanonicalKeyParts {
+  channelSlug: string;
+  cycleKey: string;
+  storeSlug: string;
+  installment: string;
+  amountBucket: number; // signed integer cents
+  dateBucket: string; // YYYY-MM-DD (or '' if legacy key without date)
 }
 
 /**
- * Canonical unique key:
- * cartao + mes_competencia + descricao_normalizada + numero_parcela + total_parcelas + valor_absoluto
+ * Normalized Canonical Key (Upsert & Tombstone identity):
+ * channelSlug|cycleKey|storeSlug|installment|amountBucket|dateBucket
+ *
+ * - storeSlug: lowercase, accent-free, strips branch/city/UF suffixes (LJ\d+, SALVADOR, PITUBA, PALMAS...)
+ * - installment: normalized k/N or 'avista' (when 1/1)
+ * - amountBucket: signed integer cents (±1 cent tolerance evaluated on collision)
+ * - dateBucket: ISO YYYY-MM-DD (±1 day tolerance evaluated on collision within same cycle + channel)
  */
 export function buildCanonicalKey(params: {
   cardName?: string;
@@ -953,17 +1123,95 @@ export function buildCanonicalKey(params: {
   installmentNumber: number;
   totalInstallments: number;
   amount: number;
+  purchaseDate?: string;
+  tipoLinhaZeu?: ZeuSaidaLineType;
+  repasseZeuId?: string;
 }): string {
-  const normCard = (params.cardName || 'fixo')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '');
-  const normDesc = normalizeDescriptionForKey(params.description);
-  const absCents = Math.abs(Math.round(params.amount * 100));
-  const instNum = Math.max(1, Math.round(params.installmentNumber || 1));
-  const instTotal = Math.max(instNum, Math.round(params.totalInstallments || 1));
-  return `${normCard}|${params.competencia}|${normDesc}|${instNum}|${instTotal}|${absCents}`;
+  const channelSlug = normalizeChannelSlug(params.cardName);
+  const cycleKey = (params.competencia || '').trim();
+  const storeSlug = normalizeStoreSlug(params.description, {
+    tipoLinhaZeu: params.tipoLinhaZeu,
+    repasseZeuId: params.repasseZeuId,
+  });
+  const installment = normalizeInstallmentToken(
+    params.installmentNumber,
+    params.totalInstallments
+  );
+  const signedCents = Math.round(Number(params.amount || 0) * 100);
+  const dateBucket =
+    (params.purchaseDate ? normalizeToISODate(params.purchaseDate) : '') ||
+    (/^\d{4}-\d{2}$/.test(cycleKey) ? `${cycleKey}-01` : '0000-00-00');
+
+  return `${channelSlug}|${cycleKey}|${storeSlug}|${installment}|${signedCents}|${dateBucket}`;
+}
+
+export function parseCanonicalKey(key: string): ParsedCanonicalKeyParts | null {
+  if (!key || !key.includes('|')) return null;
+  const parts = key.split('|');
+  // New 6-part format: channelSlug|cycleKey|storeSlug|installment|amountBucket|dateBucket
+  if (parts.length === 6 && (parts[3] === 'avista' || /^\d+\/\d+$/.test(parts[3]))) {
+    const amountBucket = Number.parseInt(parts[4], 10);
+    if (!Number.isFinite(amountBucket)) return null;
+    return {
+      channelSlug: parts[0],
+      cycleKey: parts[1],
+      storeSlug: parts[2],
+      installment: parts[3],
+      amountBucket,
+      dateBucket: parts[5] || '',
+    };
+  }
+  // Legacy 6-part format: normCard|competencia|normDesc|instNum|instTotal|absCents
+  if (parts.length === 6 && /^\d+$/.test(parts[3]) && /^\d+$/.test(parts[4])) {
+    const instNum = Number.parseInt(parts[3], 10) || 1;
+    const instTotal = Number.parseInt(parts[4], 10) || 1;
+    const amountBucket = Number.parseInt(parts[5], 10);
+    if (!Number.isFinite(amountBucket)) return null;
+    return {
+      channelSlug: normalizeChannelSlug(parts[0]),
+      cycleKey: parts[1],
+      storeSlug: parts[2],
+      installment: normalizeInstallmentToken(instNum, instTotal),
+      amountBucket,
+      dateBucket: '',
+    };
+  }
+  return null;
+}
+
+export function canonicalKeysCollide(keyA: string, keyB: string): boolean {
+  if (!keyA || !keyB) return false;
+  if (keyA === keyB) return true;
+  const a = parseCanonicalKey(keyA);
+  const b = parseCanonicalKey(keyB);
+  if (!a || !b) return false;
+  if (a.cycleKey !== b.cycleKey) return false;
+  if (a.channelSlug !== b.channelSlug) return false;
+  if (a.installment !== b.installment) return false;
+  // Never collide Zeu comissao_20 with Zeu fixo_mensal
+  if (
+    (a.storeSlug === 'zeu_comissao20' && b.storeSlug === 'zeu_fixomensal') ||
+    (a.storeSlug === 'zeu_fixomensal' && b.storeSlug === 'zeu_comissao20')
+  ) {
+    return false;
+  }
+  const sameStore =
+    a.storeSlug === b.storeSlug ||
+    (a.storeSlug.length >= 5 &&
+      b.storeSlug.length >= 5 &&
+      (a.storeSlug.includes(b.storeSlug) || b.storeSlug.includes(a.storeSlug)));
+  if (!sameStore) return false;
+  // Amount tolerance: ±1 centavo
+  if (Math.abs(a.amountBucket - b.amountBucket) > 1) return false;
+  // Date tolerance: ±1 day (if both keys carry valid dates)
+  if (
+    /^\d{4}-\d{2}-\d{2}$/.test(a.dateBucket) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(b.dateBucket) &&
+    isoDateDiffDays(a.dateBucket, b.dateBucket) > 1
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function buildFingerprint(params: {
@@ -973,6 +1221,9 @@ export function buildFingerprint(params: {
   competencia: string;
   installmentNumber: number;
   totalInstallments: number;
+  purchaseDate?: string;
+  tipoLinhaZeu?: ZeuSaidaLineType;
+  repasseZeuId?: string;
 }): string {
   return buildCanonicalKey(params);
 }
@@ -985,7 +1236,193 @@ export function getTransactionCanonicalKey(tx: FinanceTransaction): string {
     installmentNumber: tx.installmentNumber,
     totalInstallments: tx.totalInstallments,
     amount: tx.amount,
+    purchaseDate: tx.purchaseDate || tx.dueDate,
+    tipoLinhaZeu: tx.tipoLinhaZeu,
+    repasseZeuId: tx.repasseZeuId,
   });
+}
+
+function isInvoiceImportedOrigin(tx: FinanceTransaction): boolean {
+  return (
+    tx.origemLancamento === 'fatura_importada' ||
+    tx.origem === 'importado_fatura' ||
+    tx.source === 'import'
+  );
+}
+
+/**
+ * Merges two colliding transactions into a single canonical record on Upsert:
+ * - Preserves `checked = true` (status = Pago) if either side is paid
+ * - Prioritizes `origem = fatura_importada` metadata (cardMask, invoiceDueDate, antiDuplicateKey, grupoParcelamentoId)
+ * - Enforces Picolé seasonal rule (`isRecurring = false`)
+ * - Preserves existing stable ID to prevent duplicate rows
+ */
+export function mergeCollidingTransactions(
+  existing: FinanceTransaction,
+  incoming: FinanceTransaction
+): FinanceTransaction {
+  const existingIsInvoice = isInvoiceImportedOrigin(existing);
+  const incomingIsInvoice = isInvoiceImportedOrigin(incoming);
+  const preferIncomingBase = incomingIsInvoice && !existingIsInvoice;
+  const primary = preferIncomingBase ? incoming : existing;
+  const secondary = preferIncomingBase ? existing : incoming;
+
+  const isPaid = Boolean(existing.checked || incoming.checked);
+  const paidSource = existing.checked ? existing : incoming.checked ? incoming : primary;
+  const resolvedAmount = preferIncomingBase ? incoming.amount : existing.amount;
+  const nowIso = new Date().toISOString();
+  const latestUpdatedAt = [existing.updatedAt, incoming.updatedAt, nowIso]
+    .filter((v): v is string => Boolean(v))
+    .sort()
+    .pop();
+
+  const mergedBase: FinanceTransaction = {
+    ...secondary,
+    ...primary,
+    id: existing.id, // Always keep existing ID for true in-place Upsert
+    groupId: primary.groupId || secondary.groupId,
+    grupoParcelamentoId: primary.grupoParcelamentoId || secondary.grupoParcelamentoId,
+    description: primary.description || secondary.description,
+    amount: resolvedAmount,
+    checked: isPaid,
+    paidAmount: isPaid
+      ? Number((paidSource.paidAmount || resolvedAmount).toFixed(2))
+      : primary.paidAmount ?? 0,
+    checkedAt: isPaid
+      ? paidSource.checkedAt || primary.checkedAt || secondary.checkedAt
+      : undefined,
+    projectedStatus:
+      primary.projectedStatus === 'Realizado' || secondary.projectedStatus === 'Realizado' || isPaid
+        ? 'Realizado'
+        : primary.projectedStatus || secondary.projectedStatus,
+    origemLancamento:
+      existingIsInvoice || incomingIsInvoice
+        ? 'fatura_importada'
+        : primary.origemLancamento || secondary.origemLancamento,
+    origem:
+      existingIsInvoice || incomingIsInvoice
+        ? 'importado_fatura'
+        : primary.origem || secondary.origem,
+    source:
+      existingIsInvoice || incomingIsInvoice ? 'import' : primary.source || secondary.source,
+    cardMask: primary.cardMask || secondary.cardMask,
+    invoiceDueDate: primary.invoiceDueDate || secondary.invoiceDueDate,
+    antiDuplicateKey: primary.antiDuplicateKey || secondary.antiDuplicateKey,
+    evandroConferenciaStatus:
+      existing.evandroConferenciaStatus === 'aprovado_pix' ||
+      incoming.evandroConferenciaStatus === 'aprovado_pix'
+        ? 'aprovado_pix'
+        : primary.evandroConferenciaStatus || secondary.evandroConferenciaStatus,
+    evandroNatureza: primary.evandroNatureza || secondary.evandroNatureza,
+    isPartnerAdvance: existing.isPartnerAdvance || incoming.isPartnerAdvance ? true : undefined,
+    repasseZeuId: primary.repasseZeuId || secondary.repasseZeuId,
+    tipoLinhaZeu: primary.tipoLinhaZeu || secondary.tipoLinhaZeu,
+    note: primary.note || secondary.note,
+    updatedAt: latestUpdatedAt,
+  };
+
+  // Domain invariant: Picolé is ALWAYS seasonal/avulso (never recurring)
+  if (isPicoleSeasonalTransaction(mergedBase)) {
+    mergedBase.isRecurring = false;
+    mergedBase.recurringRuleId = undefined;
+    mergedBase.serieRecorrenciaId = undefined;
+  }
+
+  mergedBase.fingerprint = getTransactionCanonicalKey(mergedBase);
+  return mergedBase;
+}
+
+/**
+ * Checks if two transactions belong to the same Zeu linked payout block with distinct line types
+ * (`comissao_20` vs `fixo_mensal`). Such pairs MUST NEVER collide.
+ */
+function isDistinctZeuPair(a: FinanceTransaction, b: FinanceTransaction): boolean {
+  const aIsZeu = Boolean(a.repasseZeuId || a.tipoLinhaZeu);
+  const bIsZeu = Boolean(b.repasseZeuId || b.tipoLinhaZeu);
+  if (!aIsZeu || !bIsZeu) return false;
+  if (a.tipoLinhaZeu && b.tipoLinhaZeu && a.tipoLinhaZeu !== b.tipoLinhaZeu) return true;
+  if (a.repasseZeuId && b.repasseZeuId && a.repasseZeuId === b.repasseZeuId && a.id !== b.id) {
+    return a.tipoLinhaZeu !== b.tipoLinhaZeu;
+  }
+  return false;
+}
+
+/**
+ * Finds an existing transaction colliding with `incoming` via exact ID or normalized canonical key
+ * (storeSlug + ±1 centavo + ±1 dia + installment k/N or avista + same cycle + same card/channel).
+ * Never collides distinct Zeu 2-line components (`comissao_20` vs `fixo_mensal`).
+ */
+export function findCanonicalCollisionIndex(
+  incoming: FinanceTransaction,
+  existingList: FinanceTransaction[]
+): number {
+  const byIdIdx = existingList.findIndex((tx) => tx.id === incoming.id);
+  if (byIdIdx !== -1) return byIdIdx;
+
+  // Explicit user override ("Importar mesmo assim") bypasses canonical merge
+  if (incoming.antiDupOverride) return -1;
+
+  const incomingKey = getTransactionCanonicalKey(incoming);
+  for (let i = 0; i < existingList.length; i += 1) {
+    const existing = existingList[i];
+    if (existing.competencia !== incoming.competencia) continue;
+    if (isDistinctZeuPair(existing, incoming)) continue;
+    const existingKey = getTransactionCanonicalKey(existing);
+    if (canonicalKeysCollide(existingKey, incomingKey)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Canonical Upsert engine for transaction ingestion (manual, quick entry, invoice import, sheets sync).
+ * On collision, performs in-place metadata merge (prioritizing `Pago` and `fatura_importada`) instead of insert.
+ */
+export function upsertTransactionsWithCanonicalMerge(
+  existingTransactions: FinanceTransaction[],
+  incomingTransactions: FinanceTransaction[],
+  options?: { lockedCompetencias?: Set<string> }
+): {
+  transactions: FinanceTransaction[];
+  insertedCount: number;
+  mergedCount: number;
+  skippedLockedCount: number;
+} {
+  const result = [...existingTransactions];
+  let insertedCount = 0;
+  let mergedCount = 0;
+  let skippedLockedCount = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const rawIncoming of incomingTransactions) {
+    if (options?.lockedCompetencias?.has(rawIncoming.competencia)) {
+      skippedLockedCount += 1;
+      continue;
+    }
+
+    const incoming: FinanceTransaction = {
+      ...rawIncoming,
+      updatedAt: rawIncoming.updatedAt || nowIso,
+    };
+    if (isPicoleSeasonalTransaction(incoming)) {
+      incoming.isRecurring = false;
+      incoming.recurringRuleId = undefined;
+      incoming.serieRecorrenciaId = undefined;
+    }
+    incoming.fingerprint = getTransactionCanonicalKey(incoming);
+
+    const collisionIdx = findCanonicalCollisionIndex(incoming, result);
+    if (collisionIdx !== -1) {
+      result[collisionIdx] = mergeCollidingTransactions(result[collisionIdx], incoming);
+      mergedCount += 1;
+    } else {
+      result.push(incoming);
+      insertedCount += 1;
+    }
+  }
+
+  return { transactions: result, insertedCount, mergedCount, skippedLockedCount };
 }
 
 /**

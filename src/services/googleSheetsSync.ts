@@ -15,6 +15,7 @@ import {
   type EvandroReportSnapshot,
   type FinanceTransaction,
   type HistoricalClosingSummary,
+  type ImportConflictModifiedRow,
   type InterTransferEntry,
   type InterTransferOrigin,
   type LocalFinanceDB,
@@ -23,12 +24,14 @@ import {
   type MonthlyPaymentTemplateItem,
   type PaymentMethod,
   type RecurringExpenseRule,
+  type RemoteSyncVersionMeta,
   type SheetComparisonReport,
   type SheetConflictItem,
   type SheetDuplicateItem,
   type SheetExpenseType,
   type ShoppbudTracker,
   type SpreadsheetLinkStatus,
+  type SyncTombstone,
   type TrashItem,
 } from '../types/finance';
 import {
@@ -39,6 +42,7 @@ import {
   computeMonthTotals,
   computePartnership7030Split,
   DEFAULT_CARDS,
+  findCanonicalCollisionIndex,
   findMonthDuplicateMap,
   formatCategoryCell,
   getAllCards,
@@ -52,7 +56,9 @@ import {
   inferSheetExpenseType,
   inferZeuLineType,
   isCycleLocked,
+  isPicoleSeasonalTransaction,
   mapLegacyCategoryToTaxonomy,
+  mergeCollidingTransactions,
   normalizeDescriptionForKey,
   normalizeLeneToZeuText,
   normalizeQuickSuggestionsList,
@@ -60,6 +66,17 @@ import {
 } from '../storage/localDb';
 import { generateId, normalizeToISODate, parseBRL } from '../utils/format';
 import { buildCycleComparisonDiff } from '../utils/duplicityAudit';
+import {
+  APP_VERSION,
+  SCHEMA_VERSION,
+  getOrCreateDeviceId,
+} from '../utils/appVersion';
+import { assertLocalVersionNotOutdated } from '../utils/pwaVersionGuard';
+import {
+  isTransactionTombstoned,
+  isTransferTombstoned,
+  mergeTombstones,
+} from '../utils/syncTombstones';
 import {
   buildStructuredBackupTabsData,
   CONFIG_CARTOES_BACKUP_HEADERS,
@@ -69,15 +86,31 @@ import {
   STRUCTURED_BACKUP_TABS,
 } from '../utils/backupWorkbook';
 
+import {
+  DEFAULT_SPREADSHEET_ID,
+  DEFAULT_SPREADSHEET_NAME,
+  isLegacyMeuBolsoReference,
+} from '../config/appDefaults';
+
 export const DRIVE_FOLDER_NAME = 'Gestão Minimercado InHouse';
-export const SPREADSHEET_NAME = 'Controle Financeiro Minimercado InHouse';
+export const SPREADSHEET_NAME = DEFAULT_SPREADSHEET_NAME;
 
 export const SHEET_TABS = {
   FECHAMENTO: 'Fechamento_Mensal',
   LANCAMENTOS: 'Lancamentos_Contas',
   CONFIG: 'Config_Usuarios',
   LIXEIRA: 'Lixeira',
+  TOMBSTONES: 'Tombstones',
 } as const;
+
+export const TOMBSTONES_HEADERS = [
+  'id',
+  'canonicalKey',
+  'cycleKey',
+  'deletedAt',
+  'deviceId',
+  'entityType',
+];
 
 const FECHAMENTO_HEADERS = [
   'Mês',
@@ -442,6 +475,7 @@ async function ensureRequiredTabsAndHeaders(
     SHEET_TABS.LANCAMENTOS,
     SHEET_TABS.CONFIG,
     SHEET_TABS.LIXEIRA,
+    SHEET_TABS.TOMBSTONES,
     STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO,
     STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS,
     STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS,
@@ -482,6 +516,7 @@ async function ensureRequiredTabsAndHeaders(
     [SHEET_TABS.LANCAMENTOS]: LANCAMENTOS_HEADERS,
     [SHEET_TABS.CONFIG]: CONFIG_HEADERS,
     [SHEET_TABS.LIXEIRA]: LIXEIRA_HEADERS,
+    [SHEET_TABS.TOMBSTONES]: TOMBSTONES_HEADERS,
     [STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO]: HISTORICO_FECHAMENTO_HEADERS,
     [STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS]: LANCAMENTOS_SAIDAS_HEADERS,
     [STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS]: LANCAMENTOS_ENTRADAS_HEADERS,
@@ -544,6 +579,7 @@ export async function applyProfessionalSheetFormatting(
     [SHEET_TABS.LANCAMENTOS]: LANCAMENTOS_HEADERS.length,
     [SHEET_TABS.CONFIG]: CONFIG_HEADERS.length,
     [SHEET_TABS.LIXEIRA]: LIXEIRA_HEADERS.length,
+    [SHEET_TABS.TOMBSTONES]: TOMBSTONES_HEADERS.length,
   };
 
   const navyBg = { red: 15 / 255, green: 23 / 255, blue: 42 / 255 };
@@ -801,8 +837,12 @@ export async function ensureDriveSpreadsheet(
   if (provisionInFlight) return provisionInFlight;
 
   provisionInFlight = (async () => {
-    // 1. Honor explicitly connected spreadsheetId when valid and accessible
-    const cleanPreferred = (preferredSpreadsheetId || '').trim();
+    // 1. Honor explicitly connected spreadsheetId (or official v2 default spreadsheet) when valid and accessible
+    const rawPreferred = (preferredSpreadsheetId || '').trim();
+    const cleanPreferred =
+      rawPreferred && !isLegacyMeuBolsoReference(rawPreferred)
+        ? rawPreferred
+        : DEFAULT_SPREADSHEET_ID;
     if (cleanPreferred) {
       const check = await verifySpreadsheetLink(accessToken, cleanPreferred);
       if (check.status === 'linked') {
@@ -873,6 +913,7 @@ export async function ensureDriveSpreadsheet(
             { addSheet: { properties: { title: SHEET_TABS.LANCAMENTOS } } },
             { addSheet: { properties: { title: SHEET_TABS.CONFIG } } },
             { addSheet: { properties: { title: SHEET_TABS.LIXEIRA } } },
+            { addSheet: { properties: { title: SHEET_TABS.TOMBSTONES } } },
           ],
         }),
       }
@@ -1030,6 +1071,8 @@ export async function pullFromGoogleSheets(
     historicoFechamento: number;
   };
   preservedLockedConflicts: LockedCycleImportConflict[];
+  remoteSyncVersion?: RemoteSyncVersionMeta;
+  tombstonedSkippedCount: number;
 }> {
   const overwriteLocal = Boolean(options?.overwriteLocal);
   const preserveLockedLocalCycles = Boolean(options?.preserveLockedLocalCycles);
@@ -1052,8 +1095,7 @@ export async function pullFromGoogleSheets(
   const configRows = data.valueRanges?.[2]?.values || [];
   const lixeiraRows = data.valueRanges?.[3]?.values || [];
 
-  // Fetch Historico_Fechamento (with case/accent-insensitive sheet title fallback if needed)
-  // plus optional Lancamentos_Saidas & Lancamentos_Entradas structured tabs.
+  // Fetch Historico_Fechamento, Tombstones, Lancamentos_Saidas & Lancamentos_Entradas when present
   const normTabTitle = (t: string) =>
     (t || '')
       .trim()
@@ -1065,6 +1107,7 @@ export async function pullFromGoogleSheets(
   let rawHistoricoRows: string[][] = [];
   let rawStructuredSaidasRows: string[][] = [];
   let rawStructuredEntradasRows: string[][] = [];
+  let rawTombstonesRows: string[][] = [];
 
   try {
     const meta = await googleFetch<{
@@ -1084,11 +1127,16 @@ export async function pullFromGoogleSheets(
       );
     const saidasTitle = allTitles.find((t) => normTabTitle(t) === 'lancamentos_saidas');
     const entradasTitle = allTitles.find((t) => normTabTitle(t) === 'lancamentos_entradas');
+    const tombstonesTitle = allTitles.find((t) => normTabTitle(t) === 'tombstones');
 
-    const extraRanges: Array<{ key: 'hist' | 'saidas' | 'entradas'; range: string }> = [];
+    const extraRanges: Array<{
+      key: 'hist' | 'saidas' | 'entradas' | 'tombstones';
+      range: string;
+    }> = [];
     if (histTitle) extraRanges.push({ key: 'hist', range: `'${histTitle.replace(/'/g, "''")}'!A1:Z5000` });
     if (saidasTitle) extraRanges.push({ key: 'saidas', range: `'${saidasTitle.replace(/'/g, "''")}'!A1:O10000` });
     if (entradasTitle) extraRanges.push({ key: 'entradas', range: `'${entradasTitle.replace(/'/g, "''")}'!A1:L5000` });
+    if (tombstonesTitle) extraRanges.push({ key: 'tombstones', range: `'${tombstonesTitle.replace(/'/g, "''")}'!A2:F5000` });
 
     if (extraRanges.length > 0) {
       const extraQs = extraRanges.map((r) => `ranges=${encodeURIComponent(r.range)}`).join('&');
@@ -1103,6 +1151,7 @@ export async function pullFromGoogleSheets(
         if (item.key === 'hist') rawHistoricoRows = vals;
         if (item.key === 'saidas') rawStructuredSaidasRows = vals;
         if (item.key === 'entradas') rawStructuredEntradasRows = vals;
+        if (item.key === 'tombstones') rawTombstonesRows = vals;
       });
     }
   } catch (err) {
@@ -1120,6 +1169,28 @@ export async function pullFromGoogleSheets(
       rawHistoricoRows = [];
     }
   }
+
+  // Parse remote Tombstones tab and merge with local Tombstones
+  const remoteTombstones: SyncTombstone[] = [];
+  for (const row of rawTombstonesRows) {
+    const id = (row[0] || '').trim();
+    const canonicalKey = (row[1] || '').trim();
+    const cycleKey = (row[2] || '').trim().replace(/^'/, '');
+    const deletedAt = (row[3] || '').trim();
+    const deviceId = (row[4] || 'DEV-REMOTE').trim();
+    const rawEntity = (row[5] || '').trim().toLowerCase();
+    if ((!id && !canonicalKey) || !deletedAt) continue;
+    remoteTombstones.push({
+      id,
+      canonicalKey,
+      cycleKey,
+      deletedAt,
+      deviceId,
+      entityType: rawEntity === 'transfer' ? 'transfer' : 'transaction',
+    });
+  }
+  const mergedTombstones = mergeTombstones(localDb.tombstones || [], remoteTombstones);
+  let tombstonedSkippedCount = 0;
 
   // Detect whether Lancamentos_Contas uses the new 16-col schema (with Categoria at index 3)
   const lancamentoHeader = rawLancamentos[0] || [];
@@ -1195,7 +1266,7 @@ export async function pullFromGoogleSheets(
     };
   }
 
-  // 2. Merge or Replace Lancamentos_Contas (deduplicated by ID and canonical key)
+  // 2. Merge or Replace Lancamentos_Contas (Tombstones anti-zombie + normalized canonical Upsert)
   const deletedTxIdSet = !overwriteLocal
     ? new Set(localDb.pendingDeletedTransactionIds || [])
     : new Set<string>();
@@ -1206,14 +1277,18 @@ export async function pullFromGoogleSheets(
     ? new Set(localDb.pendingDeletedTransferIds || [])
     : new Set<string>();
 
-  const txById = new Map<string, FinanceTransaction>();
-  const txIdByCanonical = new Map<string, string>();
+  const txList: FinanceTransaction[] = [];
   if (!overwriteLocal) {
     for (const tx of localDb.transactions) {
-      txById.set(tx.id, tx);
-      txIdByCanonical.set(getTransactionCanonicalKey(tx), tx.id);
+      // Discard local rows that were tombstoned on another device (with deletedAt >= local updatedAt)
+      if (isTransactionTombstoned(tx, mergedTombstones)) {
+        tombstonedSkippedCount += 1;
+        continue;
+      }
+      txList.push(tx);
     }
   }
+
   let remoteTxCount = 0;
   const colOff = hasCategoryCol ? 1 : 0;
 
@@ -1246,6 +1321,14 @@ export async function pullFromGoogleSheets(
       description,
       subcategory: mappedTaxonomy.subcategory,
     });
+    const rawCheckedAt = (row[10 + colOff] || '').trim();
+    const resolvedDate = dateISO || `${comp}-01`;
+    const rawOriginCell = (row[14 + colOff] || '').trim();
+    const rawOriginNorm = rawOriginCell
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const isImportSource = rawOriginNorm === 'import' || rawOriginNorm.includes('fatura');
 
     const canonicalKey = buildCanonicalKey({
       cardName: parsed.kind === 'cartao' ? parsed.cardName || 'cartao' : parsed.paymentMethod,
@@ -1254,20 +1337,13 @@ export async function pullFromGoogleSheets(
       installmentNumber: inst.current,
       totalInstallments: inst.total,
       amount: expectedAmount,
+      purchaseDate: resolvedDate,
+      tipoLinhaZeu: inferredZeuType || undefined,
+      repasseZeuId: inferredZeuType ? `ZEU-${comp}` : undefined,
     });
 
-    // Respect pending deletion tombstones so intentionally cleaned rows never rehydrate on pull
-    if (deletedTxIdSet.has(id) || deletedCanonSet.has(canonicalKey)) {
-      continue;
-    }
-
-    const existingIdForKey = txIdByCanonical.get(canonicalKey);
-    const resolvedId = txById.has(id) ? id : existingIdForKey || id;
-    const rawCheckedAt = (row[10 + colOff] || '').trim();
-    const resolvedDate = dateISO || `${comp}-01`;
-
-    const tx: FinanceTransaction = {
-      id: resolvedId,
+    const candidateTx: FinanceTransaction = {
+      id,
       groupId,
       kind: parsed.kind,
       sheetType: parsed.sheetType,
@@ -1298,21 +1374,46 @@ export async function pullFromGoogleSheets(
       projectedStatus: statusStr.includes('previsto') ? 'Previsto' : 'Realizado',
       checkedAt: rawCheckedAt ? normalizeToISODate(rawCheckedAt) || rawCheckedAt : undefined,
       createdBy: (row[9 + colOff] || '').trim() || undefined,
-      source: 'sheets',
+      source: isImportSource ? 'import' : 'sheets',
+      origemLancamento: isImportSource ? 'fatura_importada' : undefined,
+      origem: isImportSource ? 'importado_fatura' : 'planilha',
       captureOrigin: (() => {
-        const rawOrigin = (row[14 + colOff] || '')
-          .trim()
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '');
-        if (rawOrigin === 'foto') return 'foto' as const;
-        if (rawOrigin === 'audio') return 'audio' as const;
+        if (rawOriginNorm === 'foto') return 'foto' as const;
+        if (rawOriginNorm === 'audio') return 'audio' as const;
         return undefined;
       })(),
       fingerprint: canonicalKey,
     };
-    txById.set(resolvedId, tx);
-    txIdByCanonical.set(canonicalKey, resolvedId);
+
+    // Enforce Picolé seasonal invariant (never recurring)
+    if (isPicoleSeasonalTransaction(candidateTx)) {
+      candidateTx.isRecurring = false;
+    }
+
+    // Respect Tombstones & legacy pending deletion sets so deleted rows NEVER rehydrate ("zombie effect")
+    if (
+      deletedTxIdSet.has(id) ||
+      deletedCanonSet.has(canonicalKey) ||
+      isTransactionTombstoned(candidateTx, mergedTombstones)
+    ) {
+      tombstonedSkippedCount += 1;
+      continue;
+    }
+
+    // Normalized canonical Upsert: on collision, merge metadata (prioritizing Pago & fatura_importada) instead of inserting duplicate
+    const collisionIdx = findCanonicalCollisionIndex(candidateTx, txList);
+    if (collisionIdx !== -1) {
+      txList[collisionIdx] = mergeCollidingTransactions(txList[collisionIdx], candidateTx);
+    } else {
+      txList.push(candidateTx);
+    }
+  }
+
+  const txById = new Map<string, FinanceTransaction>();
+  const txIdByCanonical = new Map<string, string>();
+  for (const tx of txList) {
+    txById.set(tx.id, tx);
+    txIdByCanonical.set(getTransactionCanonicalKey(tx), tx.id);
   }
 
   // 3. Merge Config_Usuarios (users, cards, card cycles, Shoppbud trackers, default monthly fixed expenses, quick shortcuts)
@@ -1337,6 +1438,7 @@ export async function pullFromGoogleSheets(
     ? {}
     : { ...(localDb.lockedCycles || {}) };
   const remoteRecurringRules: RecurringExpenseRule[] = [];
+  let remoteSyncVersion: RemoteSyncVersionMeta | undefined;
 
   for (const row of configRows) {
     const section = (row[0] || '').trim().toUpperCase();
@@ -1572,6 +1674,20 @@ export async function pullFromGoogleSheets(
       } catch {
         // Ignore malformed recurring rule JSON
       }
+    } else if (section === 'SYNC_META') {
+      const appVersion = (row[2] || '').trim();
+      const schemaVersion = Number.parseInt((row[3] || '').trim(), 10);
+      const updatedAt = (row[4] || '').trim() || new Date().toISOString();
+      const [deviceId, etag] = (row[5] || '').split('|');
+      if (appVersion || Number.isFinite(schemaVersion)) {
+        remoteSyncVersion = {
+          appVersion: appVersion || APP_VERSION,
+          schemaVersion: Number.isFinite(schemaVersion) ? schemaVersion : 1,
+          updatedAt,
+          deviceId: (deviceId || '').trim() || undefined,
+          etag: (etag || '').trim() || undefined,
+        };
+      }
     }
   }
 
@@ -1656,10 +1772,19 @@ export async function pullFromGoogleSheets(
 
   const trfById = new Map<string, InterTransferEntry>();
   if (!overwriteLocal) {
-    for (const trf of localDb.interTransfers || []) trfById.set(trf.id, trf);
+    for (const trf of localDb.interTransfers || []) {
+      if (isTransferTombstoned(trf, mergedTombstones)) {
+        tombstonedSkippedCount += 1;
+        continue;
+      }
+      trfById.set(trf.id, trf);
+    }
   }
   for (const trf of remoteInterTransfers) {
-    if (deletedTransferIdSet.has(trf.id)) continue;
+    if (deletedTransferIdSet.has(trf.id) || isTransferTombstoned(trf, mergedTombstones)) {
+      tombstonedSkippedCount += 1;
+      continue;
+    }
     trfById.set(trf.id, trf);
   }
 
@@ -1770,10 +1895,10 @@ export async function pullFromGoogleSheets(
         installmentNumber: inst.current,
         totalInstallments: inst.total,
         amount,
+        purchaseDate,
+        tipoLinhaZeu: inferredZeuType || undefined,
+        repasseZeuId: inferredZeuType ? `ZEU-${comp}` : undefined,
       });
-      if (deletedTxIdSet.has(id) || deletedCanonSet.has(canonicalKey)) continue;
-      if (txIdByCanonical.has(canonicalKey)) continue;
-      remoteTxCount += 1;
       const tx: FinanceTransaction = {
         id,
         groupId,
@@ -1802,6 +1927,26 @@ export async function pullFromGoogleSheets(
         source: 'sheets',
         fingerprint: canonicalKey,
       };
+      if (isPicoleSeasonalTransaction(tx)) {
+        tx.isRecurring = false;
+      }
+      if (
+        deletedTxIdSet.has(id) ||
+        deletedCanonSet.has(canonicalKey) ||
+        isTransactionTombstoned(tx, mergedTombstones)
+      ) {
+        tombstonedSkippedCount += 1;
+        continue;
+      }
+      const existingArr = Array.from(txById.values());
+      const colIdx = findCanonicalCollisionIndex(tx, existingArr);
+      if (colIdx !== -1) {
+        const mergedTx = mergeCollidingTransactions(existingArr[colIdx], tx);
+        txById.set(mergedTx.id, mergedTx);
+        txIdByCanonical.set(getTransactionCanonicalKey(mergedTx), mergedTx.id);
+        continue;
+      }
+      remoteTxCount += 1;
       txById.set(id, tx);
       txIdByCanonical.set(canonicalKey, id);
     }
@@ -2201,8 +2346,47 @@ export async function pullFromGoogleSheets(
 
       // Always alert for Dezembro 2026 (2026-12) or whenever any difference exists on a locked cycle
       if (comp === '2026-12' || hasDifference) {
+        const cycleDiff = buildCycleComparisonDiff({
+          localDb,
+          remoteTransactions: sheetTxsForComp,
+          competencia: comp,
+        });
+        // Detect matched rows whose amount or paid status differ between App and Sheet
+        const modifiedRows: ImportConflictModifiedRow[] = [];
+        const sheetByIdMap = new Map<string, FinanceTransaction>();
+        const sheetByCanonMap = new Map<string, FinanceTransaction>();
+        for (const sTx of sheetTxsForComp) {
+          sheetByIdMap.set(sTx.id, sTx);
+          sheetByCanonMap.set(getTransactionCanonicalKey(sTx), sTx);
+        }
+        for (const lTx of localTxs) {
+          const match =
+            sheetByIdMap.get(lTx.id) || sheetByCanonMap.get(getTransactionCanonicalKey(lTx));
+          if (!match) continue;
+          const reasons: string[] = [];
+          if (Math.abs(lTx.amount - match.amount) > 0.01) {
+            reasons.push(
+              `Valor: App R$ ${lTx.amount.toFixed(2)} vs Planilha R$ ${match.amount.toFixed(2)}`
+            );
+          }
+          if (lTx.checked !== match.checked) {
+            reasons.push(
+              `Status: App ${lTx.checked ? 'Pago' : 'Pendente'} vs Planilha ${match.checked ? 'Pago' : 'Pendente'}`
+            );
+          }
+          if (reasons.length > 0) {
+            modifiedRows.push({
+              rowKey: `mod:${lTx.id}`,
+              local: lTx,
+              remote: match,
+              reasons,
+            });
+          }
+        }
+
         preservedLockedConflicts.push({
           competencia: comp,
+          isLockedLocally: true,
           localTransactionsCount: localTxs.length,
           localTransfersCount: localTrfs.length,
           localEntradasInter: localEntradas,
@@ -2218,8 +2402,16 @@ export async function pullFromGoogleSheets(
             sheetTxsForComp.length === 0 && localTxs.length > 0
               ? 'Ciclo travado com lançamentos locais preservados (a planilha não possui lançamentos individuais para este ciclo).'
               : hasDifference
-                ? 'Ciclo travado com divergência entre os dados locais e a planilha — lançamentos locais preservados sem sobrescrita.'
+                ? 'Ciclo travado com divergência entre os dados locais e a planilha — revise linha a linha abaixo.'
                 : 'Ciclo travado localmente preservado intacto durante a importação.',
+          diff: cycleDiff,
+          modifiedRows,
+          localCycleTransactions: localTxs,
+          sheetCycleTransactions: sheetTxsForComp,
+          localCycleTransfers: localTrfs,
+          sheetCycleTransfers: sheetTrfsForComp,
+          sheetCycleClosing: sheetClosingForComp,
+          sheetCycleHistorico: sheetHistForComp,
         });
       }
     }
@@ -2254,12 +2446,14 @@ export async function pullFromGoogleSheets(
         : localDb.zeuRecoveries,
     transactions: Array.from(txById.values()),
     trash: Array.from(trashById.values()),
+    tombstones: mergedTombstones,
     monthlyClosings: mergedClosings,
     historicoFechamento: mergedHistorico,
     sheetsMeta: {
       ...localDb.sheetsMeta,
       spreadsheetId,
       lastSyncedAt: new Date().toISOString(),
+      remoteSyncVersion: remoteSyncVersion || localDb.sheetsMeta?.remoteSyncVersion,
     },
   };
 
@@ -2272,6 +2466,8 @@ export async function pullFromGoogleSheets(
       historicoFechamento: importedHistoricoCount,
     },
     preservedLockedConflicts,
+    remoteSyncVersion,
+    tombstonedSkippedCount,
   };
 }
 
@@ -2466,6 +2662,14 @@ function buildConfigUsuariosRows(db: LocalFinanceDB): Array<Array<string | numbe
       JSON.stringify(rule),
       rule.startCompetencia,
     ]),
+    [
+      'SYNC_META',
+      'VERSION_GATE',
+      APP_VERSION,
+      String(SCHEMA_VERSION),
+      new Date().toISOString(),
+      `${getOrCreateDeviceId()}|${APP_VERSION}-s${SCHEMA_VERSION}-${Date.now().toString(36)}`,
+    ],
   ];
 }
 
@@ -2566,7 +2770,45 @@ export async function fetchAuthorizedUsersFromSheets(
 }
 
 /**
- * Pushes LocalFinanceDB cleanly to all 4 tabs of the Google Spreadsheet and applies professional formatting.
+ * Lightweight pre-write remote version check (reads SYNC_META from Config_Usuarios).
+ * Used to block stale PWA clients before overwriting newer remote writes.
+ */
+export async function fetchRemoteSyncVersionMeta(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<RemoteSyncVersionMeta | null> {
+  try {
+    const data = await googleFetch<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${SHEET_TABS.CONFIG}!A2:F1000`)}`,
+      accessToken
+    );
+    const rows = data.values || [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if ((row[0] || '').trim().toUpperCase() === 'SYNC_META') {
+        const appVersion = (row[2] || '').trim();
+        const schemaVersion = Number.parseInt((row[3] || '').trim(), 10);
+        const updatedAt = (row[4] || '').trim() || new Date().toISOString();
+        const [deviceId, etag] = (row[5] || '').split('|');
+        return {
+          appVersion: appVersion || APP_VERSION,
+          schemaVersion: Number.isFinite(schemaVersion) ? schemaVersion : 1,
+          updatedAt,
+          deviceId: (deviceId || '').trim() || undefined,
+          etag: (etag || '').trim() || undefined,
+        };
+      }
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof WorkspaceAuthError) throw err;
+    return null;
+  }
+}
+
+/**
+ * Pushes LocalFinanceDB cleanly to all tabs (including Tombstones + SYNC_META version stamp)
+ * and enforces version gate against newer remote writes BEFORE clearing/writing.
  * MUST ONLY be invoked after explicit user confirmation!
  */
 export async function pushToGoogleSheets(
@@ -2574,6 +2816,10 @@ export async function pushToGoogleSheets(
   spreadsheetId: string,
   db: LocalFinanceDB
 ): Promise<void> {
+  // Version / ETag gate: refuse writes from stale bundles if a newer appVersion/schemaVersion wrote remotely
+  const remoteVersion = await fetchRemoteSyncVersionMeta(accessToken, spreadsheetId);
+  assertLocalVersionNotOutdated(remoteVersion);
+
   // Build Fechamento_Mensal rows (prefix YYYY-MM with ' so USER_ENTERED keeps it as literal text)
   const fechamentoRows = buildFechamentoSheetRows(db.monthlyClosings);
 
@@ -2607,7 +2853,7 @@ export async function pushToGoogleSheets(
           : t.source,
     ]);
 
-  // Build Config_Usuarios rows
+  // Build Config_Usuarios rows (includes SYNC_META version stamp)
   const configRows = buildConfigUsuariosRows(db);
 
   // Build Lixeira rows
@@ -2627,7 +2873,17 @@ export async function pushToGoogleSheets(
     item.original.source,
   ]);
 
-  // Ensure both legacy tabs and the 4 fixed structured backup tabs exist
+  // Build Tombstones rows (written with RAW so cycleKey & ISO timestamps stay intact)
+  const tombstoneRows = mergeTombstones(db.tombstones || [], []).map((tb) => [
+    tb.id,
+    tb.canonicalKey,
+    tb.cycleKey,
+    tb.deletedAt,
+    tb.deviceId,
+    tb.entityType || 'transaction',
+  ]);
+
+  // Ensure legacy tabs, Tombstones tab, and the 4 fixed structured backup tabs exist
   await ensureRequiredTabsAndHeaders(accessToken, spreadsheetId);
   const structuredTabs = buildStructuredBackupTabsData(db);
 
@@ -2643,6 +2899,7 @@ export async function pushToGoogleSheets(
           `${SHEET_TABS.LANCAMENTOS}!A1:P10000`,
           `${SHEET_TABS.CONFIG}!A1:F2000`,
           `${SHEET_TABS.LIXEIRA}!A1:K5000`,
+          `${SHEET_TABS.TOMBSTONES}!A1:F5000`,
           `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1:S5000`,
           `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_SAIDAS}!A1:O10000`,
           `${STRUCTURED_BACKUP_TABS.LANCAMENTOS_ENTRADAS}!A1:L5000`,
@@ -2669,7 +2926,7 @@ export async function pushToGoogleSheets(
     }
   );
 
-  // Write the 4 structured backup tabs with RAW so Ciclo (AAAA-MM) and Parcela (1/N) never get converted to dates
+  // Write Tombstones + the 4 structured backup tabs with RAW so Ciclo (AAAA-MM), Parcela (1/N) and ISO timestamps never get converted
   await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
     accessToken,
@@ -2678,6 +2935,10 @@ export async function pushToGoogleSheets(
       body: JSON.stringify({
         valueInputOption: 'RAW',
         data: [
+          {
+            range: `${SHEET_TABS.TOMBSTONES}!A1`,
+            values: [TOMBSTONES_HEADERS, ...tombstoneRows],
+          },
           {
             range: `${STRUCTURED_BACKUP_TABS.HISTORICO_FECHAMENTO}!A1`,
             values: structuredTabs.historicoFechamento,
