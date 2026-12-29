@@ -85,6 +85,9 @@ import { CycleVisualAnalysisAccordion } from './CycleVisualAnalysisAccordion';
 import { FutureCommitmentThermometer } from './FutureCommitmentThermometer';
 import { EvandroConferencePanel } from './EvandroConferencePanel';
 import { DuplicityDryRunPanel } from './DuplicityDryRunPanel';
+import { CycleSheetDiffCard } from './CycleSheetDiffCard';
+import { ScopedCycleCleanupModal } from './ScopedCycleCleanupModal';
+import type { CleanupScopeId } from '../utils/scopedCleanup';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
 import {
@@ -164,6 +167,12 @@ interface FechamentoConfigTabProps {
     txIds: string[];
     downloadBackup: boolean;
   }) => void;
+  onExecuteScopedCleanup?: (params: {
+    competencia: string;
+    scope: CleanupScopeId;
+    confirmCycleCode: string;
+    syncDeletionToSheets: boolean;
+  }) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
 }
 
@@ -205,9 +214,11 @@ export function FechamentoConfigTab({
   onUpdateEvandroStatus,
   onRegisterEvandroPixSettlement,
   onExecuteSafeDeduplication,
+  onExecuteScopedCleanup,
   onNotify,
 }: FechamentoConfigTabProps) {
   const projectionSectionRef = useRef<HTMLDivElement | null>(null);
+  const [scopedCleanupOpen, setScopedCleanupOpen] = useState(false);
 
   useEffect(() => {
     if (focusProjectionSignal > 0) {
@@ -2779,6 +2790,12 @@ export function FechamentoConfigTab({
                           </p>
                         </div>
                       )}
+                      {compareReport.cycleDiffDetails && (
+                        <CycleSheetDiffCard
+                          diff={compareReport.cycleDiffDetails}
+                          hideValues={hideValues}
+                        />
+                      )}
                       {hasSheetDivergence ? (
                         <div className="rounded-lg bg-[#FEF3C7]/80 dark:bg-[#F59E0B]/15 border border-[#B45309]/40 p-2.5 space-y-1.5">
                           <p className="text-[11px] font-bold text-[#92400E] dark:text-[#FCD34D]">
@@ -3077,14 +3094,61 @@ export function FechamentoConfigTab({
         />
       </div>
 
-      {/* Auditoria Dry-Run de Duplicidades (PC vs. Mobile) com trava obrigatória para ciclos Travado */}
-      <DuplicityDryRunPanel
-        db={db}
-        competencia={selectedCompetencia}
-        hideValues={hideValues}
-        onExecuteSafeDeduplication={onExecuteSafeDeduplication}
-        onNotify={onNotify}
-      />
+      {/* Auditoria Dry-Run de Duplicidades (PC vs. Mobile) + Limpeza Seletiva por Escopo/Cartão */}
+      <div className="space-y-3">
+        <DuplicityDryRunPanel
+          db={db}
+          competencia={selectedCompetencia}
+          hideValues={hideValues}
+          onExecuteSafeDeduplication={onExecuteSafeDeduplication}
+          onNotify={onNotify}
+        />
+
+        {onExecuteScopedCleanup && (
+          <section className="print:hidden bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
+                <Trash2 className="w-4 h-4 text-[#B91C1C] dark:text-[#F87171] shrink-0" />
+                <span>Limpeza Seletiva por Escopo / Cartão ({formatCompetenciaShort(selectedCompetencia)})</span>
+                {cycleLocked && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#ECFDF5] dark:bg-[#10B981]/15 text-[#047857] dark:text-[#34D399]">
+                    <Lock className="w-2.5 h-2.5" />
+                    Travado
+                  </span>
+                )}
+              </p>
+              <p className="text-[11px] text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                {cycleLocked
+                  ? 'Bloqueada enquanto o ciclo estiver Travado. Reabra formalmente com motivo para liberar.'
+                  : 'Limpe cartão individual (Atacadão, Inter, Evandro) ou bloco do ciclo com snapshot em Backups e anti-reidratação.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={cycleLocked}
+              onClick={() => setScopedCleanupOpen(true)}
+              className="min-h-[36px] px-3.5 rounded-xl border border-[#B91C1C]/40 dark:border-[#EF4444]/40 bg-[#FEF2F2] dark:bg-[#EF4444]/12 text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-[#FEE2E2] disabled:opacity-45 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+            >
+              {cycleLocked ? <Lock className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
+              <span>Limpar por escopo / cartão</span>
+            </button>
+          </section>
+        )}
+      </div>
+
+      {onExecuteScopedCleanup && (
+        <ScopedCycleCleanupModal
+          open={scopedCleanupOpen}
+          db={db}
+          competencia={selectedCompetencia}
+          hideValues={hideValues}
+          onClose={() => setScopedCleanupOpen(false)}
+          onConfirmExecute={(params) => {
+            onExecuteScopedCleanup(params);
+            setScopedCleanupOpen(false);
+          }}
+        />
+      )}
 
       {/* Conferência Colaborativa Evandro & Análise da Conta (Cartão Operacional + Pró-labore = Pix) */}
       <EvandroConferencePanel

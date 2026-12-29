@@ -11,6 +11,7 @@ import {
   Lock,
   Plus,
   Receipt,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -69,6 +70,8 @@ import {
 } from './RecurringBatchLauncher';
 import { EvandroConferencePanel } from './EvandroConferencePanel';
 import { DuplicityDryRunPanel } from './DuplicityDryRunPanel';
+import { ScopedCycleCleanupModal } from './ScopedCycleCleanupModal';
+import type { CleanupScopeId } from '../utils/scopedCleanup';
 
 type CostFormTab = 'todos' | 'cartoes' | 'recorrentes' | 'avulsos_pix' | 'adiantamento_socio';
 
@@ -146,6 +149,12 @@ interface ComprasCustosTabProps {
     competencia: string;
     txIds: string[];
     downloadBackup: boolean;
+  }) => void;
+  onExecuteScopedCleanup?: (params: {
+    competencia: string;
+    scope: CleanupScopeId;
+    confirmCycleCode: string;
+    syncDeletionToSheets: boolean;
   }) => void;
   onNavigateTab: (tab: MainTab) => void;
   onNotify: (msg: string, tone?: 'success' | 'warning') => void;
@@ -231,6 +240,7 @@ export function ComprasCustosTab({
   onUpdateEvandroStatus,
   onRegisterEvandroPixSettlement,
   onExecuteSafeDeduplication,
+  onExecuteScopedCleanup,
   onNavigateTab,
   onNotify,
 }: ComprasCustosTabProps) {
@@ -244,6 +254,7 @@ export function ComprasCustosTab({
   );
   const [originFilter, setOriginFilter] = useState<PurchaseOriginFilter>('todos');
   const [recurringLauncherOpen, setRecurringLauncherOpen] = useState(false);
+  const [scopedCleanupOpen, setScopedCleanupOpen] = useState(false);
   const [bulkModeSignal, setBulkModeSignal] = useState(0);
   const [pendingEditBillTx, setPendingEditBillTx] = useState<FinanceTransaction | null>(null);
   const [blockBanner, setBlockBanner] = useState<{
@@ -730,6 +741,41 @@ export function ComprasCustosTab({
                 )}
                 <span>Ações em Lote do Mês</span>
               </button>
+              {onExecuteScopedCleanup && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (cycleLocked) {
+                      setBlockBanner({
+                        message: `Ciclo ${formatCompetenciaLong(selectedCompetencia)} está Travado — limpeza seletiva bloqueada até reabertura formal.`,
+                      });
+                      onNotify(
+                        'Ciclo travado — Reabra formalmente com motivo no Fechamento para limpar por escopo.',
+                        'warning'
+                      );
+                      return;
+                    }
+                    setScopedCleanupOpen(true);
+                  }}
+                  title={
+                    cycleLocked
+                      ? 'Ciclo Travado — reabra no Fechamento para liberar limpeza seletiva'
+                      : 'Limpar lançamentos por escopo ou cartão individual com backup automático'
+                  }
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap border transition-colors ${
+                    cycleLocked
+                      ? 'bg-[#FEF3C7]/65 dark:bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#92400E] dark:text-[#FCD34D]'
+                      : 'bg-[#FEF2F2] dark:bg-[#EF4444]/12 border-[#B91C1C]/35 dark:border-[#EF4444]/40 text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-[#FEE2E2]'
+                  }`}
+                >
+                  {cycleLocked ? (
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>Limpar por escopo</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1185,6 +1231,33 @@ export function ComprasCustosTab({
           onExecuteSafeDeduplication={onExecuteSafeDeduplication}
           onOpenFechamentoToReopen={() => onNavigateTab('fechamento')}
           onNotify={onNotify}
+        />
+      )}
+
+      {isMaster && onExecuteScopedCleanup && (
+        <ScopedCycleCleanupModal
+          open={scopedCleanupOpen}
+          db={db}
+          competencia={selectedCompetencia}
+          hideValues={hideValues}
+          initialScope={
+            effectiveFilter === 'Banco Inter'
+              ? 'banco_inter'
+              : effectiveFilter === 'Cartão Evandro'
+                ? 'cartao_evandro'
+                : effectiveFilter === 'Cartão Atacadão'
+                  ? 'cartao_atacadao'
+                  : costForm === 'recorrentes'
+                    ? 'recorrentes'
+                    : costForm === 'avulsos_pix'
+                      ? 'avulsos_boleto_pix'
+                      : 'cartao_atacadao'
+          }
+          onClose={() => setScopedCleanupOpen(false)}
+          onConfirmExecute={(params) => {
+            onExecuteScopedCleanup(params);
+            setScopedCleanupOpen(false);
+          }}
         />
       )}
 

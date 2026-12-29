@@ -59,6 +59,7 @@ import {
   normalizeZeuShortcutLabel,
 } from '../storage/localDb';
 import { generateId, normalizeToISODate, parseBRL } from '../utils/format';
+import { buildCycleComparisonDiff } from '../utils/duplicityAudit';
 import {
   buildStructuredBackupTabsData,
   CONFIG_CARTOES_BACKUP_HEADERS,
@@ -1195,6 +1196,16 @@ export async function pullFromGoogleSheets(
   }
 
   // 2. Merge or Replace Lancamentos_Contas (deduplicated by ID and canonical key)
+  const deletedTxIdSet = !overwriteLocal
+    ? new Set(localDb.pendingDeletedTransactionIds || [])
+    : new Set<string>();
+  const deletedCanonSet = !overwriteLocal
+    ? new Set(localDb.pendingDeletedCanonicalKeys || [])
+    : new Set<string>();
+  const deletedTransferIdSet = !overwriteLocal
+    ? new Set(localDb.pendingDeletedTransferIds || [])
+    : new Set<string>();
+
   const txById = new Map<string, FinanceTransaction>();
   const txIdByCanonical = new Map<string, string>();
   if (!overwriteLocal) {
@@ -1244,6 +1255,11 @@ export async function pullFromGoogleSheets(
       totalInstallments: inst.total,
       amount: expectedAmount,
     });
+
+    // Respect pending deletion tombstones so intentionally cleaned rows never rehydrate on pull
+    if (deletedTxIdSet.has(id) || deletedCanonSet.has(canonicalKey)) {
+      continue;
+    }
 
     const existingIdForKey = txIdByCanonical.get(canonicalKey);
     const resolvedId = txById.has(id) ? id : existingIdForKey || id;
@@ -1642,7 +1658,10 @@ export async function pullFromGoogleSheets(
   if (!overwriteLocal) {
     for (const trf of localDb.interTransfers || []) trfById.set(trf.id, trf);
   }
-  for (const trf of remoteInterTransfers) trfById.set(trf.id, trf);
+  for (const trf of remoteInterTransfers) {
+    if (deletedTransferIdSet.has(trf.id)) continue;
+    trfById.set(trf.id, trf);
+  }
 
   const recurringById = new Map<string, RecurringExpenseRule>();
   if (!overwriteLocal) {
@@ -1752,6 +1771,7 @@ export async function pullFromGoogleSheets(
         totalInstallments: inst.total,
         amount,
       });
+      if (deletedTxIdSet.has(id) || deletedCanonSet.has(canonicalKey)) continue;
       if (txIdByCanonical.has(canonicalKey)) continue;
       remoteTxCount += 1;
       const tx: FinanceTransaction = {
@@ -1813,6 +1833,7 @@ export async function pullFromGoogleSheets(
       if (!comp || grossAmount <= 0) continue;
       if (cyclesAlreadyLoadedTransfers.has(comp)) continue;
       const id = (eCell(row, ['id_unico', 'id'], 0) || '').trim() || generateId('TRFS');
+      if (deletedTransferIdSet.has(id)) continue;
       if (trfById.has(id)) continue;
       const rawOrigin = (eCell(row, ['origem'], 3) || '').trim().toLowerCase();
       const origin: InterTransferOrigin = rawOrigin.includes('pwa')
@@ -2703,16 +2724,23 @@ export async function compareAppWithGoogleSheets(
   const sheetTxs = remoteSnapshot.transactions;
 
   const sheetById = new Map<string, FinanceTransaction>();
-  const sheetByCanonical = new Map<string, FinanceTransaction>();
-  const sheetByLooseKey = new Map<string, FinanceTransaction>();
+  const sheetByCanonical = new Map<string, FinanceTransaction[]>();
+  const sheetByLooseKey = new Map<string, FinanceTransaction[]>();
 
   const buildLooseKey = (tx: FinanceTransaction) =>
     `${(tx.cardName || tx.paymentMethod).toLowerCase()}|${normalizeDescriptionForKey(tx.description)}|${tx.installmentNumber}/${tx.totalInstallments}`;
 
   for (const tx of sheetTxs) {
     sheetById.set(tx.id, tx);
-    sheetByCanonical.set(getTransactionCanonicalKey(tx), tx);
-    sheetByLooseKey.set(buildLooseKey(tx), tx);
+    const canon = getTransactionCanonicalKey(tx);
+    const canonBucket = sheetByCanonical.get(canon) || [];
+    canonBucket.push(tx);
+    sheetByCanonical.set(canon, canonBucket);
+
+    const loose = buildLooseKey(tx);
+    const looseBucket = sheetByLooseKey.get(loose) || [];
+    looseBucket.push(tx);
+    sheetByLooseKey.set(loose, looseBucket);
   }
 
   const toleranceBRL = getReconciliationToleranceBRL(localDb);
@@ -2723,12 +2751,18 @@ export async function compareAppWithGoogleSheets(
 
   for (const appTx of appTxs) {
     const canon = getTransactionCanonicalKey(appTx);
-    let sheetMatch = sheetById.get(appTx.id) || sheetByCanonical.get(canon);
+    let sheetMatch: FinanceTransaction | undefined;
+    const idHit = sheetById.get(appTx.id);
+    if (idHit && !matchedSheetIds.has(idHit.id)) {
+      sheetMatch = idHit;
+    }
     if (!sheetMatch) {
-      const loose = sheetByLooseKey.get(buildLooseKey(appTx));
-      if (loose && !matchedSheetIds.has(loose.id)) {
-        sheetMatch = loose;
-      }
+      sheetMatch = (sheetByCanonical.get(canon) || []).find((s) => !matchedSheetIds.has(s.id));
+    }
+    if (!sheetMatch) {
+      sheetMatch = (sheetByLooseKey.get(buildLooseKey(appTx)) || []).find(
+        (s) => !matchedSheetIds.has(s.id)
+      );
     }
 
     if (!sheetMatch) {
@@ -2900,6 +2934,15 @@ export async function compareAppWithGoogleSheets(
     };
   }
 
+  const cycleDiffDetails =
+    selectedCompetencia && /^\d{4}-\d{2}$/.test(selectedCompetencia)
+      ? buildCycleComparisonDiff({
+          localDb,
+          remoteTransactions: sheetTxs,
+          competencia: selectedCompetencia,
+        })
+      : undefined;
+
   return {
     comparedAt: new Date().toISOString(),
     spreadsheetName: spreadsheetName || localDb.sheetsMeta.spreadsheetName || SPREADSHEET_NAME,
@@ -2919,6 +2962,7 @@ export async function compareAppWithGoogleSheets(
     sheetClosingsCount: Object.keys(remoteSnapshot.monthlyClosings).length,
     sheetHistoricoCount: Object.keys(remoteHistoricoMap).length,
     cycleComparison,
+    cycleDiffDetails,
     onlyInAppSamples: onlyInApp
       .slice(0, 5)
       .map((t) => `${t.competencia} · ${t.description} (R$ ${t.amount.toFixed(2).replace('.', ',')})`),

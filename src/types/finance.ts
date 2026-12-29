@@ -624,6 +624,41 @@ export interface CardOrProjectionEditPayload {
   promoteToPaid?: boolean;
 }
 
+export interface CycleTxDiffEntry {
+  id: string;
+  date: string;
+  description: string;
+  amount: number;
+  channel: string;
+  installmentLabel: string;
+  originLabel: string;
+  canonicalKey: string;
+  checked: boolean;
+  side: 'only_in_app' | 'only_in_sheet';
+  classification: 'duplicata_local' | 'ausente_na_planilha' | 'ausente_no_app';
+  duplicateOfId?: string;
+  duplicateReason?: string;
+  recommendedNextStep: string;
+  tx: FinanceTransaction;
+}
+
+export interface CycleSideBySideDiff {
+  competencia: string;
+  cycleLocked: boolean;
+  appCount: number;
+  sheetCount: number;
+  appTotalBRL: number;
+  sheetTotalBRL: number;
+  countDiff: number;
+  amountDiffBRL: number;
+  onlyInAppEntries: CycleTxDiffEntry[];
+  onlyInSheetEntries: CycleTxDiffEntry[];
+  onlyInAppSumBRL: number;
+  onlyInSheetSumBRL: number;
+  explainsDivergence: boolean;
+  nextStepBanner: string;
+}
+
 export interface SheetComparisonReport {
   comparedAt: string;
   spreadsheetName: string;
@@ -643,6 +678,7 @@ export interface SheetComparisonReport {
   sheetClosingsCount: number;
   sheetHistoricoCount?: number;
   cycleComparison?: CycleHistoricoComparison;
+  cycleDiffDetails?: CycleSideBySideDiff;
   onlyInAppSamples: string[];
   onlyInSheetSamples: string[];
   onlyInAppItems: FinanceTransaction[];
@@ -735,6 +771,9 @@ export interface LocalFinanceDB {
   reconciliationToleranceBRL?: number; // Tolerância configurável em centavos (padrão R$ 0,05)
   ignoredDuplicatePairs?: string[]; // Pares marcados como "Ignorar" na Conferência Anti-Duplicidade
   invoiceReconciliationByCycle?: Record<string, InvoiceReconciliationRecord[]>;
+  pendingDeletedTransactionIds?: string[]; // Tombstones pendentes para sync com Google Sheets (evita reidratação no pull)
+  pendingDeletedCanonicalKeys?: string[]; // Chaves canônicas removidas aguardando push para o Sheets
+  pendingDeletedTransferIds?: string[]; // IDs de entradas removidas aguardando push para o Sheets
   sheetsMeta: SheetsSyncMetadata;
 }
 

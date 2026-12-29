@@ -1,4 +1,9 @@
-import type { FinanceTransaction, LocalFinanceDB } from '../types/finance';
+import type {
+  CycleSideBySideDiff,
+  CycleTxDiffEntry,
+  FinanceTransaction,
+  LocalFinanceDB,
+} from '../types/finance';
 import {
   classifyTransactionFlow,
   getEffectiveTransactionsForCompetencia,
@@ -15,6 +20,7 @@ export interface SuspectDuplicateItem {
   id: string;
   description: string;
   normalizedStore: string;
+  canonicalKey: string;
   date: string;
   amount: number;
   installmentLabel: string;
@@ -24,6 +30,7 @@ export interface SuspectDuplicateItem {
   originLabel: string;
   checked: boolean;
   isRecommendedKeep: boolean;
+  keepReason?: string;
   tx: FinanceTransaction;
 }
 
@@ -37,6 +44,7 @@ export interface SuspectDuplicateGroup {
   amountBRL: number;
   items: SuspectDuplicateItem[];
   recommendedKeepId: string;
+  recommendedKeepReason: string;
   removeCandidateIds: string[];
   potentialExcessBRL: number;
   isPicoleGroup: boolean;
@@ -49,6 +57,9 @@ export interface DuplicityDryRunReport {
   cycleLocked: boolean;
   generatedAt: string;
   scannedCount: number;
+  scannedTotalBRL: number;
+  projectedPostCleanCount: number;
+  projectedPostCleanTotalBRL: number;
   suspectGroupsCount: number;
   candidateDuplicateRowsCount: number;
   potentialExcessBRL: number;
@@ -90,27 +101,42 @@ function txEffectiveDate(tx: FinanceTransaction): string {
   return (tx.purchaseDate || tx.dueDate || `${tx.competencia}-01`).slice(0, 10);
 }
 
-function formatOriginLabel(tx: FinanceTransaction): string {
+export function formatTxOriginLabel(tx: FinanceTransaction): string {
   if (tx.origem === 'importado_fatura' || tx.origemLancamento === 'fatura_importada') {
-    return 'Fatura Importada';
+    return 'fatura_importada';
   }
-  if (tx.origem === 'voz') return 'Voz';
-  if (tx.origem === 'sms') return 'SMS';
-  if (tx.origem === 'foto') return 'Foto/Cupom';
-  if (tx.origem === 'planilha') return 'Planilha';
-  if (tx.origem === 'operador_evandro') return 'Manual (Evandro)';
-  if (tx.source === 'import') return 'Importado';
-  if (tx.isRecurring || tx.source === 'recurring') return 'Recorrente';
-  return 'Manual';
+  if (tx.origem === 'voz') return 'voz';
+  if (tx.origem === 'sms') return 'sms';
+  if (tx.origem === 'foto') return 'foto/cupom';
+  if (tx.origem === 'planilha') return 'planilha';
+  if (tx.origem === 'operador_evandro') return 'manual (Evandro)';
+  if (tx.source === 'import') return 'importado';
+  if (tx.source === 'sheets') return 'sheets';
+  if (tx.isRecurring || tx.source === 'recurring') return 'recorrente';
+  return 'manual';
 }
 
-function formatChannelLabel(tx: FinanceTransaction): string {
+export function formatTxChannelLabel(tx: FinanceTransaction): string {
   if (tx.cardName) return tx.cardName;
   if (tx.boletoPixType) return tx.boletoPixType;
   return tx.paymentMethod || 'Pix';
 }
 
-function isZeuLinkedComponent(tx: FinanceTransaction): boolean {
+export function buildAuditCanonicalKey(tx: FinanceTransaction): string {
+  if (tx.fingerprint && tx.fingerprint.trim()) return tx.fingerprint.trim();
+  const card = (tx.cardName || tx.paymentMethod || 'cartao').toLowerCase().trim();
+  const desc = (tx.description || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const inst = `${tx.installmentNumber || 1}/${tx.totalInstallments || 1}`;
+  const cents = Math.round(Number(tx.amount || 0) * 100);
+  return `${card}|${tx.competencia}|${desc}|${inst}|${cents}`;
+}
+
+export function isZeuLinkedComponent(tx: FinanceTransaction): boolean {
   if (tx.repasseZeuId || tx.tipoLinhaZeu) return true;
   const norm = (tx.description || '')
     .toLowerCase()
@@ -171,6 +197,24 @@ function scoreKeepPriority(tx: FinanceTransaction): number {
   if (tx.chaveNormalizada) score += 10;
   if (tx.cardMask) score += 5;
   return score;
+}
+
+function describeKeepReason(tx: FinanceTransaction): string {
+  const parts: string[] = [];
+  if (tx.origem === 'importado_fatura' || tx.origemLancamento === 'fatura_importada') {
+    parts.push('fatura_importada');
+  } else if (tx.source === 'import') {
+    parts.push('importado');
+  }
+  if (isPicoleSeasonalTransaction(tx) && tx.checked) {
+    parts.push('Picolé pago');
+  } else if (tx.checked) {
+    parts.push('conferido/pago');
+  }
+  if (tx.evandroConferenciaStatus === 'aprovado_pix') {
+    parts.push('aprovado Evandro');
+  }
+  return parts.length > 0 ? parts.join(' + ') : 'registro mais antigo';
 }
 
 /**
@@ -236,6 +280,10 @@ export function runCycleDuplicityDryRun(
     if (!Number.isFinite(tx.amount) || Math.abs(tx.amount) <= 0.005) return false;
     return true;
   });
+
+  const scannedTotalBRL = Number(
+    candidates.reduce((acc, tx) => acc + Number(tx.amount || 0), 0).toFixed(2)
+  );
 
   const n = candidates.length;
   const parent = Array.from({ length: n }, (_, i) => i);
@@ -316,6 +364,7 @@ export function runCycleDuplicityDryRun(
     const instNum = keepTx.installmentNumber || 1;
     const totInst = keepTx.totalInstallments || 1;
     const installmentLabel = totInst > 1 ? `${instNum}/${totInst}` : '1/1';
+    const recommendedKeepReason = describeKeepReason(keepTx);
 
     const uniqueDates = Array.from(new Set(ranked.map((t) => txEffectiveDate(t)))).sort();
     const dateSpanLabel =
@@ -337,15 +386,17 @@ export function runCycleDuplicityDryRun(
       id: tx.id,
       description: tx.description,
       normalizedStore: normalizeStoreForDryRun(tx),
+      canonicalKey: buildAuditCanonicalKey(tx),
       date: txEffectiveDate(tx),
       amount: tx.amount,
       installmentLabel,
       installmentNumber: tx.installmentNumber || 1,
       totalInstallments: tx.totalInstallments || 1,
-      channel: formatChannelLabel(tx),
-      originLabel: formatOriginLabel(tx),
+      channel: formatTxChannelLabel(tx),
+      originLabel: formatTxOriginLabel(tx),
       checked: tx.checked,
       isRecommendedKeep: tx.id === keepTx.id,
+      keepReason: tx.id === keepTx.id ? recommendedKeepReason : undefined,
       tx,
     }));
 
@@ -363,6 +414,7 @@ export function runCycleDuplicityDryRun(
       amountBRL: Number(keepTx.amount.toFixed(2)),
       items,
       recommendedKeepId: keepTx.id,
+      recommendedKeepReason,
       removeCandidateIds: removeCandidates.map((t) => t.id),
       potentialExcessBRL,
       isPicoleGroup,
@@ -373,16 +425,25 @@ export function runCycleDuplicityDryRun(
 
   groups.sort((a, b) => b.potentialExcessBRL - a.potentialExcessBRL);
 
+  const candidateDuplicateRowsCount = groups.reduce(
+    (acc, g) => acc + g.removeCandidateIds.length,
+    0
+  );
+  const potentialExcessBRL = Number(
+    groups.reduce((acc, g) => acc + g.potentialExcessBRL, 0).toFixed(2)
+  );
+
   const report: DuplicityDryRunReport = {
     competencia,
     cycleLocked,
     generatedAt: new Date().toISOString(),
     scannedCount: candidates.length,
+    scannedTotalBRL,
+    projectedPostCleanCount: Math.max(0, candidates.length - candidateDuplicateRowsCount),
+    projectedPostCleanTotalBRL: Number((scannedTotalBRL - potentialExcessBRL).toFixed(2)),
     suspectGroupsCount: groups.length,
-    candidateDuplicateRowsCount: groups.reduce((acc, g) => acc + g.removeCandidateIds.length, 0),
-    potentialExcessBRL: Number(
-      groups.reduce((acc, g) => acc + g.potentialExcessBRL, 0).toFixed(2)
-    ),
+    candidateDuplicateRowsCount,
+    potentialExcessBRL,
     picoleGroupsCount: groups.filter((g) => g.isPicoleGroup).length,
     cardGroupsCount: groups.filter((g) => g.isCardGroup).length,
     snapshotHash,
@@ -390,11 +451,14 @@ export function runCycleDuplicityDryRun(
   };
 
   if (options?.logToConsole && typeof console !== 'undefined') {
-    const title = `[InHouse Dry-Run Duplicidade] Ciclo ${competencia} · Snapshot #${snapshotHash} · ${report.suspectGroupsCount} grupo(s) suspeito(s) · ${report.candidateDuplicateRowsCount} cópia(s) · Excesso potencial R$ ${report.potentialExcessBRL.toFixed(2)} (ZERO exclusões)`;
+    const title = `[InHouse Dry-Run Duplicidade] Ciclo ${competencia} · Snapshot #${snapshotHash} · ${report.scannedCount} saídas (R$ ${report.scannedTotalBRL.toFixed(2)}) · ${report.suspectGroupsCount} grupo(s) · ${report.candidateDuplicateRowsCount} cópia(s) · Excesso R$ ${report.potentialExcessBRL.toFixed(2)} (ZERO exclusões)`;
     if (typeof console.groupCollapsed === 'function') {
       console.groupCollapsed(title);
       console.info('Status do ciclo:', cycleLocked ? 'TRAVADO (somente leitura)' : 'ABERTO');
-      console.info('Lançamentos analisados:', report.scannedCount);
+      console.info(
+        'Projeção pós-limpeza:',
+        `${report.projectedPostCleanCount} saídas · R$ ${report.projectedPostCleanTotalBRL.toFixed(2)}`
+      );
       if (groups.length > 0 && typeof console.table === 'function') {
         console.table(
           groups.map((g) => ({
@@ -406,6 +470,7 @@ export function runCycleDuplicityDryRun(
             ocorrencias: g.items.length,
             excessoBRL: g.potentialExcessBRL,
             manterId: g.recommendedKeepId,
+            motivoManter: g.recommendedKeepReason,
             candidatosRemover: g.removeCandidateIds.join(', '),
           }))
         );
@@ -419,6 +484,258 @@ export function runCycleDuplicityDryRun(
   }
 
   return report;
+}
+
+/**
+ * Isolates side-by-side the exact cycle-scoped divergence between Local App and Google Sheets
+ * using strict 1-to-1 matching (so extra duplicate rows in the App are NEVER hidden by matching
+ * the same Sheet row twice!).
+ *
+ * Strictly READ-ONLY — never mutates localDb or remoteTransactions.
+ */
+export function buildCycleComparisonDiff(params: {
+  localDb: LocalFinanceDB;
+  remoteTransactions: FinanceTransaction[];
+  competencia: string;
+}): CycleSideBySideDiff {
+  const { localDb, remoteTransactions, competencia } = params;
+  const cycleLocked = isCycleLocked(localDb, competencia);
+
+  const appCycleTxs = localDb.transactions.filter(
+    (tx) => tx.competencia === competencia && !classifyTransactionFlow(tx, competencia).isNaoSaida
+  );
+  const sheetCycleTxs = remoteTransactions.filter(
+    (tx) => tx.competencia === competencia && !classifyTransactionFlow(tx, competencia).isNaoSaida
+  );
+
+  // Build 1-to-1 lookup queues for Sheet transactions
+  const sheetById = new Map<string, FinanceTransaction>();
+  const sheetByCanonical = new Map<string, FinanceTransaction[]>();
+  const sheetByLooseKey = new Map<string, FinanceTransaction[]>();
+
+  const buildLooseKey = (tx: FinanceTransaction) =>
+    `${formatTxChannelLabel(tx).toLowerCase()}|${normalizeStoreForDryRun(tx)}|${tx.installmentNumber || 1}/${tx.totalInstallments || 1}|${Math.round(Number(tx.amount || 0) * 100)}`;
+
+  for (const sTx of sheetCycleTxs) {
+    sheetById.set(sTx.id, sTx);
+    const canon = buildAuditCanonicalKey(sTx);
+    const canonList = sheetByCanonical.get(canon) || [];
+    canonList.push(sTx);
+    sheetByCanonical.set(canon, canonList);
+
+    const loose = buildLooseKey(sTx);
+    const looseList = sheetByLooseKey.get(loose) || [];
+    looseList.push(sTx);
+    sheetByLooseKey.set(loose, looseList);
+  }
+
+  const matchedSheetIds = new Set<string>();
+  const matchedAppIds = new Set<string>();
+  const onlyInAppRaw: FinanceTransaction[] = [];
+
+  // Pass 1: exact ID match
+  for (const appTx of appCycleTxs) {
+    const byId = sheetById.get(appTx.id);
+    if (byId && !matchedSheetIds.has(byId.id)) {
+      matchedSheetIds.add(byId.id);
+      matchedAppIds.add(appTx.id);
+    }
+  }
+
+  // Pass 2: exact canonicalKey 1-to-1 match
+  for (const appTx of appCycleTxs) {
+    if (matchedAppIds.has(appTx.id)) continue;
+    const canon = buildAuditCanonicalKey(appTx);
+    const bucket = sheetByCanonical.get(canon) || [];
+    const hit = bucket.find((s) => !matchedSheetIds.has(s.id));
+    if (hit) {
+      matchedSheetIds.add(hit.id);
+      matchedAppIds.add(appTx.id);
+    }
+  }
+
+  // Pass 3: loose normalized key (±1d tolerance) 1-to-1 match
+  for (const appTx of appCycleTxs) {
+    if (matchedAppIds.has(appTx.id)) continue;
+    const loose = buildLooseKey(appTx);
+    const bucket = sheetByLooseKey.get(loose) || [];
+    const hit = bucket.find(
+      (s) => !matchedSheetIds.has(s.id) && daysApart(txEffectiveDate(appTx), txEffectiveDate(s)) <= 1
+    );
+    if (hit) {
+      matchedSheetIds.add(hit.id);
+      matchedAppIds.add(appTx.id);
+    } else {
+      onlyInAppRaw.push(appTx);
+    }
+  }
+
+  const onlyInSheetRaw = sheetCycleTxs.filter((s) => !matchedSheetIds.has(s.id));
+
+  // Cross-check dry-run duplicity inside localDb for this cycle so each only-in-app row
+  // is explicitly classified as `duplicata_local` vs `ausente_na_planilha`.
+  const dryRun = runCycleDuplicityDryRun(localDb, competencia, { logToConsole: false });
+  const dupGroupByTxId = new Map<string, { keepId: string; reason: string }>();
+  for (const group of dryRun.groups) {
+    for (const item of group.items) {
+      if (item.id !== group.recommendedKeepId) {
+        dupGroupByTxId.set(item.id, {
+          keepId: group.recommendedKeepId,
+          reason: `Duplicata de ${group.recommendedKeepId} (${group.reasons.join(' · ')})`,
+        });
+      }
+    }
+  }
+
+  const matchedAppTxs = appCycleTxs.filter((tx) => matchedAppIds.has(tx.id));
+
+  const findLocalDuplicateCounterpart = (
+    tx: FinanceTransaction
+  ): { keepId: string; reason: string } | null => {
+    const fromDryRun = dupGroupByTxId.get(tx.id);
+    if (fromDryRun) return fromDryRun;
+
+    const txStore = normalizeStoreForDryRun(tx);
+    const txDate = txEffectiveDate(tx);
+    const txCanon = buildAuditCanonicalKey(tx);
+    for (const peer of matchedAppTxs) {
+      if (peer.id === tx.id) continue;
+      if (isZeuLinkedComponent(tx) && isZeuLinkedComponent(peer)) {
+        if (
+          (tx.repasseZeuId && peer.repasseZeuId && tx.repasseZeuId === peer.repasseZeuId) ||
+          (tx.tipoLinhaZeu && peer.tipoLinhaZeu && tx.tipoLinhaZeu !== peer.tipoLinhaZeu)
+        ) {
+          continue;
+        }
+      }
+      if (buildAuditCanonicalKey(peer) === txCanon) {
+        return { keepId: peer.id, reason: `Mesma chave canônica de ${peer.id}` };
+      }
+      const sameInst =
+        (tx.installmentNumber || 1) === (peer.installmentNumber || 1) &&
+        (tx.totalInstallments || 1) === (peer.totalInstallments || 1);
+      if (
+        sameInst &&
+        Math.abs(tx.amount - peer.amount) <= 0.01 &&
+        daysApart(txDate, txEffectiveDate(peer)) <= 1 &&
+        areNormalizedStoresCompatible(txStore, normalizeStoreForDryRun(peer))
+      ) {
+        return {
+          keepId: peer.id,
+          reason: `Duplicata de ${peer.id} (data ±1d, valor ±R$ 0,01, loja "${txStore}")`,
+        };
+      }
+    }
+    return null;
+  };
+
+  const lockPrefix = cycleLocked
+    ? 'Após reabrir formalmente o ciclo com motivo e salvar snapshot em Backups: '
+    : '';
+
+  const onlyInAppEntries: CycleTxDiffEntry[] = onlyInAppRaw.map((tx) => {
+    const dupMatch = findLocalDuplicateCounterpart(tx);
+    const classification: CycleTxDiffEntry['classification'] = dupMatch
+      ? 'duplicata_local'
+      : 'ausente_na_planilha';
+    const recommendedNextStep = dupMatch
+      ? `${lockPrefix}remover esta cópia duplicada (mantendo ${dupMatch.keepId}) e sincronizar.`
+      : `${lockPrefix}sincronizar/enviar para o Google Sheets (ou mover para Lixeira se indevido).`;
+
+    return {
+      id: tx.id,
+      date: txEffectiveDate(tx),
+      description: tx.description,
+      amount: Number(tx.amount.toFixed(2)),
+      channel: formatTxChannelLabel(tx),
+      installmentLabel: `${tx.installmentNumber || 1}/${tx.totalInstallments || 1}`,
+      originLabel: formatTxOriginLabel(tx),
+      canonicalKey: buildAuditCanonicalKey(tx),
+      checked: tx.checked,
+      side: 'only_in_app',
+      classification,
+      duplicateOfId: dupMatch?.keepId,
+      duplicateReason: dupMatch?.reason,
+      recommendedNextStep,
+      tx,
+    };
+  });
+
+  const onlyInSheetEntries: CycleTxDiffEntry[] = onlyInSheetRaw.map((tx) => ({
+    id: tx.id,
+    date: txEffectiveDate(tx),
+    description: tx.description,
+    amount: Number(tx.amount.toFixed(2)),
+    channel: formatTxChannelLabel(tx),
+    installmentLabel: `${tx.installmentNumber || 1}/${tx.totalInstallments || 1}`,
+    originLabel: formatTxOriginLabel(tx),
+    canonicalKey: buildAuditCanonicalKey(tx),
+    checked: tx.checked,
+    side: 'only_in_sheet',
+    classification: 'ausente_no_app',
+    recommendedNextStep: `${lockPrefix}puxar da Planilha para o App (ou validar se foi removido intencionalmente).`,
+    tx,
+  }));
+
+  const appTotalBRL = Number(
+    appCycleTxs.reduce((acc, t) => acc + Number(t.amount || 0), 0).toFixed(2)
+  );
+  const sheetTotalBRL = Number(
+    sheetCycleTxs.reduce((acc, t) => acc + Number(t.amount || 0), 0).toFixed(2)
+  );
+  const countDiff = appCycleTxs.length - sheetCycleTxs.length;
+  const amountDiffBRL = Number((appTotalBRL - sheetTotalBRL).toFixed(2));
+  const onlyInAppSumBRL = Number(
+    onlyInAppEntries.reduce((acc, e) => acc + e.amount, 0).toFixed(2)
+  );
+  const onlyInSheetSumBRL = Number(
+    onlyInSheetEntries.reduce((acc, e) => acc + e.amount, 0).toFixed(2)
+  );
+  const explainsDivergence =
+    Math.abs(onlyInAppSumBRL - onlyInSheetSumBRL - amountDiffBRL) <= 0.02;
+
+  const dupCount = onlyInAppEntries.filter((e) => e.classification === 'duplicata_local').length;
+  const missingInSheetCount = onlyInAppEntries.filter(
+    (e) => e.classification === 'ausente_na_planilha'
+  ).length;
+
+  let nextStepBanner: string;
+  if (onlyInAppEntries.length === 0 && onlyInSheetEntries.length === 0) {
+    nextStepBanner = `App Local e Planilha Google estão 100% alinhados no ciclo ${competencia}.`;
+  } else if (cycleLocked) {
+    const actionParts: string[] = [];
+    if (dupCount > 0) actionParts.push(`remover ${dupCount} duplicata(s) local(is)`);
+    if (missingInSheetCount > 0)
+      actionParts.push(`sincronizar ${missingInSheetCount} lançamento(s) ausente(s) para o Google Sheets`);
+    if (onlyInSheetEntries.length > 0)
+      actionParts.push(`conferir ${onlyInSheetEntries.length} item(ns) exclusivo(s) da Planilha`);
+    nextStepBanner = `Ciclo ${competencia} está Travado. Próximo passo seguro: 1) reabra formalmente o ciclo com motivo no Fechamento; 2) salve snapshot em Backups; 3) ${actionParts.join(' e ')}.`;
+  } else {
+    const actionParts: string[] = [];
+    if (dupCount > 0) actionParts.push(`remover ${dupCount} duplicata(s) via auditoria linha a linha`);
+    if (missingInSheetCount > 0)
+      actionParts.push(`enviar ${missingInSheetCount} item(ns) ausente(s) ao Google Sheets`);
+    if (onlyInSheetEntries.length > 0)
+      actionParts.push(`puxar ${onlyInSheetEntries.length} item(ns) da Planilha`);
+    nextStepBanner = `Ciclo ${competencia} aberto. Salve snapshot em Backups e execute: ${actionParts.join(' · ')}.`;
+  }
+
+  return {
+    competencia,
+    cycleLocked,
+    appCount: appCycleTxs.length,
+    sheetCount: sheetCycleTxs.length,
+    appTotalBRL,
+    sheetTotalBRL,
+    countDiff,
+    amountDiffBRL,
+    onlyInAppEntries,
+    onlyInSheetEntries,
+    onlyInAppSumBRL,
+    onlyInSheetSumBRL,
+    explainsDivergence,
+    nextStepBanner,
+  };
 }
 
 export function getSnapshotOriginInfo(params: {

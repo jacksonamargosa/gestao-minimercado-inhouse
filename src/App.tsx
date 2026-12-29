@@ -148,6 +148,10 @@ import {
   getSnapshotOriginInfo,
   invalidateStalePwaCache,
 } from './utils/duplicityAudit';
+import {
+  applyScopedCleanupToDB,
+  type CleanupScopeId,
+} from './utils/scopedCleanup';
 
 const HIDE_VALUES_STORAGE_KEY = 'inhouse_hide_values_v2';
 const DISPLAY_MODE_STORAGE_KEY = 'inhouse_display_mode_v1';
@@ -581,6 +585,9 @@ export default function App() {
         setDb((prev) => ({
           ...prev,
           pendingSyncQueue: [],
+          pendingDeletedTransactionIds: [],
+          pendingDeletedCanonicalKeys: [],
+          pendingDeletedTransferIds: [],
           sheetsMeta: {
             ...prev.sheetsMeta,
             linkStatus: 'linked',
@@ -1035,7 +1042,12 @@ export default function App() {
       await pushToGoogleSheets(token, info.spreadsheetId, updatedDb);
       setDb(
         appendAuditLog(
-          updatedDb,
+          {
+            ...updatedDb,
+            pendingDeletedTransactionIds: [],
+            pendingDeletedCanonicalKeys: [],
+            pendingDeletedTransferIds: [],
+          },
           session?.email || 'usuario',
           'Sincronização bidirecional concluída',
           `${updatedDb.transactions.length} lançamentos sincronizados`
@@ -1076,6 +1088,9 @@ export default function App() {
           {
             ...prev,
             pendingSyncQueue: [],
+            pendingDeletedTransactionIds: [],
+            pendingDeletedCanonicalKeys: [],
+            pendingDeletedTransferIds: [],
             sheetsMeta: {
               ...prev.sheetsMeta,
               folderId: info.folderId,
@@ -2770,6 +2785,59 @@ export default function App() {
       }
     }
     handleBulkTrashDuplicates(txIds, competencia);
+  };
+
+  const handleExecuteScopedCleanup = (params: {
+    competencia: string;
+    scope: CleanupScopeId;
+    confirmCycleCode: string;
+    syncDeletionToSheets: boolean;
+  }) => {
+    const { competencia, scope, confirmCycleCode, syncDeletionToSheets } = params;
+    if (effectiveRole !== 'master') return;
+    if (isCycleLocked(dbRef.current, competencia)) {
+      notify(
+        `Ciclo ${formatCompetenciaLong(competencia)} está Travado — reabra formalmente com motivo antes de executar limpeza seletiva.`,
+        'warning'
+      );
+      return;
+    }
+
+    // Mandatory automatic safety snapshot in Backups BEFORE removing any item
+    handleCaptureSafetySnapshot(
+      `Backup pré-limpeza seletiva (${competencia} · ${scope})`
+    );
+    try {
+      downloadSafetySnapshotJson(dbRef.current, `Backups-pre-limpeza-${competencia}-${scope}`);
+    } catch {
+      // Non-blocking fallback inside sandboxed iframes
+    }
+
+    const result = applyScopedCleanupToDB(dbRef.current, {
+      competencia,
+      scope,
+      confirmCycleCode,
+      syncDeletionToSheets,
+      actorEmail: session?.email || 'master',
+    });
+    if (!result.ok) {
+      notify(result.error || 'Não foi possível executar a limpeza seletiva.', 'warning');
+      return;
+    }
+
+    dbRef.current = result.nextDb;
+    saveLocalDB(result.nextDb);
+    setDb(result.nextDb);
+
+    const totalRemoved =
+      result.removedTransactionsCount +
+      result.removedTransfersCount +
+      result.removedRevenuesCount;
+    notify(
+      syncDeletionToSheets
+        ? `Backup salvo e ${totalRemoved} item(ns) removido(s) (${competencia}) com deleção registrada p/ sync Sheets (${result.tombstonesRecorded} tombstone(s)).`
+        : `Backup salvo e ${totalRemoved} item(ns) removido(s) apenas localmente em ${competencia}.`
+    );
   };
 
   const handleUpdateEvandroConferenceStatus = (
@@ -4540,6 +4608,9 @@ export default function App() {
             onExecuteSafeDeduplication={
               effectiveRole === 'master' ? handleExecuteSafeDeduplication : undefined
             }
+            onExecuteScopedCleanup={
+              effectiveRole === 'master' ? handleExecuteScopedCleanup : undefined
+            }
             onNavigateTab={setActiveTab}
             onNotify={notify}
           />
@@ -4687,6 +4758,7 @@ export default function App() {
             onUpdateEvandroStatus={handleUpdateEvandroConferenceStatus}
             onRegisterEvandroPixSettlement={handleRegisterEvandroPixSettlement}
             onExecuteSafeDeduplication={handleExecuteSafeDeduplication}
+            onExecuteScopedCleanup={handleExecuteScopedCleanup}
             onNotify={notify}
           />
         )}

@@ -55,12 +55,14 @@ import {
   type UserRole,
 } from '../types/finance';
 import { CategoryManagerSection } from './CategoryManagerSection';
+import { CycleSheetDiffCard } from './CycleSheetDiffCard';
 import {
   clampDay,
   createDatedBackupSnapshot,
   exportTransactionsToCSV,
   getAllCards,
   getCardActiveFutureInstallmentsCount,
+  isCycleLocked,
 } from '../storage/localDb';
 import {
   downloadDatedExcelBackup,
@@ -1843,6 +1845,13 @@ export function SettingsModal({
                             : ''}
                       </p>
 
+                      {compareReport.cycleDiffDetails && (
+                        <CycleSheetDiffCard
+                          diff={compareReport.cycleDiffDetails}
+                          hideValues={hideValues}
+                        />
+                      )}
+
                       {/* 1. Só no App -> Enviar para Planilha */}
                       {compareReport.onlyInAppItems.length > 0 && (
                         <div className="pt-2 border-t border-[#E2E8F0] dark:border-[#243044] space-y-2">
@@ -1852,7 +1861,16 @@ export function SettingsModal({
                             </p>
                             <button
                               type="button"
-                              disabled={isResolvingAction || isSyncing}
+                              disabled={
+                                isResolvingAction ||
+                                isSyncing ||
+                                Boolean(compareReport.cycleDiffDetails?.cycleLocked)
+                              }
+                              title={
+                                compareReport.cycleDiffDetails?.cycleLocked
+                                  ? 'Ciclo Travado — reabra formalmente com motivo no Fechamento antes de alterar.'
+                                  : undefined
+                              }
                               onClick={async () => {
                                 setIsResolvingAction(true);
                                 try {
@@ -1862,7 +1880,7 @@ export function SettingsModal({
                                   setIsResolvingAction(false);
                                 }
                               }}
-                              className="min-h-[32px] px-2.5 rounded-lg bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-60"
+                              className="min-h-[32px] px-2.5 rounded-lg bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                             >
                               <ArrowUpFromLine className="w-3.5 h-3.5" />
                               <span>Enviar para Planilha</span>
@@ -2021,7 +2039,14 @@ export function SettingsModal({
                                 </div>
                                 <button
                                   type="button"
-                                  disabled={isResolvingAction}
+                                  disabled={
+                                    isResolvingAction || isCycleLocked(db, dup.tx.competencia)
+                                  }
+                                  title={
+                                    isCycleLocked(db, dup.tx.competencia)
+                                      ? `Ciclo ${dup.tx.competencia} Travado — reabra formalmente com motivo no Fechamento antes de excluir.`
+                                      : undefined
+                                  }
                                   onClick={async () => {
                                     setIsResolvingAction(true);
                                     try {
@@ -2031,9 +2056,11 @@ export function SettingsModal({
                                       setIsResolvingAction(false);
                                     }
                                   }}
-                                  className="min-h-[32px] px-2.5 rounded-lg border border-[#B91C1C] dark:border-[#EF4444] text-[#B91C1C] dark:text-[#EF4444] text-[11px] font-semibold shrink-0 hover:bg-[#B91C1C]/10"
+                                  className="min-h-[32px] px-2.5 rounded-lg border border-[#B91C1C] dark:border-[#EF4444] text-[#B91C1C] dark:text-[#EF4444] text-[11px] font-semibold shrink-0 hover:bg-[#B91C1C]/10 disabled:opacity-40"
                                 >
-                                  Mover p/ Lixeira
+                                  {isCycleLocked(db, dup.tx.competencia)
+                                    ? 'Travado'
+                                    : 'Mover p/ Lixeira'}
                                 </button>
                               </div>
                             ))}
