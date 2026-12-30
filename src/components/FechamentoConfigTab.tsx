@@ -90,6 +90,12 @@ import { DuplicityDryRunPanel } from './DuplicityDryRunPanel';
 import { CycleSheetDiffCard } from './CycleSheetDiffCard';
 import { ScopedCycleCleanupModal } from './ScopedCycleCleanupModal';
 import { PartnerClosingReportModal } from './PartnerClosingReportModal';
+import { ClosingChecklistCard } from './ClosingChecklistCard';
+import {
+  evaluateClosingChecklistGate,
+  loadCycleClosingChecklist,
+  type ClosingChecklistGateResult,
+} from '../utils/closingChecklist';
 import type { CleanupScopeId } from '../utils/scopedCleanup';
 import type { QuickCapturePreset } from './QuickCaptureModal';
 import type { AuditDrawerSection } from './AuditDetailsDrawer';
@@ -741,10 +747,21 @@ export function FechamentoConfigTab({
           Math.abs(compareReport.totalDiffBRL ?? (compareReport.appTxTotal - compareReport.sheetTxTotal)) >
             (compareReport.toleranceBRL ?? toleranceBRL))
   );
+  const [closingChecklistGate, setClosingChecklistGate] = useState<ClosingChecklistGateResult>(() =>
+    evaluateClosingChecklistGate(loadCycleClosingChecklist(selectedCompetencia))
+  );
+
+  useEffect(() => {
+    setClosingChecklistGate(
+      evaluateClosingChecklistGate(loadCycleClosingChecklist(selectedCompetencia))
+    );
+  }, [selectedCompetencia]);
+
   const lockBlockedByDivergence =
     hasSheetDivergence && divergenceJustification.trim().length < 5;
   const lockBlockedByBalanceAudit = balanceAudit.isBlocked;
   const lockBlockedByInvoiceDiff = unresolvedInvoiceDiffs.length > 0;
+  const lockBlockedByChecklist = !cycleLocked && !closingChecklistGate.canLock;
 
   const handleRunSheetCompare = async () => {
     if (!onCompareWithSheets) return;
@@ -905,6 +922,13 @@ export function FechamentoConfigTab({
     if (lockAfterSave && cycleDuplicatePairs.length > 0) {
       onNotify(
         `Existem ${cycleDuplicatePairs.length} possível(is) duplicidade(s) no ciclo. Confira ou remova antes de travar.`,
+        'warning'
+      );
+      return;
+    }
+    if (lockAfterSave && lockBlockedByChecklist) {
+      onNotify(
+        `Conclua os 5 itens obrigatórios do Checklist de Fechamento (${closingChecklistGate.checkedCount}/${closingChecklistGate.totalCount}) ou marque "Confirmar fechamento parcial" antes de travar o ciclo.`,
         'warning'
       );
       return;
@@ -1114,7 +1138,8 @@ export function FechamentoConfigTab({
     !lockBlockedBySync &&
     !lockBlockedByDivergence &&
     !lockBlockedByBalanceAudit &&
-    !lockBlockedByInvoiceDiff;
+    !lockBlockedByInvoiceDiff &&
+    !lockBlockedByChecklist;
   const checklistCompletedCount =
     (checklistStep1Done ? 1 : 0) +
     (checklistStep2Done ? 1 : 0) +
@@ -1238,7 +1263,8 @@ export function FechamentoConfigTab({
                   lockBlockedBySync ||
                   lockBlockedByDivergence ||
                   lockBlockedByBalanceAudit ||
-                  lockBlockedByInvoiceDiff
+                  lockBlockedByInvoiceDiff ||
+                  lockBlockedByChecklist
                 }
                 onClick={() => handleSaveAndLock(true)}
                 className={`min-h-[42px] px-4 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -1466,7 +1492,8 @@ export function FechamentoConfigTab({
                     : lockBlockedByBalanceAudit ||
                         lockBlockedByInvoiceDiff ||
                         lockBlockedByDivergence ||
-                        lockBlockedBySync
+                        lockBlockedBySync ||
+                        lockBlockedByChecklist
                       ? ('warn' as const)
                       : ('pending' as const),
                   hint: lockBlockedByBalanceAudit
@@ -1477,16 +1504,19 @@ export function FechamentoConfigTab({
                         ? 'Resolva divergência com a planilha'
                         : lockBlockedBySync
                           ? 'Sincronize alterações pendentes'
-                          : isPartnershipActive
-                            ? `Loja ${formatMoney(masterShare70, hideValues)} · Evandro ${formatMoney(evandroShare30, hideValues)}`
-                            : `Líquido ${formatMoney(netProfit, hideValues)}`,
+                          : lockBlockedByChecklist
+                            ? `Checklist obrigatório ${closingChecklistGate.checkedCount}/${closingChecklistGate.totalCount}`
+                            : isPartnershipActive
+                              ? `Loja ${formatMoney(masterShare70, hideValues)} · Evandro ${formatMoney(evandroShare30, hideValues)}`
+                              : `Líquido ${formatMoney(netProfit, hideValues)}`,
                   actionLabel: 'Travar Ciclo',
                   onAction: () => handleSaveAndLock(true),
                   disabled:
                     lockBlockedBySync ||
                     lockBlockedByDivergence ||
                     lockBlockedByBalanceAudit ||
-                    lockBlockedByInvoiceDiff,
+                    lockBlockedByInvoiceDiff ||
+                    lockBlockedByChecklist,
                 },
               ].map((step) => {
                 const containerCls =
@@ -1558,6 +1588,14 @@ export function FechamentoConfigTab({
               })}
             </div>
           </section>
+
+          {/* Checklist Obrigatório de Fechamento (5 itens essenciais ou confirmação parcial) */}
+          <ClosingChecklistCard
+            db={db}
+            competencia={selectedCompetencia}
+            pendingSyncCount={pendingSyncCount}
+            onGateChange={setClosingChecklistGate}
+          />
 
           {/* Inbox de Pendências do Ciclo (consolidado acionável em 1 clique) */}
           {(() => {
@@ -2814,7 +2852,8 @@ export function FechamentoConfigTab({
                     lockBlockedBySync ||
                     lockBlockedByDivergence ||
                     lockBlockedByBalanceAudit ||
-                    lockBlockedByInvoiceDiff
+                    lockBlockedByInvoiceDiff ||
+                    lockBlockedByChecklist
                   }
                   onClick={() => handleSaveAndLock(true)}
                   className={`w-full min-h-[48px] px-4 rounded-xl text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -2826,6 +2865,13 @@ export function FechamentoConfigTab({
                   <Lock className="w-4 h-4" />
                   <span>Salvar e Fechar Ciclo</span>
                 </button>
+                {lockBlockedByChecklist && (
+                  <p className="text-[11px] font-semibold text-[#B45309] dark:text-[#FCD34D] text-center">
+                    Confirme os 5 itens do Checklist Obrigatório de Fechamento (
+                    {closingChecklistGate.checkedCount}/{closingChecklistGate.totalCount}) ou marque
+                    &ldquo;Confirmar fechamento parcial&rdquo; para travar o ciclo.
+                  </p>
+                )}
                 {lockBlockedByBalanceAudit && (
                   <p className="text-[11px] font-semibold text-[#B91C1C] dark:text-[#FCA5A5] text-center">
                     Concilie a divergência de saldo (&gt; R$ 0,01) acima para liberar o 70/30 e o

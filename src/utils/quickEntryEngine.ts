@@ -12,7 +12,10 @@ import {
   normalizeToISODate,
   parseBRL,
 } from './format';
-import { normalizeMerchantNameForDuplicity } from './invoiceParser';
+import {
+  buildCsvIdempotencyKey,
+  normalizeMerchantNameForDuplicity,
+} from './invoiceParser';
 import { computeCardFirstCompetencia, inferCategoryAndSubcategory } from '../storage/localDb';
 import { parseVoicePurchaseTranscript } from './quickCaptureParser';
 
@@ -21,7 +24,9 @@ export type QuickPaymentOption =
   | 'Banco Inter'
   | 'Cartão Atacadão'
   | 'Cartão Evandro'
-  | 'Pix';
+  | 'Pix'
+  | 'Dinheiro'
+  | 'Débito';
 export type RecognitionConfidence = 'alta' | 'media' | 'baixa';
 
 export interface WholesaleShortcutItem {
@@ -237,6 +242,19 @@ export const QUICK_PAYMENT_OPTIONS: Array<{
   { id: 'Pix', label: 'Pix', shortLabel: 'Pix', isCard: false },
 ];
 
+export const BATCH_PAYMENT_OPTIONS: Array<{
+  id: QuickPaymentOption;
+  label: string;
+  isCard: boolean;
+}> = [
+  { id: 'Cartão Atacadão', label: 'Cartão Atacadão', isCard: true },
+  { id: 'Banco Inter', label: 'Banco Inter', isCard: true },
+  { id: 'Pix', label: 'PIX', isCard: false },
+  { id: 'Dinheiro', label: 'Dinheiro', isCard: false },
+  { id: 'Débito', label: 'Débito', isCard: false },
+  { id: 'Cartão Evandro', label: 'Cartão Evandro', isCard: true },
+];
+
 export interface WholesaleRecognitionResult {
   canonicalSupplier: string;
   normalizedMerchant: string;
@@ -253,9 +271,14 @@ export interface QuickEntryDraft {
   rawMerchant?: string;
   amount: number | null;
   amountMode: 'total' | 'parcela';
+  currentInstallment?: number;
   totalInstallments: number;
+  installmentLabel?: string;
   purchaseDate: string;
+  cycleRef?: string;
   paymentChannel: QuickPaymentOption;
+  paymentDetected?: boolean;
+  idempotencyKey?: string;
   cardMask?: string;
   category: string;
   subcategory: string;
@@ -601,25 +624,47 @@ export function buildInstallmentProjectionPreview(params: {
   };
 }
 
-function detectQuickPaymentOption(rawText: string, defaultOption: QuickPaymentOption = 'Banco Inter'): {
+export function isNonCardPaymentOption(opt: QuickPaymentOption): boolean {
+  return opt === 'Pix' || opt === 'Dinheiro' || opt === 'Débito';
+}
+
+function detectQuickPaymentOption(
+  rawText: string,
+  defaultOption: QuickPaymentOption = 'Banco Inter',
+  allowBareCardNames = false
+): {
   payment: QuickPaymentOption;
   cardMask?: string;
   explicit: boolean;
 } {
-  const norm = stripAccents(rawText || '').toLowerCase();
+  const norm = stripAccents(rawText || '').toLowerCase().trim();
   const maskMatch = /(?:final|cartao|\*{2,4})\s*[:\-]?\s*(\d{4})\b/i.exec(rawText || '');
   const cardMask = maskMatch ? `****${maskMatch[1]}` : undefined;
 
+  if (!norm) {
+    return { payment: defaultOption, cardMask, explicit: false };
+  }
   if (/\b(?:pix|transferencia\s+pix|chave\s+pix)\b/.test(norm)) {
     return { payment: 'Pix', cardMask: undefined, explicit: true };
+  }
+  if (/\b(?:dinheiro|especie|cash)\b/.test(norm)) {
+    return { payment: 'Dinheiro', cardMask: undefined, explicit: true };
+  }
+  if (/\b(?:debito|cartao\s+de\s+debito|debit)\b/.test(norm)) {
+    return { payment: 'Débito', cardMask: undefined, explicit: true };
   }
   if (/\bevandro\b/.test(norm)) {
     return { payment: 'Cartão Evandro', cardMask, explicit: true };
   }
-  if (/\b(?:cartao\s+atacadao|atacadao\s+card|carrefour\s+solucoes|final\s*2042)\b/.test(norm)) {
+  if (
+    /\b(?:cartao\s+atacadao|atacadao\s+card|carrefour\s+solucoes|final\s*2042)\b/.test(norm) ||
+    (allowBareCardNames && /\batacadao\b/.test(norm))
+  ) {
     return { payment: 'Cartão Atacadão', cardMask, explicit: true };
   }
-  if (/\b(?:banco\s+inter|cartao\s+inter|\binter\b|final\s*5497)\b/.test(norm)) {
+  if (
+    /\b(?:banco\s+inter|cartao\s+inter|\binter\b|final\s*5497)\b/.test(norm)
+  ) {
     return { payment: 'Banco Inter', cardMask, explicit: true };
   }
   if (/\batacadao\b/.test(norm) && /\b(?:cartao|fatura|compra\s+aprovada)\b/.test(norm)) {
@@ -938,19 +983,188 @@ function normalizeHeaderToken(header: string): string {
     .replace(/^_|_$/g, '');
 }
 
+/**
+ * Strictly parses installment strings preserving "k/N" format (e.g. "1/3", "1/2", "3/12", "1/1").
+ * NEVER strips "/" or concatenates digits (fixes 1/2 -> 12x and 3/12 -> 24x).
+ */
+export function parseInstallmentFraction(raw: unknown): {
+  currentInstallment: number;
+  totalInstallments: number;
+  label: string;
+  isExplicitFraction: boolean;
+} {
+  const str = String(raw ?? '').trim();
+  if (!str) {
+    return { currentInstallment: 1, totalInstallments: 1, label: '1/1', isExplicitFraction: false };
+  }
+
+  // Match "k/N" or "k / N" (e.g. "1/3", "3/12", "01/02", "1/1")
+  const fracMatch = /(\d{1,2})\s*\/\s*(\d{1,2})/.exec(str);
+  if (fracMatch) {
+    const rawK = Number.parseInt(fracMatch[1], 10);
+    const rawN = Number.parseInt(fracMatch[2], 10);
+    if (Number.isFinite(rawK) && Number.isFinite(rawN) && rawK >= 1 && rawN >= 1) {
+      const n = Math.max(1, Math.min(99, rawN));
+      const k = Math.max(1, Math.min(n, rawK));
+      return {
+        currentInstallment: k,
+        totalInstallments: n,
+        label: `${k}/${n}`,
+        isExplicitFraction: true,
+      };
+    }
+  }
+
+  // Match "parcela 3 de 12" or "3 de 12"
+  const ofMatch = /\b(\d{1,2})\s+de\s+(\d{1,2})\b/i.exec(str);
+  if (ofMatch) {
+    const rawK = Number.parseInt(ofMatch[1], 10);
+    const rawN = Number.parseInt(ofMatch[2], 10);
+    if (Number.isFinite(rawK) && Number.isFinite(rawN) && rawK >= 1 && rawN >= 1) {
+      const n = Math.max(1, Math.min(99, rawN));
+      const k = Math.max(1, Math.min(n, rawK));
+      return {
+        currentInstallment: k,
+        totalInstallments: n,
+        label: `${k}/${n}`,
+        isExplicitFraction: true,
+      };
+    }
+  }
+
+  // Match "3x" or bare integer "3"
+  const countMatch = /\b(\d{1,2})\s*(?:x|vezes|parcelas?)?\b/i.exec(str);
+  if (countMatch) {
+    const rawN = Number.parseInt(countMatch[1], 10);
+    if (Number.isFinite(rawN) && rawN >= 1) {
+      const n = Math.max(1, Math.min(99, rawN));
+      return {
+        currentInstallment: 1,
+        totalInstallments: n,
+        label: `1/${n}`,
+        isExplicitFraction: false,
+      };
+    }
+  }
+
+  return { currentInstallment: 1, totalInstallments: 1, label: '1/1', isExplicitFraction: false };
+}
+
+/**
+ * Strictly parses YYYY-MM-DD, DD/MM/YYYY, DD/MM/YY, DD/MM, or Excel serial dates as a LOCAL
+ * calendar date string ("YYYY-MM-DD") with ZERO UTC offset drift (-1 day bug).
+ */
+export function parseBatchDateLocalISO(raw: unknown, todayISO = getTodayISO()): string {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000 && raw < 90000) {
+    const iso = normalizeToISODate(raw);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  }
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    const y = raw.getFullYear();
+    const m = String(raw.getMonth() + 1).padStart(2, '0');
+    const d = String(raw.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const str = String(raw ?? '').trim();
+  if (!str) return todayISO;
+
+  // Strict YYYY-MM-DD (or YYYY/MM/DD or YYYY-MM-DDTHH:mm...) parsed strictly as local parts
+  const isoMatch = /^(\d{4})[\-\/](\d{1,2})[\-\/](\d{1,2})(?:$|[\sT])/.exec(str);
+  if (isoMatch) {
+    const y = Number.parseInt(isoMatch[1], 10);
+    const m = Number.parseInt(isoMatch[2], 10);
+    const d = Number.parseInt(isoMatch[3], 10);
+    const localCheck = new Date(y, m - 1, d);
+    if (
+      localCheck.getFullYear() === y &&
+      localCheck.getMonth() === m - 1 &&
+      localCheck.getDate() === d
+    ) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  // Strict DD/MM/YYYY or DD-MM-YYYY or DD/MM/YY
+  const brMatch = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/.exec(str);
+  if (brMatch) {
+    const d = Number.parseInt(brMatch[1], 10);
+    const m = Number.parseInt(brMatch[2], 10);
+    let y = Number.parseInt(brMatch[3], 10);
+    if (y < 100) y += 2000;
+    const localCheck = new Date(y, m - 1, d);
+    if (
+      localCheck.getFullYear() === y &&
+      localCheck.getMonth() === m - 1 &&
+      localCheck.getDate() === d
+    ) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  return parseDateFromRawPTBR(str, todayISO).iso;
+}
+
+function normalizeCycleRefValue(raw: string, fallbackISO: string): string {
+  const clean = (raw || '').trim();
+  if (/^\d{4}-\d{2}$/.test(clean)) return clean;
+  const mmYYYY = /^(\d{1,2})[\/\-](\d{4})$/.exec(clean);
+  if (mmYYYY) {
+    return `${mmYYYY[2]}-${mmYYYY[1].padStart(2, '0')}`;
+  }
+  const yyyyMM = /^(\d{4})[\/\-](\d{1,2})$/.exec(clean);
+  if (yyyyMM) {
+    return `${yyyyMM[1]}-${yyyyMM[2].padStart(2, '0')}`;
+  }
+  return fallbackISO.slice(0, 7);
+}
+
+function splitDelimitedLine(line: string, delimiter: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
+    }
+    if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  result.push(current.trim());
+  return result;
+}
+
+function detectBatchDelimiter(lines: string[]): string {
+  const sample = lines[0] || '';
+  if (sample.includes('\t')) return '\t';
+  if (sample.includes(';')) return ';';
+  return ',';
+}
+
 function parseTabularRowsToDrafts(
-  rows: string[][],
+  rows: unknown[][],
   defaultPayment: QuickPaymentOption,
-  todayISO: string
+  todayISO: string,
+  defaultCycleRef?: string
 ): QuickEntryDraft[] {
   const cleaned = rows
-    .map((r) => r.map((c) => String(c ?? '').trim()))
-    .filter((r) => r.some((c) => c.length > 0));
+    .filter((r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim().length > 0));
   if (cleaned.length === 0) return [];
 
-  const firstNorm = cleaned[0].map(normalizeHeaderToken);
+  const firstStrRow = cleaned[0].map((c) => String(c ?? '').trim());
+  const firstNorm = firstStrRow.map(normalizeHeaderToken);
   const hasHeader = firstNorm.some((h) =>
-    /^(data|date|descricao|estabelecimento|fornecedor|loja|valor|amount|total|parcelas|meio|cartao|pagamento)$/.test(
+    /^(data|date|dt|data_compra|data_lancamento|descricao|estabelecimento|fornecedor|loja|merchant|historico|valor|valor_rs|valor_brl|amount|total|parcelas|parcela|meio|meio_pagamento|cartao|pagamento|forma|forma_pagamento|ciclo|ciclo_ref|competencia)$/.test(
       h
     )
   );
@@ -960,58 +1174,91 @@ function parseTabularRowsToDrafts(
   let idxAmount = 2;
   let idxInst = 3;
   let idxPay = 4;
+  let idxCycle = -1;
 
   if (hasHeader) {
     const findIdx = (rx: RegExp, fallback: number) => {
       const i = firstNorm.findIndex((h) => rx.test(h));
       return i >= 0 ? i : fallback;
     };
-    idxDate = findIdx(/^(data|date|dt)$/, 0);
-    idxDesc = findIdx(/^(descricao|estabelecimento|fornecedor|loja|merchant|item)$/, 1);
-    idxAmount = findIdx(/^(valor|amount|total|valor_total|preco)$/, 2);
-    idxInst = findIdx(/^(parcelas|parcela|qtd_parcelas|vezes|x)$/, -1);
-    idxPay = findIdx(/^(meio|cartao|pagamento|canal|forma)$/, -1);
+    idxDate = findIdx(/^(data|date|dt|data_compra|data_lancamento)$/, 0);
+    idxDesc = findIdx(/^(estabelecimento|descricao|fornecedor|loja|merchant|item|historico|lancamento)$/, 1);
+    idxAmount = findIdx(/^(valor|valor_rs|valor_brl|amount|total|valor_total|preco|valor_parcela)$/, 2);
+    idxInst = findIdx(/^(parcela|parcelas|qtd_parcelas|vezes|x|parc)$/, -1);
+    idxPay = findIdx(/^(meio|meio_pagamento|forma|forma_pagamento|cartao|pagamento|canal|conta|metodo)$/, -1);
+    idxCycle = findIdx(/^(ciclo_ref|ciclo|competencia|mes_ref|fatura_ref|referencia)$/, -1);
   }
 
   const dataRows = hasHeader ? cleaned.slice(1) : cleaned;
   const drafts: QuickEntryDraft[] = [];
 
   for (const row of dataRows) {
-    const rawDate = idxDate >= 0 ? row[idxDate] || '' : '';
-    const rawDesc = idxDesc >= 0 ? row[idxDesc] || '' : '';
-    const rawVal = idxAmount >= 0 ? row[idxAmount] || '' : '';
-    const rawInst = idxInst >= 0 ? row[idxInst] || '' : '';
-    const rawPay = idxPay >= 0 ? row[idxPay] || '' : '';
+    const rawDateCell = idxDate >= 0 ? row[idxDate] : '';
+    const rawDesc = idxDesc >= 0 ? String(row[idxDesc] ?? '').trim() : '';
+    const rawVal = idxAmount >= 0 ? row[idxAmount] : '';
+    const rawInst = idxInst >= 0 ? String(row[idxInst] ?? '').trim() : '';
+    const rawPay = idxPay >= 0 ? String(row[idxPay] ?? '').trim() : '';
+    const rawCycle = idxCycle >= 0 ? String(row[idxCycle] ?? '').trim() : '';
 
     // Support 2-column paste: "Atacadão; 350,00"
     let desc = rawDesc;
-    let valStr = rawVal;
-    let dateStr = rawDate;
+    let valCell: unknown = rawVal;
+    let dateCell: unknown = rawDateCell;
     if (!hasHeader && row.length === 2) {
-      desc = row[0];
-      valStr = row[1];
-      dateStr = '';
+      desc = String(row[0] ?? '').trim();
+      valCell = row[1];
+      dateCell = '';
     }
 
-    const amount = parseBRL(valStr);
+    const amount = parseBRL(valCell);
     if (!desc && amount <= 0) continue;
 
-    const dateIso = normalizeToISODate(dateStr) || parseDateFromRawPTBR(dateStr, todayISO).iso;
-    const instNum = Math.max(
-      1,
-      Math.min(24, Number.parseInt(String(rawInst).replace(/\D/g, ''), 10) || 1)
-    );
-    const payHit = detectQuickPaymentOption(`${rawPay} ${desc}`, defaultPayment);
+    const dateIso = parseBatchDateLocalISO(dateCell, todayISO);
+    const parsedInst = parseInstallmentFraction(rawInst);
+
+    // Prioritize explicit "meio" column strictly before checking description or fallback
+    const explicitPayColumnHit = rawPay
+      ? detectQuickPaymentOption(rawPay, defaultPayment, true)
+      : { payment: defaultPayment, cardMask: undefined, explicit: false };
+    const payHit = explicitPayColumnHit.explicit
+      ? explicitPayColumnHit
+      : detectQuickPaymentOption(desc, defaultPayment, false);
+
     const recognition = recognizeWholesaleMerchant(desc);
+    const resolvedDesc = recognition.canonicalSupplier || desc || 'Item da planilha';
+    const cycleRef = normalizeCycleRefValue(rawCycle, defaultCycleRef ? `${defaultCycleRef}-01` : dateIso);
+
+    // Preserve explicit "k/N" strictly; if k > 1 treat CSV amount as installment value ('parcela')
+    const amountMode: 'total' | 'parcela' =
+      parsedInst.isExplicitFraction && parsedInst.currentInstallment > 1 ? 'parcela' : 'total';
+
+    const idempotencyKey = buildCsvIdempotencyKey({
+      purchaseDate: dateIso,
+      description: desc || resolvedDesc,
+      installmentNumber: parsedInst.currentInstallment,
+      totalInstallments: parsedInst.totalInstallments,
+      amount: amount > 0 ? amount : 0,
+      cycleRef,
+    });
+
+    const reasons = [recognition.reason];
+    if (!payHit.explicit) {
+      reasons.push(`Meio não identificado — aplicado padrão (${payHit.payment})`);
+    }
 
     drafts.push({
-      description: recognition.canonicalSupplier || desc || 'Item da planilha',
+      description: resolvedDesc,
       rawMerchant: desc,
       amount: amount > 0 ? amount : null,
-      amountMode: 'total',
-      totalInstallments: payHit.payment === 'Pix' ? 1 : instNum,
+      amountMode,
+      currentInstallment: parsedInst.currentInstallment,
+      totalInstallments: parsedInst.totalInstallments,
+      installmentLabel: parsedInst.label,
       purchaseDate: dateIso,
+      cycleRef,
       paymentChannel: payHit.payment,
+      paymentDetected: payHit.explicit,
+      idempotencyKey,
       cardMask: payHit.cardMask,
       category: recognition.suggestedCategory,
       subcategory: recognition.suggestedSubcategory,
@@ -1019,8 +1266,13 @@ function parseTabularRowsToDrafts(
       origem: 'planilha',
       evandroNatureza: payHit.payment === 'Cartão Evandro' ? 'custo_operacional_evandro' : undefined,
       recognition,
-      confidence: amount > 0 && recognition.confidence === 'alta' ? 'alta' : amount > 0 ? 'media' : 'baixa',
-      confidenceReasons: [recognition.reason],
+      confidence:
+        amount > 0 && recognition.confidence === 'alta' && payHit.explicit
+          ? 'alta'
+          : amount > 0
+            ? 'media'
+            : 'baixa',
+      confidenceReasons: reasons,
     });
   }
 
@@ -1030,31 +1282,42 @@ function parseTabularRowsToDrafts(
 export function parsePastedSpreadsheetQuickEntries(
   rawText: string,
   defaultPayment: QuickPaymentOption = 'Banco Inter',
-  todayISO = getTodayISO()
+  todayISO = getTodayISO(),
+  defaultCycleRef?: string
 ): QuickEntryDraft[] {
   const lines = (rawText || '')
+    .replace(/^\uFEFF/, '')
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length === 0) return [];
-  const rows = lines.map((line) => {
-    if (line.includes('\t')) return line.split('\t');
-    if (line.includes(';')) return line.split(';');
-    return line.split(',');
-  });
-  return parseTabularRowsToDrafts(rows, defaultPayment, todayISO);
+  const delimiter = detectBatchDelimiter(lines);
+  const rows = lines.map((line) => splitDelimitedLine(line, delimiter));
+  return parseTabularRowsToDrafts(rows, defaultPayment, todayISO, defaultCycleRef);
 }
 
 export function parseSpreadsheetFileQuickEntries(
   buffer: ArrayBuffer,
   defaultPayment: QuickPaymentOption = 'Banco Inter',
-  todayISO = getTodayISO()
+  todayISO = getTodayISO(),
+  fileName?: string,
+  defaultCycleRef?: string
 ): QuickEntryDraft[] {
-  const workbook = XLSX.read(buffer, { type: 'array' });
+  const lowerName = (fileName || '').toLowerCase();
+  // Parse CSV/TXT directly as UTF-8 text so SheetJS never mangles "1/2", "1/3", "3/12" into dates
+  if (lowerName.endsWith('.csv') || lowerName.endsWith('.txt')) {
+    const decoded = new TextDecoder('utf-8').decode(buffer);
+    return parsePastedSpreadsheetQuickEntries(decoded, defaultPayment, todayISO, defaultCycleRef);
+  }
+
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
   const sheet = workbook.Sheets[firstSheetName];
-  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false });
-  const stringRows = rawRows.map((r) => (Array.isArray(r) ? r.map((v) => String(v ?? '')) : []));
-  return parseTabularRowsToDrafts(stringRows, defaultPayment, todayISO);
+  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+    header: 1,
+    raw: true,
+    defval: '',
+  });
+  return parseTabularRowsToDrafts(rawRows, defaultPayment, todayISO, defaultCycleRef);
 }

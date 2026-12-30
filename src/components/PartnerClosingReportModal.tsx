@@ -305,10 +305,44 @@ function PartnerClosingPrintSheet({ report }: { report: PartnerClosingReportData
           </div>
         </section>
 
+        {/* Status dos 3 Pilares (Atacadão, Banco Inter, Recebíveis) */}
+        <section className="avoid-break space-y-2">
+          <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-[#475569]">
+            5. Status dos 3 Pilares (Atacadão · Banco Inter · Recebíveis)
+          </h2>
+          <div className="grid grid-cols-3 gap-2.5">
+            {report.pillarsStatus.map((pillar) => (
+              <div
+                key={pillar.key}
+                className="rounded-xl border border-[#CBD5E1] p-3 space-y-0.5 bg-[#F8FAFC]"
+              >
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#475569]">
+                  {pillar.label}
+                </p>
+                <p
+                  className={`text-xs font-extrabold ${
+                    pillar.status === 'ok'
+                      ? 'text-[#047857]'
+                      : pillar.status === 'divergente'
+                        ? 'text-[#B91C1C]'
+                        : 'text-[#B45309]'
+                  }`}
+                >
+                  {pillar.statusLabel}
+                </p>
+                <p className="text-sm font-extrabold num-value text-[#0F172A]">
+                  {formatBRL(pillar.valueBRL)}
+                </p>
+                <p className="text-[10px] text-[#475569]">{pillar.detail}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
         {/* Transição para o Próximo Ciclo (Delta Exato) */}
         <section className="avoid-break space-y-2">
           <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-[#475569]">
-            5. Transição ({report.competenciaMMYYYY} → {report.transitionDelta.nextCompetenciaMMYYYY})
+            6. Transição ({report.competenciaMMYYYY} → {report.transitionDelta.nextCompetenciaMMYYYY})
           </h2>
           <div className="grid grid-cols-3 gap-2.5">
             <div className="rounded-xl border border-[#CBD5E1] p-3 space-y-0.5">
@@ -769,6 +803,42 @@ export function PartnerClosingReportModal({
                 </ul>
               </div>
             )}
+
+            {/* Status dos 3 Pilares (Atacadão, Banco Inter, Recebíveis) */}
+            <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] block">
+                Status dos 3 Pilares (Atacadão · Banco Inter · Recebíveis)
+              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {report.pillarsStatus.map((pillar) => (
+                  <div
+                    key={pillar.key}
+                    className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] px-3 py-2 space-y-0.5"
+                  >
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] block">
+                      {pillar.label}
+                    </span>
+                    <strong
+                      className={`text-xs font-extrabold block ${
+                        pillar.status === 'ok'
+                          ? 'text-[#047857] dark:text-[#34D399]'
+                          : pillar.status === 'divergente'
+                            ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                            : 'text-[#B45309] dark:text-[#FCD34D]'
+                      }`}
+                    >
+                      {pillar.statusLabel}
+                    </strong>
+                    <span className="text-xs font-bold num-value text-[#0F172A] dark:text-[#F8FAFC] block">
+                      {formatMoney(pillar.valueBRL, hideValues)}
+                    </span>
+                    <span className="text-[10px] text-[#64748B] dark:text-[#94A3B8] block">
+                      {pillar.detail}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
 
             {/* Delta de Transição: Pendências do ciclo vs. Compromissos já lançados no próximo mês */}
             <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3 space-y-2">

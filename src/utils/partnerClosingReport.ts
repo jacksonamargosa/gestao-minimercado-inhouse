@@ -54,6 +54,15 @@ export interface PartnerClosingReportOverrides {
   emittedAt?: Date;
 }
 
+export interface PartnerReportPillarStatus {
+  key: 'atacadao' | 'inter' | 'recebiveis';
+  label: string;
+  status: 'ok' | 'pendente' | 'divergente' | 'estimativa';
+  statusLabel: string;
+  detail: string;
+  valueBRL: number;
+}
+
 export interface PartnerClosingReportData {
   appName: string;
   unitName: string;
@@ -92,6 +101,7 @@ export interface PartnerClosingReportData {
   evandroFlaggedCount: number;
   pendingInterTransfersCount: number;
   suspectedDuplicatesCount: number;
+  pillarsStatus: PartnerReportPillarStatus[];
   transitionDelta: {
     nextCompetencia: string;
     nextCompetenciaMMYYYY: string;
@@ -184,6 +194,16 @@ export function buildPartnerClosingWhatsAppText(
   lines.push(
     `*Demais saídas (Recorrentes/Avulsos/Pix):* ${formatBRL(data.demaisSaidasTotal)} (${data.demaisSaidasCount} itens)`
   );
+
+  if (data.pillarsStatus && data.pillarsStatus.length > 0) {
+    lines.push('');
+    lines.push('*Status dos 3 Pilares (Atacadão · Inter · Recebíveis):*');
+    for (const pillar of data.pillarsStatus) {
+      lines.push(
+        `• ${pillar.label}: ${pillar.statusLabel} · ${formatBRL(pillar.valueBRL)} (${pillar.detail})`
+      );
+    }
+  }
 
   if (data.pendencias.length > 0) {
     lines.push('');
@@ -573,6 +593,93 @@ export function buildPartnerClosingReport(
     deltaNextMinusPendingBRL,
   };
 
+  const atacadaoCard = cards.find((c) => /atacad/i.test(c.cardName));
+  const interCard = cards.find((c) => /inter/i.test(c.cardName));
+  const mapCardToPillar = (
+    key: 'atacadao' | 'inter',
+    label: string,
+    card?: PartnerReportCardRow
+  ): PartnerReportPillarStatus => {
+    if (!card || card.itemCount === 0) {
+      return {
+        key,
+        label,
+        status: 'estimativa',
+        statusLabel: 'Sem fatura lançada',
+        detail: '0 itens no ciclo',
+        valueBRL: 0,
+      };
+    }
+    if (card.conferenceStatus === 'divergente') {
+      return {
+        key,
+        label,
+        status: 'divergente',
+        statusLabel: card.conferenceLabel,
+        detail: `${card.itemCount} itens`,
+        valueBRL: card.netTotal,
+      };
+    }
+    if (card.conferenceStatus === 'pendente') {
+      return {
+        key,
+        label,
+        status: 'pendente',
+        statusLabel: `Em aberto (${card.inCostUnpaidCount} pendentes)`,
+        detail: `${card.itemCount} itens`,
+        valueBRL: card.netTotal,
+      };
+    }
+    return {
+      key,
+      label,
+      status: 'ok',
+      statusLabel: 'Conferida',
+      detail: `${card.itemCount} itens conciliados`,
+      valueBRL: card.netTotal,
+    };
+  };
+
+  const confirmedRealInflows = round2(
+    interSummary.pwaInhouseToInter +
+      interSummary.shoppbudToInter +
+      interSummary.pagbankToInter +
+      interSummary.zeuGrossToInter
+  );
+  const recebiveisPillar: PartnerReportPillarStatus =
+    confirmedRealInflows > 0 && interSummary.pendingCount === 0
+      ? {
+          key: 'recebiveis',
+          label: 'Recebíveis',
+          status: 'ok',
+          statusLabel: 'Confirmados (Real)',
+          detail: 'Entradas confirmadas no extrato Inter',
+          valueBRL: confirmedRealInflows,
+        }
+      : confirmedRealInflows > 0
+        ? {
+            key: 'recebiveis',
+            label: 'Recebíveis',
+            status: 'pendente',
+            statusLabel: `Parcial (${interSummary.pendingCount} pend.)`,
+            detail: `${interSummary.pendingCount} transferência(s) Inter pendente(s)`,
+            valueBRL: confirmedRealInflows,
+          }
+        : {
+            key: 'recebiveis',
+            label: 'Recebíveis',
+            status: 'estimativa',
+            statusLabel: 'Estimativa / Sem entradas reais',
+            detail: 'Aguardando confirmação no extrato Inter',
+            valueBRL: entradas,
+          };
+
+  const pillarsStatus: PartnerReportPillarStatus[] = [
+    mapCardToPillar('atacadao', 'Atacadão', atacadaoCard),
+    mapCardToPillar('inter', 'Banco Inter', interCard),
+    recebiveisPillar,
+  ];
+
   const baseData: Omit<PartnerClosingReportData, 'whatsappText' | 'whatsappUrl'> = {
     appName: `Gestão Minimercado InHouse · ${APP_BRAND_NAME}`,
     unitName: 'Minimercado InHouse — Palm Ville',
@@ -611,6 +718,7 @@ export function buildPartnerClosingReport(
     evandroFlaggedCount,
     pendingInterTransfersCount: interSummary.pendingCount,
     suspectedDuplicatesCount: suspectedDuplicates.length,
+    pillarsStatus,
     transitionDelta,
     pendencias,
     observacoes,

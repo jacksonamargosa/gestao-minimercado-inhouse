@@ -2094,6 +2094,8 @@ export function createCardPurchaseTransactions(params: {
   amountMode: 'total' | 'parcela';
   inputAmount: number;
   totalInstallments: number;
+  startInstallment?: number;
+  forcedCompetencia?: string;
   closingDay: number;
   dueDay?: number;
   category?: ExpenseCategory;
@@ -2119,17 +2121,24 @@ export function createCardPurchaseTransactions(params: {
   createdBy?: string;
   existingTransactions?: FinanceTransaction[];
 }): FinanceTransaction[] {
-  const count = Math.max(1, Math.min(24, Math.round(params.totalInstallments)));
+  const count = Math.max(1, Math.min(99, Math.round(params.totalInstallments)));
+  const startInst = Math.max(1, Math.min(count, Math.round(params.startInstallment || 1)));
+  const remainingCount = count - startInst + 1;
   const totalAmount =
     params.amountMode === 'parcela'
       ? Number((params.inputAmount * count).toFixed(2))
       : Number(params.inputAmount.toFixed(2));
   const amounts =
     params.amountMode === 'parcela'
-      ? Array.from({ length: count }, () => Number(params.inputAmount.toFixed(2)))
-      : splitInstallmentsExact(totalAmount, count);
+      ? Array.from({ length: remainingCount }, () => Number(params.inputAmount.toFixed(2)))
+      : startInst === 1
+        ? splitInstallmentsExact(totalAmount, count)
+        : splitInstallmentsExact(totalAmount, remainingCount);
 
-  const firstComp = computeCardFirstCompetencia(params.purchaseDate, params.closingDay);
+  const firstComp =
+    params.forcedCompetencia && /^\d{4}-\d{2}$/.test(params.forcedCompetencia)
+      ? params.forcedCompetencia
+      : computeCardFirstCompetencia(params.purchaseDate, params.closingDay);
   const groupId = generateId('GRP');
   const deterministicGroupId =
     count > 1
@@ -2152,7 +2161,7 @@ export function createCardPurchaseTransactions(params: {
   const generated: FinanceTransaction[] = [];
 
   amounts.forEach((amount, idx) => {
-    const installmentNumber = idx + 1;
+    const installmentNumber = startInst + idx;
     const competencia = addMonthsToCompetencia(firstComp, idx);
     const antiDupKey = buildExactAntiDuplicateKey({
       cardName: params.cardName,

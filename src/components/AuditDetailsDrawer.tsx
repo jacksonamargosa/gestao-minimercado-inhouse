@@ -23,12 +23,18 @@ import type {
   SheetComparisonReport,
 } from '../types/finance';
 import { PartnerClosingReportModal } from './PartnerClosingReportModal';
+import { ClosingChecklistCard } from './ClosingChecklistCard';
 import {
   buildSelectableCycles,
   createCashflowCheckpoint,
   getCheckpointsForCompetencia,
+  getEffectiveTransactionsForCompetencia,
   isCycleLocked,
 } from '../storage/localDb';
+import {
+  detectCrossCycleInvoicePixDuplicates,
+  summarizeOutflowNature,
+} from '../utils/duplicityAudit';
 import {
   addMonthsToCompetencia,
   formatCompetenciaLong,
@@ -149,6 +155,18 @@ export function AuditDetailsDrawer({
 
   const reopenHistory = db.monthlyClosings[selectedCompetencia]?.reopenHistory || [];
   const auditLogs = useMemo(() => (db.auditLog || []).slice(0, 40), [db.auditLog]);
+  const cycleNatureSummary = useMemo(
+    () =>
+      summarizeOutflowNature(
+        getEffectiveTransactionsForCompetencia(db, selectedCompetencia),
+        selectedCompetencia
+      ),
+    [db, selectedCompetencia]
+  );
+  const crossCyclePixAlerts = useMemo(
+    () => detectCrossCycleInvoicePixDuplicates(db, selectedCompetencia),
+    [db, selectedCompetencia]
+  );
 
   if (!open) return null;
 
@@ -298,9 +316,65 @@ export function AuditDetailsDrawer({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {/* SECTION 1: CHECKPOINT SHOPPBUD */}
+          {/* SECTION 1: CHECKPOINT SHOPPBUD + CHECKLIST & CONCILIAÇÃO */}
           {section === 'checkpoint' && (
             <div className="space-y-4">
+              {/* Conciliação & Encargos do Ciclo */}
+              <div className="rounded-xl border border-[#E2E8F0] dark:border-[#243044] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Conciliação &amp; Encargos ({formatCompetenciaShort(selectedCompetencia)})
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                    Separação por natureza
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2">
+                    <span className="block text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+                      Reposição ({cycleNatureSummary.reposicao.count})
+                    </span>
+                    <strong className="text-xs font-extrabold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                      {formatMoney(cycleNatureSummary.reposicao.totalBRL, hideValues)}
+                    </strong>
+                  </div>
+                  <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2">
+                    <span className="block text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+                      Parcelas k/N ({cycleNatureSummary.parcelasHerdadas.count})
+                    </span>
+                    <strong className="text-xs font-extrabold num-value text-[#0057B8] dark:text-[#60A5FA]">
+                      {formatMoney(cycleNatureSummary.parcelasHerdadas.totalBRL, hideValues)}
+                    </strong>
+                  </div>
+                  <div className="rounded-lg bg-white dark:bg-[#141B29] border border-[#E2E8F0] dark:border-[#243044] p-2">
+                    <span className="block text-[10px] text-[#64748B] dark:text-[#94A3B8]">
+                      Encargos ({cycleNatureSummary.encargos.count})
+                    </span>
+                    <strong className="text-xs font-extrabold num-value text-[#B45309] dark:text-[#FCD34D]">
+                      {formatMoney(cycleNatureSummary.encargos.totalBRL, hideValues)}
+                    </strong>
+                  </div>
+                </div>
+                {crossCyclePixAlerts.length > 0 && (
+                  <div className="rounded-lg border border-[#B45309]/40 bg-[#FEF3C7]/70 dark:bg-[#F59E0B]/15 p-2 text-[11px] text-[#92400E] dark:text-[#FCD34D] flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>{crossCyclePixAlerts.length} alerta(s) Fatura × PIX:</strong> possível
+                      duplicidade entre pagamento de fatura e PIX/crédito entre ciclos. Revise na aba
+                      Saídas antes de travar.
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Checklist Obrigatório de Fechamento sincronizado com Fechamento */}
+              <ClosingChecklistCard
+                db={db}
+                competencia={selectedCompetencia}
+                pendingSyncCount={pendingSyncCount}
+                compact
+              />
+
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC]">

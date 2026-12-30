@@ -52,8 +52,10 @@ import {
   parseBRL,
 } from '../utils/format';
 import {
+  BATCH_PAYMENT_OPTIONS,
   buildChaveNormalizada,
   buildInstallmentProjectionPreview,
+  isNonCardPaymentOption,
   parseBankSmsText,
   parsePastedSpreadsheetQuickEntries,
   parseReceiptTextQuickEntry,
@@ -68,6 +70,7 @@ import {
   type QuickPaymentOption,
   type RecognitionConfidence,
 } from '../utils/quickEntryEngine';
+import { buildCsvIdempotencyKey } from '../utils/invoiceParser';
 import { getTransactionOriginDisplayBadge } from '../utils/rolePermissions';
 
 interface SpeechRecognitionAlternativeLike {
@@ -314,6 +317,69 @@ export function LancamentoRapidoTab({
   const [sheetDrafts, setSheetDrafts] = useState<QuickEntryDraft[]>([]);
   const [sheetSelectedIdx, setSheetSelectedIdx] = useState<Record<number, boolean>>({});
   const [sheetConfirmed, setSheetConfirmed] = useState(false);
+  const [sheetFallbackPayment, setSheetFallbackPayment] = useState<QuickPaymentOption>(() =>
+    isMaster ? 'Cartão Atacadão' : 'Cartão Evandro'
+  );
+  const [sheetBulkPayment, setSheetBulkPayment] = useState<QuickPaymentOption>('Cartão Atacadão');
+
+  const existingBatchIdempotencyKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const tx of db.transactions) {
+      keys.add(
+        buildCsvIdempotencyKey({
+          purchaseDate: tx.purchaseDate,
+          description: tx.description,
+          installmentNumber: tx.installmentNumber || 1,
+          totalInstallments: tx.totalInstallments || 1,
+          amount: tx.amount,
+          cycleRef: tx.competencia,
+        })
+      );
+      if (tx.antiDuplicateKey) keys.add(tx.antiDuplicateKey);
+    }
+    return keys;
+  }, [db.transactions]);
+
+  const sheetDuplicateMeta = useMemo(() => {
+    const seenInBatch = new Set<string>();
+    return sheetDrafts.map((row) => {
+      const k = Math.max(1, row.currentInstallment || 1);
+      const n = Math.max(k, row.totalInstallments || 1);
+      const cycleRef = row.cycleRef || selectedCompetencia || row.purchaseDate.slice(0, 7);
+      const key =
+        row.idempotencyKey ||
+        buildCsvIdempotencyKey({
+          purchaseDate: row.purchaseDate,
+          description: row.rawMerchant || row.description,
+          installmentNumber: k,
+          totalInstallments: n,
+          amount: row.amount || 0,
+          cycleRef,
+        });
+      const canonicalKey = buildCsvIdempotencyKey({
+        purchaseDate: row.purchaseDate,
+        description: row.description,
+        installmentNumber: k,
+        totalInstallments: n,
+        amount: row.amount || 0,
+        cycleRef,
+      });
+      if (existingBatchIdempotencyKeys.has(key) || existingBatchIdempotencyKeys.has(canonicalKey)) {
+        return { isDuplicate: true, reason: 'Já lançado no ciclo', key };
+      }
+      if (seenInBatch.has(key) || seenInBatch.has(canonicalKey)) {
+        return { isDuplicate: true, reason: 'Repetido no lote', key };
+      }
+      seenInBatch.add(key);
+      seenInBatch.add(canonicalKey);
+      return { isDuplicate: false, reason: '', key };
+    });
+  }, [sheetDrafts, existingBatchIdempotencyKeys, selectedCompetencia]);
+
+  const sheetDuplicateCount = useMemo(
+    () => sheetDuplicateMeta.filter((m) => m.isDuplicate).length,
+    [sheetDuplicateMeta]
+  );
 
   // Enforce Evandro limited role defaults cleanly
   useEffect(() => {
@@ -747,26 +813,71 @@ export function LancamentoRapidoTab({
     onNotify(`Cupom interpretado: ${parsed.description}. Confira valor e data antes de salvar.`);
   };
 
+  const applyParsedBatchDrafts = (drafts: QuickEntryDraft[], sourceLabel: string) => {
+    setSheetDrafts(drafts);
+    const seen = new Set<string>();
+    const sel: Record<number, boolean> = {};
+    let dupCount = 0;
+    drafts.forEach((d, idx) => {
+      const k = Math.max(1, d.currentInstallment || 1);
+      const n = Math.max(k, d.totalInstallments || 1);
+      const cycleRef = d.cycleRef || selectedCompetencia || d.purchaseDate.slice(0, 7);
+      const rawKey =
+        d.idempotencyKey ||
+        buildCsvIdempotencyKey({
+          purchaseDate: d.purchaseDate,
+          description: d.rawMerchant || d.description,
+          installmentNumber: k,
+          totalInstallments: n,
+          amount: d.amount || 0,
+          cycleRef,
+        });
+      const canonKey = buildCsvIdempotencyKey({
+        purchaseDate: d.purchaseDate,
+        description: d.description,
+        installmentNumber: k,
+        totalInstallments: n,
+        amount: d.amount || 0,
+        cycleRef,
+      });
+      const isDup =
+        existingBatchIdempotencyKeys.has(rawKey) ||
+        existingBatchIdempotencyKeys.has(canonKey) ||
+        seen.has(rawKey) ||
+        seen.has(canonKey);
+      if (isDup) {
+        dupCount += 1;
+        sel[idx] = false;
+      } else {
+        seen.add(rawKey);
+        seen.add(canonKey);
+        sel[idx] = Boolean(d.amount && d.amount > 0);
+      }
+    });
+    setSheetSelectedIdx(sel);
+    setSheetConfirmed(false);
+    onNotify(
+      `${drafts.length} linha(s) lida(s) de ${sourceLabel}${
+        dupCount > 0 ? ` (${dupCount} duplicata(s) bloqueada(s) por idempotência)` : ''
+      }.`
+    );
+  };
+
   const handleParsePastedSheet = () => {
     const drafts = parsePastedSpreadsheetQuickEntries(
       sheetPasteText,
-      isMaster ? paymentChannel : 'Cartão Evandro'
+      isMaster ? sheetFallbackPayment : 'Cartão Evandro',
+      getTodayISO(),
+      selectedCompetencia
     );
     if (drafts.length === 0) {
       onNotify(
-        'Nenhuma linha válida encontrada. Use formato: Data; Estabelecimento; Valor; Parcelas; Meio.',
+        'Nenhuma linha válida encontrada. Use formato: Data; Estabelecimento; Valor; Parcela (k/N); Meio.',
         'warning'
       );
       return;
     }
-    setSheetDrafts(drafts);
-    const sel: Record<number, boolean> = {};
-    drafts.forEach((d, idx) => {
-      sel[idx] = Boolean(d.amount && d.amount > 0);
-    });
-    setSheetSelectedIdx(sel);
-    setSheetConfirmed(false);
-    onNotify(`${drafts.length} linha(s) preparada(s) para conferência antes de gravar.`);
+    applyParsedBatchDrafts(drafts, 'texto colado');
   };
 
   const handleSheetFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -776,25 +887,69 @@ export function LancamentoRapidoTab({
       const buffer = await file.arrayBuffer();
       const drafts = parseSpreadsheetFileQuickEntries(
         buffer,
-        isMaster ? paymentChannel : 'Cartão Evandro'
+        isMaster ? sheetFallbackPayment : 'Cartão Evandro',
+        getTodayISO(),
+        file.name,
+        selectedCompetencia
       );
       if (drafts.length === 0) {
         onNotify('Arquivo sem linhas reconhecíveis.', 'warning');
         return;
       }
-      setSheetDrafts(drafts);
-      const sel: Record<number, boolean> = {};
-      drafts.forEach((d, idx) => {
-        sel[idx] = Boolean(d.amount && d.amount > 0);
-      });
-      setSheetSelectedIdx(sel);
-      setSheetConfirmed(false);
-      onNotify(`${drafts.length} item(ns) lido(s) de ${file.name}.`);
+      applyParsedBatchDrafts(drafts, file.name);
     } catch {
       onNotify('Não foi possível ler a planilha. Use CSV ou XLSX padrão.', 'warning');
     } finally {
       e.target.value = '';
     }
+  };
+
+  const handleUpdateSheetRowPayment = (idx: number, nextChannel: QuickPaymentOption) => {
+    setSheetDrafts((prev) =>
+      prev.map((row, rowIdx) =>
+        rowIdx === idx
+          ? {
+              ...row,
+              paymentChannel: nextChannel,
+              paymentDetected: true,
+              evandroNatureza:
+                nextChannel === 'Cartão Evandro' ? 'custo_operacional_evandro' : undefined,
+            }
+          : row
+      )
+    );
+  };
+
+  const handleApplyFallbackToUndetected = (nextFallback: QuickPaymentOption) => {
+    setSheetFallbackPayment(nextFallback);
+    setSheetDrafts((prev) =>
+      prev.map((row) =>
+        row.paymentDetected === false
+          ? {
+              ...row,
+              paymentChannel: nextFallback,
+              evandroNatureza:
+                nextFallback === 'Cartão Evandro' ? 'custo_operacional_evandro' : undefined,
+            }
+          : row
+      )
+    );
+  };
+
+  const handleApplyBulkPaymentToAll = () => {
+    if (!isMaster || sheetDrafts.length === 0) return;
+    setSheetDrafts((prev) =>
+      prev.map((row) => ({
+        ...row,
+        paymentChannel: sheetBulkPayment,
+        paymentDetected: true,
+        evandroNatureza:
+          sheetBulkPayment === 'Cartão Evandro' ? 'custo_operacional_evandro' : undefined,
+      }))
+    );
+    const label =
+      BATCH_PAYMENT_OPTIONS.find((o) => o.id === sheetBulkPayment)?.label || sheetBulkPayment;
+    onNotify(`Meio "${label}" aplicado a todas as ${sheetDrafts.length} linha(s) da prévia.`);
   };
 
   const handleSaveSheetBatch = () => {
@@ -805,31 +960,51 @@ export function LancamentoRapidoTab({
       );
       return;
     }
-    const chosen = sheetDrafts.filter((d, idx) => sheetSelectedIdx[idx] && d.amount && d.amount > 0);
-    if (chosen.length === 0) {
-      onNotify('Selecione ao menos uma linha com valor válido.', 'warning');
+    const chosenWithMeta = sheetDrafts
+      .map((draft, idx) => ({ draft, idx, dup: sheetDuplicateMeta[idx] }))
+      .filter(
+        ({ draft, idx, dup }) =>
+          sheetSelectedIdx[idx] && draft.amount && draft.amount > 0 && !dup?.isDuplicate
+      );
+    if (chosenWithMeta.length === 0) {
+      onNotify(
+        'Selecione ao menos uma linha válida e não duplicada para gravar.',
+        'warning'
+      );
       return;
     }
     if (!sheetConfirmed) {
       onNotify(
-        'Confirme os valores, datas e parcelas do lote no checkbox anti-choque antes de salvar.',
+        'Confirme os valores, datas, meios e parcelas (k/N) do lote no checkbox anti-choque antes de salvar.',
         'warning'
       );
       return;
     }
 
     const toAdd: FinanceTransaction[] = [];
-    for (const item of chosen) {
+    const batchSeenKeys = new Set<string>(existingBatchIdempotencyKeys);
+    let skippedDuplicates = 0;
+
+    for (const { draft: item, dup } of chosenWithMeta) {
       const channel: QuickPaymentOption = isMaster ? item.paymentChannel : 'Cartão Evandro';
       const resolvedOrigem: LancamentoOrigem = isMaster ? 'planilha' : 'operador_evandro';
       const evStatus = !isMaster ? 'pendente_conferencia' : undefined;
+      const startInst = Math.max(1, item.currentInstallment || 1);
+      const totalInst = Math.max(startInst, item.totalInstallments || 1);
+      const idempKey = dup?.key || item.idempotencyKey;
 
-      if (channel === 'Pix') {
-        const comp = item.purchaseDate.slice(0, 7);
+      if (idempKey && batchSeenKeys.has(idempKey)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (idempKey) batchSeenKeys.add(idempKey);
+
+      if (isNonCardPaymentOption(channel)) {
+        const comp = item.cycleRef || item.purchaseDate.slice(0, 7);
         if (isCycleLocked(db, comp)) continue;
         const { transactions } = createBillOrPixTransactions({
           description: item.description,
-          paymentMethod: 'Pix',
+          paymentMethod: channel as 'Pix' | 'Dinheiro' | 'Débito',
           amount: item.amount || 0,
           dueDate: item.purchaseDate,
           purchaseDate: item.purchaseDate,
@@ -845,9 +1020,10 @@ export function LancamentoRapidoTab({
           toAdd.push({
             ...tx,
             origem: resolvedOrigem,
+            antiDuplicateKey: idempKey || tx.antiDuplicateKey,
             chaveNormalizada: buildChaveNormalizada({
               competencia: tx.competencia,
-              paymentOrCard: 'Pix',
+              paymentOrCard: channel,
               purchaseDate: tx.purchaseDate,
               amount: tx.amount,
               installmentNumber: 1,
@@ -858,16 +1034,19 @@ export function LancamentoRapidoTab({
         });
       } else {
         const cycle = getCardCycle(db, channel);
-        const firstComp = buildInstallmentProjectionPreview({
-          amountMode: item.amountMode,
-          inputAmount: item.amount || 0,
-          totalInstallments: item.totalInstallments,
-          purchaseDate: item.purchaseDate,
-          closingDay: cycle.closingDay,
-          activeCompetencia: selectedCompetencia,
-          isCard: true,
-        }).firstCompetencia;
-        if (isCycleLocked(db, firstComp)) continue;
+        const targetComp =
+          item.cycleRef && /^\d{4}-\d{2}$/.test(item.cycleRef)
+            ? item.cycleRef
+            : buildInstallmentProjectionPreview({
+                amountMode: item.amountMode,
+                inputAmount: item.amount || 0,
+                totalInstallments: totalInst,
+                purchaseDate: item.purchaseDate,
+                closingDay: cycle.closingDay,
+                activeCompetencia: selectedCompetencia,
+                isCard: true,
+              }).firstCompetencia;
+        if (isCycleLocked(db, targetComp)) continue;
 
         const created = createCardPurchaseTransactions({
           cardName: channel,
@@ -875,7 +1054,9 @@ export function LancamentoRapidoTab({
           purchaseDate: item.purchaseDate,
           amountMode: item.amountMode,
           inputAmount: item.amount || 0,
-          totalInstallments: item.totalInstallments,
+          totalInstallments: totalInst,
+          startInstallment: startInst,
+          forcedCompetencia: targetComp,
           closingDay: cycle.closingDay,
           dueDay: cycle.dueDay,
           category: item.category,
@@ -888,15 +1069,22 @@ export function LancamentoRapidoTab({
           evandroConferenciaStatus: evStatus,
           chaveNormalizadaBuilder: (args) => buildChaveNormalizada(args),
           createdBy: currentUserEmail,
-          existingTransactions: db.transactions,
+          existingTransactions: [...db.transactions, ...toAdd],
         });
-        toAdd.push(...created);
+        created.forEach((tx, txIdx) => {
+          toAdd.push({
+            ...tx,
+            antiDuplicateKey: txIdx === 0 && idempKey ? idempKey : tx.antiDuplicateKey,
+          });
+        });
       }
     }
 
     if (toAdd.length === 0) {
       onNotify(
-        'Nenhum lançamento criado (verifique se o ciclo de destino está Travado).',
+        skippedDuplicates > 0
+          ? `Nenhum lançamento gravado: ${skippedDuplicates} duplicata(s) bloqueada(s) por idempotência.`
+          : 'Nenhum lançamento criado (verifique se o ciclo de destino está Travado).',
         'warning'
       );
       return;
@@ -905,7 +1093,9 @@ export function LancamentoRapidoTab({
     onRequestAddTransactions(
       toAdd,
       undefined,
-      `${toAdd.length} lançamento(s) gravado(s) via Planilha${!isMaster ? ' como Pendente conferência' : ''}.`
+      `${toAdd.length} lançamento(s) gravado(s) via Planilha${!isMaster ? ' como Pendente conferência' : ''}${
+        skippedDuplicates > 0 ? ` · ${skippedDuplicates} duplicata(s) bloqueada(s)` : ''
+      }.`
     );
     setSheetDrafts([]);
     setSheetPasteText('');
@@ -1530,10 +1720,33 @@ export function LancamentoRapidoTab({
             rows={4}
             value={sheetPasteText}
             onChange={(e) => setSheetPasteText(e.target.value)}
-            placeholder={`10/11/2026; ATACADAO LJ309 PITUBA SALVADOR; 450,00; 3; Cartão Atacadão\n12/11/2026; ASSAI 696 SALVADOR; 289,90; 1; Banco Inter`}
+            placeholder={`data;estabelecimento;valor;parcela;meio;ciclo_ref\n2026-12-01;ATACADAO LJ309 PITUBA SALVADOR;450,00;1/3;Cartão Atacadão;2026-12\n2026-12-04;ASSAI 696 SALVADOR;289,90;1/1;Banco Inter;2026-12`}
             className="w-full p-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#2D3B52] text-xs font-mono text-[#0F172A] dark:text-[#F8FAFC]"
           />
-          <div className="flex justify-end">
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            {isMaster ? (
+              <label className="flex flex-wrap items-center gap-2 text-xs text-[#475569] dark:text-[#94A3B8]">
+                <span className="font-semibold">Meio padrão (se não identificado):</span>
+                <select
+                  value={sheetFallbackPayment}
+                  onChange={(e) =>
+                    handleApplyFallbackToUndetected(e.target.value as QuickPaymentOption)
+                  }
+                  className="min-h-[36px] px-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#2D3B52] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                >
+                  {BATCH_PAYMENT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <span className="text-xs text-[#64748B]">
+                Meio fixo operacional: <strong>Cartão Evandro</strong>
+              </span>
+            )}
             <button
               type="button"
               onClick={handleParsePastedSheet}
@@ -1544,7 +1757,52 @@ export function LancamentoRapidoTab({
           </div>
 
           {sheetDrafts.length > 0 && (
-            <div className="space-y-3 pt-2 border-t border-[#E2E8F0] dark:border-[#243044]">
+            <div className="space-y-3 pt-3 border-t border-[#E2E8F0] dark:border-[#243044]">
+              {/* Bulk MEIO selector + Duplicate summary */}
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#243044]">
+                {isMaster ? (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                      Aplicar meio a todos:
+                    </span>
+                    <select
+                      value={sheetBulkPayment}
+                      onChange={(e) => setSheetBulkPayment(e.target.value as QuickPaymentOption)}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-white dark:bg-[#141B29] border border-[#CBD5E1] dark:border-[#2D3B52] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                    >
+                      {BATCH_PAYMENT_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleApplyBulkPaymentToAll}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#0057B8] hover:bg-[#004694] dark:bg-[#3B82F6] text-white text-xs font-bold"
+                    >
+                      Aplicar meio a todos
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    Prévia do lote ({sheetDrafts.length} linha(s))
+                  </span>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="font-semibold text-[#475569] dark:text-[#94A3B8]">
+                    {sheetDrafts.filter((_, i) => sheetSelectedIdx[i] && !sheetDuplicateMeta[i]?.isDuplicate).length}{' '}
+                    pronta(s) para gravar
+                  </span>
+                  {sheetDuplicateCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-[#FEF3C7] dark:bg-[#F59E0B]/20 text-[#92400E] dark:text-[#FCD34D] font-bold">
+                      {sheetDuplicateCount} duplicata(s) bloqueada(s)
+                    </span>
+                  )}
+                </div>
+              </div>
+
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
@@ -1553,44 +1811,96 @@ export function LancamentoRapidoTab({
                       <th className="py-2 pr-2">Data</th>
                       <th className="py-2 pr-2">Fornecedor reconhecido</th>
                       <th className="py-2 pr-2">Meio</th>
-                      <th className="py-2 pr-2">Parcelas</th>
+                      <th className="py-2 pr-2">Parcelas (k/N)</th>
                       <th className="py-2 text-right">Valor</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E2E8F0]/70 dark:divide-[#243044]/70">
-                    {sheetDrafts.map((row, idx) => (
-                      <tr key={`${row.description}-${idx}`}>
-                        <td className="py-2 pr-2">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(sheetSelectedIdx[idx])}
-                            onChange={(e) =>
-                              setSheetSelectedIdx((prev) => ({ ...prev, [idx]: e.target.checked }))
-                            }
-                          />
-                        </td>
-                        <td className="py-2 pr-2 whitespace-nowrap">
-                          {formatISOToBR(row.purchaseDate)}
-                        </td>
-                        <td className="py-2 pr-2">
-                          <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                            {row.description}
-                          </div>
-                          {row.rawMerchant && row.rawMerchant !== row.description && (
-                            <div className="text-[11px] text-[#64748B]">
-                              Original: {row.rawMerchant}
+                    {sheetDrafts.map((row, idx) => {
+                      const dupInfo = sheetDuplicateMeta[idx];
+                      const parcelaStr =
+                        row.installmentLabel ||
+                        `${row.currentInstallment || 1}/${row.totalInstallments || 1}`;
+                      return (
+                        <tr
+                          key={`${row.description}-${idx}`}
+                          className={
+                            dupInfo?.isDuplicate
+                              ? 'bg-[#FEF3C7]/40 dark:bg-[#F59E0B]/10 opacity-75'
+                              : ''
+                          }
+                        >
+                          <td className="py-2 pr-2">
+                            <input
+                              type="checkbox"
+                              disabled={Boolean(dupInfo?.isDuplicate)}
+                              checked={Boolean(sheetSelectedIdx[idx]) && !dupInfo?.isDuplicate}
+                              onChange={(e) =>
+                                setSheetSelectedIdx((prev) => ({
+                                  ...prev,
+                                  [idx]: e.target.checked,
+                                }))
+                              }
+                            />
+                          </td>
+                          <td className="py-2 pr-2 whitespace-nowrap num-value">
+                            {formatISOToBR(row.purchaseDate)}
+                          </td>
+                          <td className="py-2 pr-2">
+                            <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] flex flex-wrap items-center gap-1.5">
+                              <span>{row.description}</span>
+                              {dupInfo?.isDuplicate && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#B45309]/15 text-[#92400E] dark:text-[#FCD34D] text-[10px] font-bold">
+                                  Bloqueada: {dupInfo.reason}
+                                </span>
+                              )}
                             </div>
-                          )}
-                        </td>
-                        <td className="py-2 pr-2 whitespace-nowrap">
-                          {isMaster ? row.paymentChannel : 'Cartão Evandro'}
-                        </td>
-                        <td className="py-2 pr-2 whitespace-nowrap">{row.totalInstallments}x</td>
-                        <td className="py-2 text-right font-bold num-value whitespace-nowrap">
-                          {row.amount ? formatMoney(row.amount, hideValues) : '—'}
-                        </td>
-                      </tr>
-                    ))}
+                            {row.rawMerchant && row.rawMerchant !== row.description && (
+                              <div className="text-[11px] text-[#64748B]">
+                                Original: {row.rawMerchant}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 pr-2 whitespace-nowrap">
+                            {isMaster ? (
+                              <div className="flex flex-col gap-0.5">
+                                <select
+                                  aria-label={`Meio da linha ${idx + 1}`}
+                                  value={row.paymentChannel}
+                                  disabled={Boolean(dupInfo?.isDuplicate)}
+                                  onChange={(e) =>
+                                    handleUpdateSheetRowPayment(
+                                      idx,
+                                      e.target.value as QuickPaymentOption
+                                    )
+                                  }
+                                  className="min-h-[30px] px-2 rounded-lg bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#CBD5E1] dark:border-[#2D3B52] text-[11px] font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                                >
+                                  {BATCH_PAYMENT_OPTIONS.map((opt) => (
+                                    <option key={opt.id} value={opt.id}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                {row.paymentDetected === false && (
+                                  <span className="text-[10px] text-[#B45309] dark:text-[#FCD34D]">
+                                    padrão aplicado
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              'Cartão Evandro'
+                            )}
+                          </td>
+                          <td className="py-2 pr-2 whitespace-nowrap font-bold num-value text-[#0F172A] dark:text-[#F8FAFC]">
+                            {parcelaStr}
+                          </td>
+                          <td className="py-2 text-right font-bold num-value whitespace-nowrap">
+                            {row.amount ? formatMoney(row.amount, hideValues) : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1603,9 +1913,9 @@ export function LancamentoRapidoTab({
                   className="mt-0.5"
                 />
                 <span>
-                  Confirmo os valores totais, datas e parcelas (k/N) das linhas selecionadas acima.
+                  Confirmo os valores, datas, meios e parcelas (k/N) das linhas selecionadas acima.
                   Parcelas futuras serão salvas como <strong>Projetado</strong> fora do custo
-                  efetivo do ciclo atual.
+                  efetivo do ciclo atual, e duplicatas já existentes são bloqueadas automaticamente.
                 </span>
               </label>
 
